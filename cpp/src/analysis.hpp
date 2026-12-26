@@ -93,6 +93,9 @@ struct Func {
     FxMap<Place, ScopeId> starts;
     /// Which scope walked each instruction.
     FxMap<Place, ScopeId> owner;
+    /// Where the return address of each inlined call is. Routines that share the code around
+    /// the call share its number, but each has its own name for the stack pointer.
+    FxMap<Ctx, E> slots;
     std::vector<ScopeId> scopes;
     ScopeId exit = 0;
     /// Scopes to process, in control-flow order.
@@ -270,7 +273,6 @@ struct Frame {
     Ctx parent;
     Loc site;
     FuncId func;
-    E slot;
 };
 
 enum class JumpKind : uint8_t {
@@ -623,6 +625,8 @@ private:
     /// Where new tasks start.
     FxSet<Loc> planted;
     FxMap<Loc, bool> looks_like_code;
+    /// Whether certain code calls a routine at `$0038`.
+    bool calls_38 = false;
     /// Where the table of a jump starts, or the first slot known to be used. A
     /// guess never reads past the start of the next table.
     struct TableStart {
@@ -685,7 +689,7 @@ private:
     void edge(Walk& w, Ctx ctx, Loc to, EdgeKind kind, State st, Cause cond);
     std::pair<bool, Conds> under(const Walk& w, Cause cond) const;
     void read_again(Walk& w) const;
-    Ctx leave_frames(Ctx ctx, const State& st) const;
+    Ctx leave_frames(const Walk& w, const State& st) const;
     bool is_ours(const Walk& w, Ctx ctx, Loc to) const;
     void jump(Walk& w, State st, uint16_t addr, EdgeKind kind, Cause cond);
     void go(Walk& w, State st, Loc to, EdgeKind kind, Cause cond);
@@ -792,6 +796,7 @@ private:
     bool find_wram_bank();
     void find_certain();
     bool inline_stack_tricks();
+    bool find_routine_at_38();
     static constexpr uint32_t GUESS = 0x10000;
     FxMap<ScopeId, uint32_t> doubts() const;
     std::vector<ScopeId> out_of_step(const std::vector<ScopeId>& live) const;

@@ -172,9 +172,10 @@ Decisions worth knowing:
   changes by itself is read as unknown: also `KEY1`, the color numbers in `BCPS` and
   `OCPS`, and all sound registers. Sprites too, because DMA fills them.
 - A table of jump targets ends where its first target or other known code starts, or where a
-  number is no address of code. A routine that takes its return address, like `rst $00` in
-  many games, can have a table behind each call. Those bytes do not speak against the code
-  before.
+  number is no address of code. The byte `$FF` fills unused space, but it is also `rst $38`.
+  It counts as code if the program certainly calls that routine, and there are not two in a
+  row. A routine that takes its return address, like `rst $00` in many games, can have a table
+  behind each call. Those bytes do not speak against the code before.
 - If there are too many ways to an index to follow them all, the entries of a table between
   those that were found are read as well. For entries that also hold a bank, those that
   were found have to agree on where it is. If a jump can go anywhere into a row of three or
@@ -204,7 +205,8 @@ simpler `recall`: `cargo test --release` and `cargo run --release --example reca
 plays that in SameBoy, and holds every line that runs against what happens.
 
 To see what a change does to many games, `cpp/tools/sweep.py` runs `recall` over a
-folder of ROMs and compares two builds. Keep commercial ROMs outside this folder.
+folder of ROMs and compares two builds. It names every ROM that got worse, because a sum
+over all of them can hide that. Keep commercial ROMs outside this folder.
 
 ## License
 

@@ -66,3 +66,8 @@ foreach(test units programs)
   add_test(NAME ${test} COMMAND ${test})
 endforeach()
 target_compile_definitions(programs PRIVATE GBLANES_ROMS="${CMAKE_CURRENT_SOURCE_DIR}/../tests/roms")
+
+find_package(Python3 COMPONENTS Interpreter)
+if(Python3_FOUND)
+  add_test(NAME sweep COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/sweep_test.py)
+endif()

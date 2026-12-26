@@ -11,10 +11,13 @@
 //
 // Setting the environment variable TRACE=bb:aaaa prints what led to the first
 // execution of a location instead. WRONG=1 lists examples of wrong values.
+// LISTING=folder also writes the files that `gblanes` writes, so that a large game
+// does not have to be analyzed twice.
 
 #define _CRT_SECURE_NO_WARNINGS
 
 #include "analysis.hpp"
+#include "output.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -22,6 +25,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <filesystem>
 #include <format>
 #include <fstream>
 #include <iterator>
@@ -57,7 +61,14 @@ struct Cpu {
     uint32_t rng = 0x1234'5678;
 
     Cpu(const Rom& image, bool color) : rom(image), cgb(color) {
-        r = {0, 0x13, 0, 0xD8, 1, 0x4D, 0, u8(cgb ? 0x11 : 1)};
+        // What the boot ROM leaves behind, as in `State::at_reset`.
+        if (cgb) {
+            r = {0, 0, 0xFF, 0x56, 0, 0x0D, 0, 0x11};
+            h = c = false;
+        } else {
+            r = {0, 0x13, 0, 0xD8, 1, 0x4D, 0, 1};
+            h = c = image.data[0x14D] != 0;
+        }
         ram[0xFF40] = 0x91;
         ram[0xFF47] = 0xFC;
     }
@@ -644,6 +655,21 @@ void compare_jumps(const std::map<Loc, Hit>& hits, Analyzer& a) {
     }
 }
 
+/// Write what `gblanes` writes, under the same names.
+void write_listing(const std::filesystem::path& folder, const std::filesystem::path& rom, Analyzer& a) {
+    const Report report(a);
+    const auto write = [&](const char* extension, const auto& body) {
+        std::filesystem::path p = folder / rom.stem();
+        p += extension;
+        std::ofstream to(p, std::ios::binary);
+        body(to);
+        to.close();
+        if (!to) throw Error{"cannot write " + p.string()};
+    };
+    write(".asm", [&](std::ostream& to) { report.disassembly(to); });
+    write(".json", [&](std::ostream& to) { report.json(to); });
+}
+
 void run(const std::vector<const char*>& args) {
     if (args.empty()) throw Error{"Usage: recall <rom> [million instructions] [time limit in seconds]"};
     const Rom rom = load(args[0]);
@@ -697,6 +723,7 @@ void run(const std::vector<const char*>& args) {
     if (args.size() > 2) options.time_limit = std::chrono::seconds(std::strtoul(args[2], nullptr, 10));
     Analyzer a(rom, options);
     a.run_passes();
+    if (const char* folder = std::getenv("LISTING")) write_listing(folder, args[0], a);
     // Instructions found, and whether only on paths thought impossible.
     std::map<Loc, bool> known;
     for (const ScopeId s : a.live_scopes()) {
