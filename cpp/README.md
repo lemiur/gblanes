@@ -53,13 +53,15 @@ then this one has gone its own way. The Rust version
   cell for unchanged after `di` although a handler may have changed it before;
 - expects hardware registers to give back what was written (`tests/roms/readback.asm`);
 - can miss code without saying so. It takes code that calls a routine with a table behind the
-  call for data, if the table is none that could be code (`nested`). It loses the address
-  that a routine pushed by hand before it jumped to another one that was only found later
+  call for data, if the table is none that could be code (`nested`). It loses the address that
+  a routine pushed by hand before it jumped to another one that was only found later
   (`pushedback`). Of several routines that one `ret` runs in a row, only the last one stays
-  (`chain`). If a table is in another bank than its targets, it looks for its end in
-  the wrong place, and then takes nonsense behind it for more targets (`otherbank`). It does
-  not use rows of `jp` instructions as a table (`jumprow`), or read the entries that are
-  missing between others if they are wider than an address (`gaps`);
+  (`chain`). It takes code that starts with `rst $38` for unused space (`filler`). It forgets
+  the first checks on a path with more than 24 (`manychecks`). If a table is in another bank
+  than its targets, it looks for its end in the wrong place, and then takes nonsense behind it
+  for more targets (`otherbank`). It does not use rows of `jp` instructions as a table
+  (`jumprow`), or read the entries that are missing between others if they are wider than an
+  address (`gaps`);
 - does not have the rules in the next section. It never finished `molemania`.
 
 ## Trying every value

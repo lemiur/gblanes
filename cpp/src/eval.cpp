@@ -1038,7 +1038,9 @@ bool Analyzer::starts_well(Loc at, int depth) const {
         if (i->op == 0 && !i->cb) nops++;
         const Flow flow = i->flow();
         const Flow::Kind kind = flow.kind;
-        if (kind == Flow::Illegal || (i->op == 0xFF && !i->cb)) return no_code();
+        // Two of them in a row are never meant.
+        const bool filler = i->op == 0xFF && !i->cb && (!calls_38 || byte_near(at, 1) == 0xFF);
+        if (kind == Flow::Illegal || filler) return no_code();
         if (kind == Flow::Jump || kind == Flow::Ret || kind == Flow::Reti || kind == Flow::JumpHl) return true;
         at = beside(at, i->next_addr());
         if (kind == Flow::Call && !table && (is_banked(at) || !in_switchable(flow.to))) {

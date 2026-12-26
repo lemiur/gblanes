@@ -22,6 +22,9 @@ constexpr int MAX_SCAN = 0x1000;
 constexpr uint32_t MAX_COPIES = 32;
 /// How many bytes below a return address count as the stack.
 constexpr int STACK_ROOM = 32;
+/// How many conditions of a path are kept. Dropping one is not wrong, but it is always the
+/// oldest, and that is often the check of the index of a jump table.
+constexpr size_t MAX_CONDS = 256;
 /// Walks after which a scope is given up on.
 constexpr uint32_t MAX_WALKS = 400;
 
@@ -33,7 +36,7 @@ void add_cond(Conds& conds, E e, bool v) {
     const auto at = std::lower_bound(conds.begin(), conds.end(), e, [](const auto& c, E x) { return c.first < x; });
     if (at != conds.end() && at->first == e) return;
     conds.insert(at, {e, v});
-    if (conds.size() > 24) conds.erase(conds.begin());
+    if (conds.size() > MAX_CONDS) conds.erase(conds.begin());
 }
 
 Cause opposite(Cause c) { return std::pair(c->first, !c->second); }
@@ -115,7 +118,7 @@ struct Analyzer::Ran {
 Analyzer::Analyzer(Rom image, Options options)
     : rom(std::make_shared<const Rom>(std::move(image))), opt(std::move(options)), ar(rom) {
     State init = State::at_reset(ar, opt.cgb);
-    frames.push_back({0, 0, 0, ar.k(0)});
+    frames.push_back({0, 0, 0});
     add_func(0x0100, {Kind::Main}, std::move(init));
     for (const Loc e : opt.entries) f[func_at(e, std::nullopt)].kind = {Kind::Extra};
     if (rom->ram_banks > 1 || (rom->ram_banks == 1 && rom->has_clock())) leads.banks.cart = rom->ram_banks;
@@ -912,10 +915,13 @@ std::pair<bool, Conds> Analyzer::under(const Walk& w, Cause cond) const {
 }
 
 /// Leave inlined routines whose return address has been popped.
-Ctx Analyzer::leave_frames(Ctx ctx, const State& st) const {
+Ctx Analyzer::leave_frames(const Walk& w, const State& st) const {
+    Ctx ctx = w.ctx;
     while (ctx != 0) {
+        const E* slot = f[w.f].slots.get(ctx);
+        if (!slot) break;
         const auto [b1, o1] = ar.base_offset(st.r[reg::SP]);
-        const auto [b2, o2] = ar.base_offset(frames[ctx].slot);
+        const auto [b2, o2] = ar.base_offset(*slot);
         if (b1 != b2 || static_cast<int16_t>(o1 - o2) <= 0) break;
         ctx = frames[ctx].parent;
     }
@@ -937,7 +943,7 @@ void Analyzer::jump(Walk& w, State st, uint16_t addr, EdgeKind kind, Cause cond)
 
 /// Jump to a known location: another scope of this routine, or a tail call.
 void Analyzer::go(Walk& w, State st, Loc to, EdgeKind kind, Cause cond) {
-    const Ctx ctx = leave_frames(w.ctx, st);
+    const Ctx ctx = leave_frames(w, st);
     if (is_banked(to)) st.set_bank(ar, bank_of(to));
     const bool ours = is_ours(w, ctx, to);
     if (!ours && w.f != MAIN && kind != EdgeKind::Indirect && sets_stack(to)) {
@@ -1243,7 +1249,7 @@ std::vector<Loc> Analyzer::indirect(Walk& w, const State& st, E dest, JumpKind k
 /// Jump to an address held in an AST.
 void Analyzer::transfer(Walk& w, const State& st, E dest, JumpKind kind, Cause cond) {
     const auto targets = indirect(w, st, dest, kind, cond);
-    const Ctx ctx = leave_frames(w.ctx, st);
+    const Ctx ctx = leave_frames(w, st);
     const auto back = return_address(w, st);
     const bool fixed_stack = kind == JumpKind::Ret && w.f != MAIN && !ar.base_offset(st.r[reg::SP]).first;
     const bool pushed = back && by_hand(w, st, *back);
@@ -1317,14 +1323,14 @@ std::optional<State> Analyzer::enter(Walk& w, const State& st, const std::vector
             if (back.next) {
                 ctx = frame_ids.get_or({w.ctx, w.at}, [&] {
                     f[g].copies++;
-                    frames.push_back({w.ctx, w.at, g, st.r[reg::SP]});
+                    frames.push_back({w.ctx, w.at, g});
                     return static_cast<Ctx>(frames.size() - 1);
                 });
                 // The stack pointer can have another name than last time. Then the
                 // scopes in this frame see that too and are walked again.
-                frames[ctx].slot = st.r[reg::SP];
+                f[w.f].slots[ctx] = st.r[reg::SP];
             } else {
-                ctx = leave_frames(w.ctx, st);
+                ctx = leave_frames(w, st);
             }
             State in = st;
             if (is_banked(t)) in.set_bank(ar, bank_of(t));
@@ -2658,6 +2664,7 @@ void Analyzer::run_passes(const std::function<void(const Analyzer&)>& progress) 
         changed |= find_wram_bank();
         find_certain();
         changed |= inline_stack_tricks();
+        changed |= find_routine_at_38();
         changed |= find_tail_calls();
         changed |= rescan();
         changed |= watch_tasks();
@@ -2995,6 +3002,27 @@ bool Analyzer::inline_stack_tricks() {
         changed = true;
     }
     return changed;
+}
+
+/// The byte that fills unused space is also the instruction `rst $38`. It only counts as code
+/// if the program is known to have a routine there. Returns whether that is new.
+bool Analyzer::find_routine_at_38() {
+    constexpr uint8_t RST_38 = 0xFF;
+    if (calls_38 || rom->byte(0x38) == RST_38) return false;
+    for (const ScopeId s : live_scopes()) {
+        if (!certain.contains(s) || sc[s].dead) continue;
+        const auto& code = sc[s].instrs;
+        calls_38 = std::any_of(code.begin(), code.end(), [&](const Instr& i) {
+            return i.op == RST_38 && !i.cb && i.addr() < 0x8000 && byte_near(i.loc, 1) != RST_38;
+        });
+        if (!calls_38) continue;
+        looks_like_code.clear();
+        for (const JumpId j : live_jumps()) {
+            if (jumps[j].targets.empty()) rewalk(jumps[j].scope);
+        }
+        return true;
+    }
+    return false;
 }
 
 /// How far each scope is from what is certain: the fewest guesses on the way there
