@@ -496,7 +496,6 @@ std::optional<std::vector<Values::Def>> Values::sources(E e) {
     return out;
 }
 
-/// The same, remembered. Null if it is unknown.
 /// The stack pointer that the address of what `e` stands for is relative to, if it is one
 /// that a routine was entered with.
 std::optional<E> Values::on_stack_of(E e) const {
@@ -509,6 +508,7 @@ std::optional<E> Values::on_stack_of(E e) const {
     return b.op == Op::In && b.b == reg::SP ? base : std::nullopt;
 }
 
+/// The same as `sources`, remembered. Null if it is unknown.
 const std::vector<Values::Def>* Values::defs_of(Atom x) {
     if (const auto* known = defs.get(x)) return known;
     if (sets.size() > MANY_SETS) {

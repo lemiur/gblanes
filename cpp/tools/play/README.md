@@ -39,14 +39,18 @@ game got.
 | open | the listing leaves it open, or its symbols cannot be looked up any more |
 | misled by a store ... | wrong because of a store that is listed `at anywhere` or `at about ...`; the listing assumes that those do not hit known cells |
 | not compared | the listing shows this code as part of another routine than the one that ran |
-| `WRONG`, `MISSING`, `IMPOSSIBLE` | the first of each kind, with the step it happened at |
+| `WRONG`, `MISSING` | a claim that failed, and where the game left the listing, with the step this first happened at. The first 25 of each |
+| `IMPOSSIBLE` | code that ran although the listing says `never runs`. At most 8, by address |
+| `RETURN` | a return that went to an unexpected place. At most 8, by address |
 
 If the listing tells several readings by one instruction apart (`@00:0150#2`), none of them
 is compared: the player only knows the last one. The same goes for what is wrong on a
 line that says `(other copies differ)`: another copy may have run.
 
-`ALL=1` in the environment lists all of them. `WATCH=bb:aaaa` lists who wrote what
-the instruction at that address reads.
+`ALL=1` in the environment lists every `WRONG` and `MISSING`; the other two always stop at 8.
+`WATCH=bb:aaaa` lists who wrote what the instruction at that address reads. `ELSEWHERE=1`
+lists the lines that ran as part of another routine than the one they are shown in, with
+the routines that were running when this first happened.
 
 Two reports that are not mistakes of the listing are known. If code that was reached
 by a jump runs a second time inside itself, the player looks up the values of the

@@ -76,7 +76,7 @@ into a circuit for the solver in `sat`. Only its answer "impossible" counts; aft
 conflicts, or if there are more than 400 nodes, it says "possible". Conditions that large
 are rare: of five games it was tried with, only the listing of `X` changed.
 
-Two things to know before changing it:
+Four things to know before changing it:
 
 - Trees that belong to calculating with a word a byte at a time are left as they are,
   even if they are known: halves, the carry between them, and a high byte with that

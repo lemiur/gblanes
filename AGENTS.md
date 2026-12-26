@@ -5,20 +5,6 @@ design and why the rules are what they are: read its section on what you are abo
 document and the code disagree, the code is right; correct the document. All commands are run from
 the top folder of the repository.
 
-- [What the program does](#what-the-program-does)
-- [Map of the repository](#map-of-the-repository)
-- [How the analysis works](#how-the-analysis-works)
-- [Build and test](#build-and-test)
-- [Checks beyond the tests](#checks-beyond-the-tests)
-- [Changing the analyzer](#changing-the-analyzer)
-- [Coding style](#coding-style)
-- [Pitfalls](#pitfalls)
-- [Settled](#settled)
-- [Tried and measured](#tried-and-measured)
-- [When to stop](#when-to-stop)
-- [Working next to other agents](#working-next-to-other-agents)
-- [Never](#never)
-
 ## In short
 
 - `cpp/` is the analyzer. The Rust version is the first one, kept as it was: do not change it.
@@ -157,6 +143,8 @@ needs that as well, or two rules can undo each other forever. See
 - `walk` goes through a scope with `step`. `State::exec` does what an instruction does;
   `State::load` and `State::store` decide what a memory access gives and what it may have
   overwritten. Jumps, calls and returns go through `jump`, `call`, `ret` and `transfer` to `edge`.
+- Code that first loads a new stack pointer starts the program over (`sets_stack`,
+  `start_over`). It is no part of the routine or handler that goes there.
 - `under` adds the condition of a branch. If it contradicts the others, the edge is dead: the code
   is walked, but does not count where paths meet.
 - `merge` puts states together. What differs becomes a `Phi`. Only conditions that all parents
@@ -190,7 +178,8 @@ Functions that look at the structure of a tree expect an evaluated one, so call 
 3. `find_targets` turns values into targets. `plausible` asks whether there can be code
    (`starts_well`, `leads_nowhere_bad`). `table_end` and `wide_table_end` say where a table ends,
    `fill_gaps` reads entries between those that were found, `row_of_jumps` recognizes rows of
-   `jp`, and `given_targets` takes what callers hand over as plain numbers.
+   `jp`, and `given_targets` takes what callers hand over as plain numbers. `drop_half_cleared`
+   takes out what is left of an address while a loop clears it.
 4. If values are missing, `follow_pointers` asks `Values::solve`, and `finish` for the ways that
    were left over. `add_witnessed` adds what was seen in play.
 5. `reject_bad_targets` takes out what runs into an illegal opcode or is out of step with better
@@ -217,12 +206,13 @@ Functions that look at the structure of a tree expect an evaluated one, so call 
 |---|---|
 | `too many combinations to try them all` | `solve`, `expand`, `rank` |
 | `nothing limits the table index` | the condition got lost: `merge`, `under`, or `rows_of_checks` does not see it |
-| `N computed targets do not look like code` | `plausible` and what it calls; is the bank right? |
+| `N computed targets do not look like code` | `plausible` and what it calls; is the bank right? For a cleared address `drop_half_cleared` |
 | a table is too long or too short | `table_end`, `wide_table_end`, `code_starts` |
 | `depends on …` | the symbol that is named: where does it get its value? |
 | code was found and is gone again | `rejected`, `out_of_step`, `doubts` |
 | wrong register or cell | `merge_register`, `agree`, `apply_one`, `State::load`, `State::store` |
 | wrong or estimated address | `find_pointers`, `Values::reach`, `around_loop`, `through_loop` |
+| unknown addresses in a large game | `MAX_WORK` and `MANY_SETS` in `values.cpp`. The summary only says if the first was reached |
 | a list is called complete and is not | the end of `find_targets`, `keep_stored_together` |
 | `never` or `never runs`, but it happens | `under`, `Arena::possible`; is it the same reading, copy or round? |
 
@@ -243,6 +233,7 @@ GCC or Clang, with the programs in the build folder itself:
 
 - Release is the default. A full build takes about 1.5 minutes with three threads.
 - MSVC gives no warnings with `/W4`. Keep it that way. GCC and Clang get `-Wall -Wextra`.
+  GCC 15 gives 19 older ones: missing initializers, and `free-nonheap-object` in `Values::atoms`.
 - `-DGBLANES_ASAN=ON` builds with AddressSanitizer, in a folder of its own. With MSVC the tests
   hang silently if the folder of `cl.exe` is not in `PATH`.
 
@@ -286,6 +277,7 @@ exit code is 0 even if something is wrong.
 | `registers: K of T known, W of those wrong` | seven registers at each instruction in ROM that ran. `known`: all values are numbers |
 | `pointers: U used, R right …, W wrong, X unknown` | instructions that use BC, DE or HL as an address. `right` includes estimates |
 | `computed jumps: … W of those wrong; N others miss a target` | `wrong`: the list was called complete, but the jump went somewhere else |
+| `values: N stores through pointers were given up on` | only if `MAX_WORK`, `MAX_SETS` or the time limit was reached: more addresses are unknown than would have to be |
 
 What is `wrong` or `impossible` is a false claim, unless it comes from a store `at anywhere` or
 `at about` that the listing names, from code that is missing, or from the emulator.
@@ -473,10 +465,9 @@ There is no formatter. Go by the code around yours.
   tests use the folder in `TMP` and `TEMP`, or `TMPDIR` on Linux.
 - `--listings` writes nothing for ROMs that are finished in the output folder. Two ROMs that only
   differ in `.gb` and `.gbc` write the same listing.
-- Many test ROMs jump anywhere on purpose, such as `tables` and `doubts`. In `recall` they run
-  into nonsense, and that says nothing. `merge`, `bounds`, `far` and `oldbank` do not.
-- `recall` once started Color games with the registers of an older Game Boy. If a wrong value
-  makes no sense, check it in SameBoy first.
+- Many test ROMs can jump anywhere, such as `tables`, `doubts` and `cleared`. In `recall` they
+  run into nonsense, and that says nothing. `merge`, `bounds`, `far` and `oldbank` do not.
+- If a wrong value in `recall` makes no sense, check it in SameBoy first.
 - A symbol means the last time that something happened. In this round of a loop and in the one
   before, it has the same name and another value: see
   [Going back in time](cpp/README.md#going-back-in-time).

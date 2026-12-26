@@ -1,7 +1,8 @@
 // Check the analysis against reality: emulate a game with random input, note
-// every ROM instruction it executes, and list those the analysis missed. Also
-// compare the register values the analysis is certain of with the real ones, and
-// the addresses that pointers can have with those they had.
+// every ROM instruction it executes, and count those the analysis missed. Up to 15
+// places where the game left the known code are listed. Also compare the register
+// values the analysis is certain of with the real ones, the addresses that pointers
+// can have with those they had, and the targets of computed jumps with where they went.
 //
 //     recall <rom> [million instructions] [time limit in seconds]
 //
@@ -10,7 +11,9 @@
 // instruction decoder with the analyzer but none of its semantics.
 //
 // Setting the environment variable TRACE=bb:aaaa prints what led to the first
-// execution of a location instead. WRONG=1 lists examples of wrong values.
+// execution of a location instead. WRONG=1 lists examples of wrong values, and of
+// jumps with missing targets. OPEN=1 lists the instructions whose address is unknown,
+// and why. WITNESSES=file writes where computed jumps went, for `gblanes --witnesses`.
 // LISTING=folder also writes the files that `gblanes` writes, so that a large game
 // does not have to be analyzed twice.
 

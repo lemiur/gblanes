@@ -30,8 +30,10 @@ Studio 2022 or newer, or another compiler with `std::format`.
 this folder is too long for it: set `CARGO_TARGET_DIR` to a short path.
 
 The Rust version stops after 120 seconds unless told otherwise (`--time-limit`);
-the C++ version runs until it is done. If the analysis was cut short, the results
-start with `INCOMPLETE`, and anything in them may still have changed.
+the C++ version runs until it is done. If the analysis was cut short, a line near the
+top of the summary starts with `INCOMPLETE`, and anything in the results may still have
+changed. The summary is printed and is at the top of the listing; in the JSON,
+`incomplete` has the reason.
 
 Most of the data is kept in a temporary file that is deleted at the end, not in
 memory. `--scratch <dir>` puts it in another folder; a fast drive helps. `--memory
@@ -69,6 +71,7 @@ characters is cut off with `…`.
 | `B_irq@00:0150` | an interrupt handler that does not restore `B` may have run there |
 | `[?:$D000]` | the cell at `$D000` in the RAM bank that is selected, where it is not known which one that is |
 | `[$C000]_powerup` | RAM nobody has written yet |
+| `A_long@00:0150` | what that instruction left in `A`; the AST is too long to repeat it, but `--export` writes it out |
 | `lo(A@00:0150 + $80)` | only the low byte, where the sum can be more than a byte and is used in a word |
 | `stop $01` | the byte after `stop` is not zero |
 | `if ... == $00` | condition of the lane that takes the jump |
@@ -194,8 +197,9 @@ Decisions worth knowing:
 
 The tests analyze the small programs in `tests/roms` (assembled with RGBDS) and
 compare the results with their sources. `recall` plays a game in a small emulator
-with random input for 20 million instructions and lists every ROM instruction
-that ran but was not found. It also compares the values the analysis is certain of,
+with random input for 20 million instructions and counts the ROM instructions
+that ran but were not found. It lists at most 15 places where the game left the known
+code. It also compares the values the analysis is certain of,
 the addresses that pointers can have, and the targets of computed jumps, with those that
 occurred; `WRONG=1` in the environment lists where they differ. The Rust version has fewer tests and a
 simpler `recall`: `cargo test --release` and `cargo run --release --example recall`.

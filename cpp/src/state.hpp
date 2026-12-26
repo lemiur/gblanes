@@ -235,11 +235,12 @@ E tree_of(Arena& ar, Key k, Content c);
 /// runs of them as one.
 Content content_of(const Arena& ar, Key k, E v);
 
+/// Whether any of these addresses is in video memory.
+bool in_video_memory(const Ranges& reach);
+
 /// ASTs for every register, plus the memory cells written so far. A cell that is
 /// absent still holds whatever it held when the routine was entered; this is the
 /// only way to say so, which is why `set` needs to know the origin.
-bool in_video_memory(const Ranges& reach);
-
 struct State {
     Registers r{};
     PMap mem;

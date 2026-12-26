@@ -1146,7 +1146,6 @@ void Analyzer::ret(Walk& w, State st, Cause cond) {
     arrive(w, std::move(st), v, cond, false);
 }
 
-/// Call an address held in an AST.
 /// Remember where a call has just put its return address, and what is pushed on
 /// top of that.
 void Analyzer::note_stack(const State& st) {
@@ -1155,6 +1154,7 @@ void Analyzer::note_stack(const State& st) {
     for (int n = -STACK_ROOM; n < 2; n++) call_stack.insert(plain_cell(static_cast<uint16_t>(*sp + n)), {1, 0});
 }
 
+/// Call an address held in an AST.
 std::optional<State> Analyzer::call_to(Walk& w, State st, E dest, Loc next, Cause cond) {
     const E hi = ar.k(addr_of(next) >> 8);
     const E lo = ar.k(addr_of(next) & 0xFF);
@@ -1589,14 +1589,14 @@ bool Analyzer::rescan() {
     return changed;
 }
 
-/// Fill a call site's values into the results of one callee. With `Named`,
-/// results that depend on more than the inputs are named after the site;
-/// otherwise they keep referring to the callee's own symbols.
 bool Analyzer::same_bank(E a, E b) const {
     const E x = selected_work_bank(ar, a), y = selected_work_bank(ar, b);
     return x == y;
 }
 
+/// Fill a call site's values into the results of one callee. With `Named`,
+/// results that depend on more than the inputs are named after the site;
+/// otherwise they keep referring to the callee's own symbols.
 std::optional<State> Analyzer::apply_one(SiteId site, FuncId g, Results how) {
     const bool name = how == Results::Named;
     // Nothing below adds routines or sites, so these stay valid.
@@ -3313,8 +3313,6 @@ bool Analyzer::find_pointers(Values& v) {
     return changed;
 }
 
-/// Work out where computed pointers lead, and try again on jumps that could not be
-/// evaluated path by path.
 /// What was seen in play is a fact, whatever the analysis thinks of it.
 void Analyzer::add_witnessed(Jump& j) const {
     const auto seen = opt.witnesses.find(j.loc);
@@ -3354,6 +3352,8 @@ std::optional<Solved> Analyzer::finish(Values& v, JumpId id) {
     return out;
 }
 
+/// Work out where computed pointers lead, and try again on jumps that could not be
+/// evaluated path by path.
 bool Analyzer::follow_pointers() {
     Values v(*this, stores());
     v.spread();

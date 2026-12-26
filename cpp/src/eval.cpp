@@ -1542,11 +1542,11 @@ Found Analyzer::find_targets(JumpId id, const Solved& s) {
         addresses.insert(addr_of(t));
     }
     for (const Loc t : nonsense) addresses.insert(addr_of(t));
-    // When most of the values are nonsense, the rest is luck. Addresses a task
-    // switcher takes from a stack are the exception.
     // If only the bank is unknown, a handful of banks that fit is still a useful
     // guess: most banks hold something else at that address.
     const bool few_banks = addresses.size() == 1 && direct <= 4;
+    // When most of the values are nonsense, the rest is luck. Addresses a task
+    // switcher takes from a stack are the exception.
     // Two out of three random addresses look like code, so in a long list even a
     // few that do not mean that it was not a list of addresses.
     const size_t tolerated = direct > 32 ? direct / 8 : direct / 2;

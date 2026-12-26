@@ -935,10 +935,10 @@ private:
 
     void step(uint16_t at_pc, uint8_t opcode);
     void interrupt(uint16_t from, uint16_t handler);
-    /// The instruction is done and the CPU is at `next`.
     /// WATCH=bb:aaaa: who wrote what this instruction reads, for looking into a fault.
     optional<Loc> watched = std::getenv("WATCH") ? optional(read_loc(std::getenv("WATCH"))) : std::nullopt;
     std::map<std::tuple<string, uint16_t, uint8_t>, uint64_t> sources;
+    /// The instruction is done and the CPU is at `next`.
     void finish(uint16_t next, bool by_interrupt);
     void check(Line& line, const Registers& after, bool taken, Loc next, uint32_t sp_after);
     const Frame* owner(const Line& line) const;

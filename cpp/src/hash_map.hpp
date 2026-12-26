@@ -4,8 +4,9 @@
 // number, and through that the order of alternatives in the output. So the order
 // must not depend on the compiler or its standard library. This is the layout of
 // Rust's `HashMap` ("SwissTable": 16 control bytes probed at once, triangular
-// probing, 7/8 load) combined with FxHash, step for step. That keeps the output
-// byte for byte the same as that of the original Rust program.
+// probing, 7/8 load) combined with FxHash, step for step, from the time when both
+// versions wrote the same files. They do not any more, but with another order the
+// listings would change.
 
 #pragma once
 

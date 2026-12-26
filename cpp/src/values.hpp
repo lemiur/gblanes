@@ -30,10 +30,10 @@ public:
     /// Computed stores that could be anywhere because working it out took too long.
     size_t given_up = 0;
 
-    /// Where a pointer used in scope `s` can lead.
     /// Addresses of code that are stored through pointers, as when a task is given
     /// its first return address.
     std::vector<Loc> planted();
+    /// Where a pointer used in scope `s` can lead.
     Ranges reach(ScopeId s, E addr);
 
     /// Values of a jump's destination, bank and table address.
