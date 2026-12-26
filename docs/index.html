@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>gblanes: a static analyzer for Game Boy games</title>
+<meta name="description" content="What gblanes does, how it developed from 23 to 26 December 2026, what each step brought, and what does not work yet.">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Cabin:wght@400;500;600;700&display=swap">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#10120d);--ink:light-dark(#14160f,#ebece2);--mute:light-dark(#5b5e50,#a5a898);--line:light-dark(#cdd0bd,#3b4030);--hot:light-dark(#a3124c,#ff86ae);--lcd:light-dark(#b3c04a,#1c2610);--lcdink:light-dark(#17210a,#d3df83);--lcdline:light-dark(#5f6e1a,#7f9038);--tint:light-dark(#eff2d9,#1a2011);--mid:light-dark(#cdd68a,#3c4a1e);--dark:light-dark(#46561a,#b9c867)}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.55 Cabin,"Gill Sans",Calibri,sans-serif;overflow-x:clip}
+.in{max-width:1080px;margin:0 auto;padding-inline:20px}
+h1{font-size:clamp(34px,5.6vw,52px);line-height:1.05;margin:0 0 14px;font-weight:600;text-wrap:balance}
+h2{font-size:30px;line-height:1.15;margin:0 0 8px;font-weight:600}
+h3{font-size:22px;line-height:1.2;margin:0 0 8px;font-weight:600}
+p{margin:0 0 12px;max-width:700px}a{color:inherit;text-decoration-color:var(--hot);text-underline-offset:3px}
+a:focus-visible{outline:2px solid var(--hot);outline-offset:2px}
+code,pre{font-family:ui-monospace,Consolas,monospace}code{font-size:.88em;overflow-wrap:anywhere}
+section{padding-block:clamp(36px,5vw,64px)}
+.hero{background:var(--lcd);color:var(--lcdink)}
+.hero p{font-size:19px;line-height:1.45}.hero a{text-decoration-color:currentColor}
+.hero .go a{display:inline-block;border:1.5px solid var(--lcdink);border-radius:4px;padding:11px 16px;text-decoration:none;font-weight:600;margin:0 8px 8px 0}.hero .go a:first-child{background:var(--lcdink);color:var(--lcd)}
+.hero pre{background:var(--lcdink);color:var(--lcd);margin:22px 0 12px;padding:16px 18px;font-size:14.5px;line-height:1.6;overflow-x:auto;border-radius:4px}
+.hero pre b{font-weight:400;box-shadow:inset 0 -2px var(--hot)}
+.tint{background:var(--tint)}
+.bars{display:grid;gap:14px;margin:20px 0 18px;max-width:820px}
+.bars div{display:grid;grid-template-columns:210px 1fr;gap:4px 16px;align-items:center}
+.bars i{display:block;height:34px;background:linear-gradient(to right,var(--dark) var(--v),var(--mid) 0);position:relative}
+.bars i::after{content:attr(data-v);position:absolute;left:10px;top:50%;transform:translateY(-50%);font-style:normal;font-weight:700;color:light-dark(#fff,#14180c)}
+.nums{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:20px 32px;margin:26px 0 8px}
+.nums b{display:block;font-size:34px;line-height:1.1;font-weight:600}
+ol.tl{list-style:none;margin:30px 0 0;padding:0}
+ol.tl>li{display:grid;grid-template-columns:150px 1fr;gap:4px 34px;padding:0 0 38px}
+.when{color:var(--mute);text-align:right;line-height:1.35;padding-top:3px}.when b{display:block;color:var(--ink)}
+.what{border-left:4px solid var(--mid);padding:0 0 2px 28px;position:relative}
+.what::before{content:"";position:absolute;left:-12px;top:5px;width:20px;height:20px;background:var(--dark);border:4px solid var(--bg);box-sizing:border-box}
+li.now .what::before{background:var(--hot)}li.now .what{border-left-style:dotted}
+.got{background:var(--tint);padding:12px 16px;max-width:700px;margin-top:14px}
+.got p:last-child{margin:0}
+.ch{display:grid;grid-template-columns:minmax(0,1fr) auto 20px auto;gap:4px 10px;margin:0;align-items:baseline}
+.ch dt{grid-column:1}.ch dd{margin:0;text-align:right;font-weight:600;white-space:nowrap}.ch dd.a{color:var(--hot);text-align:left}.ch span{color:var(--mute);text-align:center}
+.lim{display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:24px 40px;margin-top:22px}
+footer{border-top:1px solid var(--line);color:var(--mute);font-size:15px;padding-block:22px 40px}
+@media(max-width:640px){body{font-size:16px}ol.tl>li{grid-template-columns:1fr;padding-bottom:30px}.when{text-align:left;padding-left:32px}.when b{display:inline;margin-right:8px}.what{padding-left:28px}.bars div{grid-template-columns:1fr}.what::before{top:-22px}}
+</style>
+</head>
+<body>
+<div class="hero"><section class="in">
+<h1>gblanes reads Game Boy games without running them</h1>
+<p>It takes the machine code of a game and works out, for each instruction, what the registers and the memory can contain and where each jump can go. The result is a commented listing. This page explains how the tool came about, what each step brought, and what does not work yet.</p>
+<p class="go"><a href="https://github.com/lemiur/gblanes">Source code</a><a href="#timeline">Timeline</a></p>
+<pre>    ldh a, [$FF90]     ; A = [$FF90]_in
+    rst $28
+    …
+    add a, a           ; A = [$FF90]_in * 2
+    pop hl             ; HL = $015E
+    …
+    jp hl              ; to word[lo([$FF90]_in * 2) + $015E], <b>= 00:0166 00:016B 00:0170</b></pre>
+<p>Part of a real listing, slightly shortened. The number of the current screen is in <code>$FF90</code>, and the program jumps through a table of four addresses. gblanes lists three targets, because nothing in this program ever selects the fourth. The program is <a href="https://github.com/lemiur/gblanes/blob/main/tests/roms/states.asm">one of the tests</a>.</p>
+</section></div>
+
+<div class="tint"><section class="in">
+<h2>Where it stands</h2>
+<p>Games are played with random buttons in an emulator, and every instruction that runs is looked up in the listing. This is how much of that code the listing contains:</p>
+<div class="bars">
+<div><span>25 December, 3 pm</span><i style="--v:80.9%" data-v="80.9%"></i></div>
+<div><span>25 December, 4 pm</span><i style="--v:80.9%" data-v="80.9%"></i></div>
+<div><span>26 December, noon</span><i style="--v:87.5%" data-v="87.5%"></i></div>
+</div>
+<p>All three versions were given the same 36 ROMs, part of a random sample of 120 from a set of 1,606. The rest of the sample is still running. Between the first two, five errors were corrected. That made claims more reliable, but found no additional code.</p>
+<div class="nums">
+<div><b>23 of 36</b>sample ROMs with every executed instruction found, up from 19</div>
+<div><b>4 of 36</b>with less than half of it found, down from 7</div>
+<div><b>13</b>errors found since 25 December in which a listing claimed something false. All are fixed, each with a test</div>
+<div><b>69</b>tests, which pass with two compilers and give identical listings</div>
+</div>
+</section></div>
+
+<section class="in" id="timeline">
+<h2>Timeline</h2>
+<p>Four days in December 2026. Two terms appear again and again. A <b>computed jump</b> goes to an address that the program works out while it runs, so the code alone does not show where. A <b>pointer</b> is such an address for loading or storing data.</p>
+<ol class="tl">
+<li><div class="when"><b>23 December</b>night</div><div class="what">
+<h3>A first version in Rust</h3>
+<p>The program starts where the console starts and follows every path the code can take. It calls such a path a lane. Where paths meet with different contents, the unknown gets a name, and the analysis goes on with formulas in place of numbers. When all lanes are done, it works out the computed jumps and starts new lanes at their targets, until nothing new turns up.</p>
+<div class="got"><p>Listings for 17 ROMs. But everything was kept in memory, more than 20 GB for some games, and a run stopped after two minutes by default.</p></div>
+</div></li>
+
+<li><div class="when"><b>23 December</b>morning</div><div class="what">
+<h3>The same tool in C++, byte for byte</h3>
+<p>Before changing anything, the C++ version had to write exactly the same files. That way, every later difference is a deliberate one. The comparison covered the 17 ROMs, the longest of them for their first passes only, and about 2,800 runs on randomly picked ROMs.</p>
+<div class="got"><p>No differences. It also exposed an error in the original: a jump table that had been copied to RAM was looked up in the wrong place, which gave <i>Kirby</i> and <i>Harvest Moon</i> one false target each.</p></div>
+</div></li>
+
+<li><div class="when"><b>23 December</b>afternoon</div><div class="what">
+<h3>Pointers get addresses</h3>
+<p>Until then, the listing only noted that a store went to an unknown place. Now each pointer is worked out where it is used, and the listing says whether it is one address, several, an estimate (“about”), or not known (“anywhere”). Formulas are only evaluated when their value matters, and most of the data moved from memory to a temporary file.</p>
+<div class="got"><p><i>Pokémon Blue</i> used 26 GB before and still had not finished. Now it took 12 minutes and 3.3 GB, and 0.6 GB a day later.</p></div>
+</div></li>
+
+<li><div class="when"><b>24 December</b>midday</div><div class="what">
+<h3>A check by something that knows nothing of gblanes</h3>
+<p>A listing is assembled back into a ROM and played in <a href="https://github.com/LIJI32/SameBoy">SameBoy</a>, an accurate emulator. For every line that runs, a program compares what the listing says with what happens.</p>
+<div class="got"><p>All 12 rebuilt games were identical to the originals. The check also found real errors, such as misread jump tables and wrong ROM banks, and it disproved an earlier report that no register value was wrong.</p>
+<dl class="ch"><dt>Executed code found in <i>Pocket Love</i></dt><dd>81%</dd><span>→</span><dd class="a">100%</dd></dl></div>
+</div></li>
+
+<li><div class="when"><b>24 December</b>afternoon</div><div class="what">
+<h3>Large games come to an end</h3>
+<p>One false jump target leads to bytes that are not code. Read as code, they contain more jumps, and so on. New rules stop this. For example, a jump table ends where known code begins, and code that overlaps better-founded code is dropped.</p>
+<div class="got"><dl class="ch"><dt><i>Mole Mania</i></dt><dd>never</dd><span>→</span><dd class="a">23 min</dd><dt><i>Harvest Moon</i></dt><dd>22 min</dd><span>→</span><dd class="a">2 min</dd><dt><i>Pokémon Blue</i></dt><dd>10 min</dd><span>→</span><dd class="a">5–6 min</dd></dl>
+<p style="margin-top:10px">Of 708 random ROMs, 707 finished within 40 seconds. The price: a few real instructions that had only been found by way of false code were lost, such as 4 in <i>Kirby</i>.</p></div>
+</div></li>
+
+<li><div class="when"><b>25 December</b>midday</div><div class="what">
+<h3>Small formulas are settled by trying every value</h3>
+<p>Rules for simplifying formulas always miss something. But of 42,784 formulas in seven games, 96% depend on at most 16 unknown bits. That is at most 65,536 cases, so the program simply tries them all. This is a proof, not a test.</p>
+<div class="got"><dl class="ch"><dt>Instructions with estimated addresses in <i>Kirby</i></dt><dd>197</dd><span>→</span><dd class="a">25</dd></dl></div>
+</div></li>
+
+<li><div class="when"><b>25 December</b>early afternoon</div><div class="what">
+<h3>Loops are followed to their exact end</h3>
+<p>If a pointer moved in a loop of unknown length, it was followed for 20 rounds, and the rest was estimated. Now the loop is gone through with every number that its counters can have. An estimate is left only where the end depends on something that cannot be known, or takes too many steps.</p>
+<div class="got"><dl class="ch"><dt>Estimated addresses in 17 listings, together with the step before</dt><dd>1,854</dd><span>→</span><dd class="a">1,184</dd></dl>
+<p style="margin-top:10px">Not everything improved: in <i>Prehistorik Man</i>, more code is now rated as a guess.</p></div>
+</div></li>
+
+<li><div class="when"><b>25 December</b>afternoon</div><div class="what">
+<h3>Asking for a reason behind every claim finds five errors</h3>
+<p>The method was written down exactly, with a reason for each thing a listing calls certain. In five places there was no good reason, and small programs showed that the claims could be false. One example: if a program stores through one pointer, what is behind another pointer may have changed too, because both can be the same address.</p>
+<div class="got"><p>All five are fixed, each with a test. In SameBoy, about 125,000 lines from 15 games were compared for each version.</p>
+<dl class="ch"><dt>Lines whose claims failed</dt><dd>25</dd><span>→</span><dd class="a">20</dd></dl></div>
+</div></li>
+
+<li><div class="when"><b>25–26 December</b>evening to midday</div><div class="what">
+<h3>Eight more errors, and far fewer gaps</h3>
+<p>Three more errors were known by then, such as mixing up what a loop read in this round and in the one before. Five others turned up while comparing games. In one, a single <code>ret</code> started several routines in a row, and all but one were overlooked.</p>
+<p>In addition, the search for jump targets now follows each call back to the place it came from, reads tables whose entries hold more than an address, and uses a small solver to rule out conditions that can never hold together.</p>
+<div class="got"><p>Executed instructions that are missing from the listing:</p>
+<dl class="ch"><dt><i>Another Bible</i></dt><dd>2,711</dd><span>→</span><dd class="a">0</dd><dt><i>The Game of Harmony</i></dt><dd>834</dd><span>→</span><dd class="a">2</dd><dt><i>Aero Star</i></dt><dd>659</dd><span>→</span><dd class="a">0</dd><dt>All 36 sample ROMs</dt><dd>13,620</dd><span>→</span><dd class="a">8,924</dd></dl></div>
+</div></li>
+
+<li class="now"><div class="when"><b>26 December</b>midday</div><div class="what">
+<h3>Now: the final comparison is running</h3>
+<p>The current version is going through the 17 games and the 120 sample ROMs. After that, its listings are played in SameBoy again. The numbers on this page are the state at midday and will be updated.</p>
+</div></li>
+</ol>
+</section>
+
+<div class="tint"><section class="in">
+<h2>What does not work yet</h2>
+<div class="lim">
+<div><h3>Games with their own script language</h3><p>Some games contain an interpreter for scripts. Where it jumps depends on data that gblanes does not understand as a program. In <i>Harvest Moon</i>, 554 of 3,116 executed instructions are missing. The version before missed 479.</p></div>
+<div><h3>Code that replaces other code in RAM</h3><p>gblanes keeps only one image of the code in RAM. A test ROM for the processor that loads one test after another to the same place is therefore described wrongly in part.</p></div>
+<div><h3>Growing listings</h3><p>The analysis of <i>Link’s Awakening</i> is about twice as large as the day before. Whether all of the additional code is real has not been established.</p></div>
+<div><h3>Limits of the measurements</h3><p>Random buttons rarely get far into a game. Code that never ran in the emulator was not compared, so these numbers can disprove a listing, but not prove it.</p></div>
+</div>
+</section></div>
+
+<footer class="in">
+<p>Games are named only to report results. Neither this page nor the repository contains commercial games or listings of them. The ROMs in the repository are small test programs written for this project. This project is not affiliated with Nintendo or any publisher.</p>
+</footer>
+</body>
+</html>

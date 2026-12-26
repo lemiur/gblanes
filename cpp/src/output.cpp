@@ -1,0 +1,1609 @@
+#include "output.hpp"
+
+#include <algorithm>
+#include <format>
+#include <iterator>
+#include <string_view>
+
+namespace gblanes {
+
+namespace {
+
+constexpr const char* REGS[NREG] = {"A",  "B",  "C",  "D",  "E",   "H",       "L",         "Zf",
+                                    "Nf", "Hf", "Cf", "SP", "IME", "ROMbank", "ROMbankHi", "RAMbank", "RAMon", "BankMode"};
+constexpr const char* INTERRUPTS[] = {"VBlank", "LCD", "Timer", "Serial", "Joypad"};
+constexpr const char* ELLIPSIS = "\xE2\x80\xA6";
+
+/// Hardware register names from the Pan Docs.
+const char* hardware(uint16_t a) {
+    switch (a) {
+        case 0xFF00: return "P1";
+        case 0xFF01: return "SB";
+        case 0xFF02: return "SC";
+        case 0xFF04: return "DIV";
+        case 0xFF05: return "TIMA";
+        case 0xFF06: return "TMA";
+        case 0xFF07: return "TAC";
+        case 0xFF0F: return "IF";
+        case 0xFF10: return "NR10";
+        case 0xFF11: return "NR11";
+        case 0xFF12: return "NR12";
+        case 0xFF13: return "NR13";
+        case 0xFF14: return "NR14";
+        case 0xFF16: return "NR21";
+        case 0xFF17: return "NR22";
+        case 0xFF18: return "NR23";
+        case 0xFF19: return "NR24";
+        case 0xFF1A: return "NR30";
+        case 0xFF1B: return "NR31";
+        case 0xFF1C: return "NR32";
+        case 0xFF1D: return "NR33";
+        case 0xFF1E: return "NR34";
+        case 0xFF20: return "NR41";
+        case 0xFF21: return "NR42";
+        case 0xFF22: return "NR43";
+        case 0xFF23: return "NR44";
+        case 0xFF24: return "NR50";
+        case 0xFF25: return "NR51";
+        case 0xFF26: return "NR52";
+        case 0xFF40: return "LCDC";
+        case 0xFF41: return "STAT";
+        case 0xFF42: return "SCY";
+        case 0xFF43: return "SCX";
+        case 0xFF44: return "LY";
+        case 0xFF45: return "LYC";
+        case 0xFF46: return "DMA";
+        case 0xFF47: return "BGP";
+        case 0xFF48: return "OBP0";
+        case 0xFF49: return "OBP1";
+        case 0xFF4A: return "WY";
+        case 0xFF4B: return "WX";
+        case 0xFF4D: return "KEY1";
+        case 0xFF4F: return "VBK";
+        case 0xFF51: return "HDMA1";
+        case 0xFF52: return "HDMA2";
+        case 0xFF53: return "HDMA3";
+        case 0xFF54: return "HDMA4";
+        case 0xFF55: return "HDMA5";
+        case 0xFF56: return "RP";
+        case 0xFF68: return "BCPS";
+        case 0xFF69: return "BCPD";
+        case 0xFF6A: return "OCPS";
+        case 0xFF6B: return "OCPD";
+        case 0xFF70: return "SVBK";
+        case 0xFFFF: return "IE";
+        default: return nullptr;
+    }
+}
+
+template <class... Args>
+void put(std::string& out, std::format_string<Args...> text, Args&&... args) {
+    std::format_to(std::back_inserter(out), text, std::forward<Args>(args)...);
+}
+
+std::string quote(std::string_view s) {
+    std::string o = "\"";
+    for (const char c : s) {
+        if (c == '"' || c == '\\') {
+            o += '\\';
+            o += c;
+        } else if (static_cast<unsigned char>(c) < 0x20) {
+            put(o, "\\u{:04x}", static_cast<unsigned>(c));
+        } else {
+            o += c;
+        }
+    }
+    o += '"';
+    return o;
+}
+
+/// What `f` makes of each item, with `separator` in between.
+template <class Range, class F>
+std::string join(const Range& items, std::string_view separator, F f) {
+    std::string o;
+    bool first = true;
+    for (const auto& x : items) {
+        if (!first) o += separator;
+        first = false;
+        o += f(x);
+    }
+    return o;
+}
+
+template <class Range, class F>
+std::string list(const Range& items, F f) {
+    return "[" + join(items, ",", f) + "]";
+}
+
+std::string number(uint32_t n) { return std::to_string(n); }
+std::string quote_text(const std::string& s) { return quote(s); }
+
+/// Results can be larger than memory, so they are written in pieces of this size.
+constexpr size_t POURED = size_t{1} << 20;
+/// Write out a text once it is longer than `limit`, and go on with an empty one.
+void pour(std::string& text, std::ostream& to, size_t limit) {
+    if (text.size() <= limit) return;
+    to.write(text.data(), static_cast<std::streamsize>(text.size()));
+    text.clear();
+}
+std::string place(Loc l) { return quote(show_loc(l)); }
+
+/// The first items of a range, at most `max`.
+template <class Range>
+auto first_few(const Range& items, size_t max) {
+    std::vector<typename Range::value_type> out;
+    for (const auto& x : items) {
+        if (out.size() == max) break;
+        out.push_back(x);
+    }
+    return out;
+}
+
+/// Both sides of the first `separator`, if there is exactly one.
+std::optional<std::pair<std::string, std::string>> split_only(const std::string& text, std::string_view separator) {
+    std::optional<size_t> at;
+    int depth = 0;
+    for (size_t i = 0; i < text.size(); i++) {
+        if (text[i] == '(' || text[i] == '[') depth++;
+        if (text[i] == ')' || text[i] == ']') depth--;
+        // Inside brackets it is part of something else.
+        if (depth != 0 || text.compare(i, separator.size(), separator) != 0) continue;
+        if (at) return std::nullopt;
+        at = i;
+    }
+    if (!at) return std::nullopt;
+    return std::pair(text.substr(0, *at), text.substr(*at + separator.size()));
+}
+
+/// Cut a text off after 120 characters.
+void shorten(std::string& text) {
+    size_t chars = 0, cut = 0;
+    for (size_t i = 0; i < text.size(); i++) {
+        if ((text[i] & 0xC0) == 0x80) continue;  // inside a character
+        if (chars == 119) cut = i;
+        chars++;
+    }
+    if (chars > 120) {
+        text.resize(cut);
+        text += ELLIPSIS;
+    }
+}
+
+/// The register pair an instruction writes: 0 BC, 1 DE, 2 HL.
+std::optional<int> pair_written(const Instr& i) {
+    if (i.cb) return std::nullopt;
+    switch (i.op) {
+        case 0x22: case 0x32: case 0x2A: case 0x3A: case 0x09: case 0x19: case 0x29: case 0x39: case 0xF8:
+            return 2;
+        case 0xC1: case 0xD1: case 0xE1: case 0x01: case 0x11: case 0x21: case 0x03: case 0x13: case 0x23:
+        case 0x0B: case 0x1B: case 0x2B:
+            return i.op >> 4 & 3;
+        default: return std::nullopt;
+    }
+}
+
+/// The register pair an instruction uses as an address: 0 BC, 1 DE, 2 HL.
+std::optional<int> pair_used(const Instr& i) {
+    const int z = i.op & 7, y = i.op >> 3 & 7;
+    if (i.cb) return z == 6 ? std::optional(2) : std::nullopt;
+    switch (i.op) {
+        case 0x02: case 0x0A: return 0;
+        case 0x12: case 0x1A: return 1;
+        case 0x22: case 0x2A: case 0x32: case 0x3A: case 0x34: case 0x35: case 0x36: return 2;
+        default: break;
+    }
+    const bool uses_hl = i.op != 0x76 && i.op >= 0x40 && i.op < 0xC0 && (z == 6 || (i.op < 0x80 && y == 6));
+    return uses_hl ? std::optional(2) : std::nullopt;
+}
+
+/// `ldh [c], a` and `ldh a, [c]`.
+bool uses_c(const Instr& i) { return !i.cb && (i.op == 0xE2 || i.op == 0xF2); }
+
+bool between(Key k, Key first, Key last) { return k >= first && k <= last; }
+
+}  // namespace
+
+// ----- Names ----------------------------------------------------------------
+
+std::string Analyzer::key_name(Key k) const {
+    if (k < NREG) return REGS[k];
+    if (k == KEY_RET) return "return address";
+    if (k >= KEY_PAIR && k < KEY_PAIR + 3) {
+        static constexpr const char* PAIRS[] = {"BC", "DE", "HL"};
+        return PAIRS[k - KEY_PAIR];
+    }
+    if (is_sym(k)) return "[" + show(k & ~SYM) + "]";
+    const uint8_t bank = static_cast<uint8_t>(k >> 16);
+    const uint16_t addr = static_cast<uint16_t>(k);
+    std::string s = "[";
+    if (const char* name = hardware(addr)) {
+        s += name;
+    } else {
+        if (bank == 0xFF) {
+            s += "?:";
+        } else if (bank != 0) {
+            append_hex(s, bank, 1);
+            s += ':';
+        }
+        append_value(s, addr, 4);
+    }
+    s += ']';
+    return s;
+}
+
+std::string Analyzer::symbol_name(const Node& n, const std::string& key, FuncId within) const {
+    switch (n.op) {
+        case Op::In:
+            if (n.a == within) return key + "_in";
+            return key + "_in@" + show_loc(f[n.a].entry);
+        case Op::Phi: {
+            const Scope& s = sc[n.a];
+            std::string text = key + "@";
+            text += s.loc == EXIT ? "end of " + show_loc(f[s.func].entry) : show_loc(s.loc);
+            if (s.ctx != 0) text += "'" + std::to_string(s.ctx);
+            return text;
+        }
+        case Op::Out: {
+            const Site& s = sites[n.a];
+            return key + "_after@" + show_loc(s.loc) + (s.step > 0 ? "#" + std::to_string(s.step + 1) : "");
+        }
+        case Op::Vol:
+            if (n.b < NREG) return key + "_irq@" + ar.show_when(n.c);
+            return key + (ar.at_of(n.c) == SOMEWHERE ? "_now" : "_now@" + ar.show_when(n.c));
+        case Op::Long: return key + "_long@" + show_loc(n.a);
+        case Op::Init: return key + "_powerup";
+        default: return "unknown@" + show_loc(n.a);
+    }
+}
+
+std::string Analyzer::show(E root, FuncId within) const {
+    std::string text = ar.show(root, [this, within](E, const Node& n) -> std::string {
+        if (n.op == Op::Hw) return key_name(mem_key(0, static_cast<uint16_t>(n.a))) + "@" + ar.show_when(n.b);
+        return symbol_name(n, n.op == Op::Init ? key_name(n.a) : key_name(n.b), within);
+    });
+    if (ar.as_const(root)) return text;
+    if (const auto v = ar.number(root)) {
+        text += " (= ";
+        append_value(text, *v, ar.bits(root) > 8 ? 4 : 2);
+        text += ')';
+    }
+    return text;
+}
+
+std::string Analyzer::routine_name(FuncId id) const {
+    const Func& func = f[id];
+    if (func.kind.tag == Kind::Main) return "Main";
+    if (func.kind.tag == Kind::Interrupt) return std::string(INTERRUPTS[func.kind.n]) + "Interrupt";
+    const Loc l = func.entry;
+    if (addr_of(l) >= 0x8000) return std::format("Sub_RAM_{:04X}", addr_of(l));
+    return std::format("Sub_{:02X}_{:04X}", bank_of(l), addr_of(l));
+}
+
+// ----- Collecting -----------------------------------------------------------
+
+/// Walk a scope once more to see what each instruction does.
+std::vector<Report::Effects> Report::replay(Analyzer& a, ScopeId s) {
+    const Scope& sc = a.sc[s];
+    State st = *sc.entry;
+    std::vector<Effects> out;
+    for (size_t n = 0; n < sc.instrs.size(); n++) {
+        const Instr& i = sc.instrs[n];
+        const Flow flow = i.flow();
+        const auto here = [n](const auto& x) { return x.first == n; };
+        Effects fx;
+        if (flow.conditional()) fx.cond = st.condition(a.ar, flow.cond);
+        if (const auto pair = pair_used(i)) {
+            fx.used = a.ar.number(st.pair(a.ar, *pair));
+            if (!fx.used) fx.address = a.ar.eval(st.pair(a.ar, *pair));
+        } else if (uses_c(i)) {
+            if (const auto c = a.ar.number(st.r[reg::C])) fx.used = static_cast<uint16_t>(0xFF00 | *c);
+        }
+        if (flow.kind == Flow::Next) {
+            const State before = st;
+            Log log;
+            Env env = a.env(sc.func, s, i.loc, log);
+            const auto operand = std::find_if(sc.computed.begin(), sc.computed.end(), here);
+            if (operand != sc.computed.end()) env.operand = operand->second;
+            if (!i.cb && i.op == 0x76) fx.waits_for = st.arriving(env);
+            st.exec(env, i);
+            if (is_banked(i.loc) && !st.bank(a.ar)) st.set_bank(a.ar, bank_of(i.loc));
+            // Using a register as an address replaces its tree by the value, which
+            // is not a write.
+            for (Key r = 0; r < NREG; r++) {
+                if (st.r[r] != before.r[r] && st.r[r] != a.ar.eval(before.r[r])) fx.writes.push_back({r, st.r[r]});
+            }
+            if (!i.is_push()) {
+                for (const auto& [k, v] : log.writes) fx.writes.push_back({k, v});
+                st.mem.diff(before.mem, [&](Key k, int size, PMap::Maybe fresh, auto) {
+                    if (!is_sym(k) || !fresh) return;
+                    for (Key n = 0; n < Key{1} << size; n++) fx.writes.push_back({k + n, tree_of(a.ar, k + n, *fresh)});
+                });
+            }
+            fx.shown = fx.writes;
+            if (const auto p = pair_written(i)) {
+                const Key high = reg::B + 2 * static_cast<Key>(*p);
+                std::erase_if(fx.shown, [&](const Stored& x) { return x.key == high || x.key == high + 1; });
+                const E v = st.pair(a.ar, *p);
+                fx.shown.insert(fx.shown.begin(), {KEY_PAIR + static_cast<Key>(*p), v});
+            }
+        } else {
+            const auto after = std::find_if(sc.after_call.begin(), sc.after_call.end(), here);
+            if (after != sc.after_call.end()) st = after->second;
+        }
+        out.push_back(std::move(fx));
+    }
+    return out;
+}
+
+/// The alternatives a symbol stands for.
+std::vector<E> Report::definitions(Analyzer& a, E sym) {
+    const Node n = a.ar.node(sym);
+    std::vector<std::pair<FuncId, State>> from;
+    std::vector<E> out;
+    switch (n.op) {
+        case Op::Phi: {
+            const Scope& s = a.sc[n.a];
+            for (const Edge* e : a.arrivals(n.a)) from.emplace_back(s.func, e->state);
+            if (a.at_entry(s) && !is_sym(n.b)) from.emplace_back(s.func, a.f[s.func].init);
+            break;
+        }
+        case Op::In:
+            if (n.b == KEY_RET) break;
+            for (const SiteId s : a.f[n.a].callers) out.push_back(a.handed_over(a.sites[s], n.b));
+            break;
+        case Op::Out:
+            for (const FuncId g : a.sites[n.a].callees) {
+                if (auto st = a.outcome(n.a, g)) from.emplace_back(a.sites[n.a].func, std::move(*st));
+            }
+            break;
+        case Op::Long: out.push_back(n.c); break;
+        case Op::Vol:
+            out.push_back(n.a);
+            for (const E v : a.also_stored(n.b, n.c)) out.push_back(v);
+            break;
+        default: break;
+    }
+    for (const auto& [id, st] : from) out.push_back(st.get(a.ar, a.origin(id), a.opt.cgb, a.leads, n.b));
+    sort_unique(out);
+    std::erase(out, sym);
+    return out;
+}
+
+Report::Report(Analyzer& analyzer) : a(analyzer), live(analyzer.live_scopes()), inputs(analyzer.f.size()) {
+    std::vector<E> todo;
+    for (const ScopeId s : live) {
+        first_effect.insert(s, effects.size());
+        size_t at = 0;
+        for (const Effects& fx : replay(analyzer, s)) {
+            trust(a.sc[s].instrs[at++].loc, fx.waits_for);
+            const auto c = fx.cond.value_or(std::pair<E, bool>());
+            effects.push_back({stored.size(), static_cast<uint32_t>(fx.writes.size()),
+                               static_cast<uint32_t>(fx.shown.size()), c.first, fx.cond.has_value(), c.second});
+            for (const Written* list : {&fx.writes, &fx.shown}) {
+                for (const Stored& x : *list) stored.push_back(x);
+            }
+            for (const auto& [k, e] : fx.writes) {
+                if (!between(k, reg::FZ, reg::SP)) todo.push_back(e);
+            }
+        }
+        const Scope& sc = a.sc[s];
+        for (const Edge& e : sc.succ) {
+            for (const auto& c : e.conds) todo.push_back(c.first);
+        }
+        for (const JumpId id : sc.jumps) {
+            todo.push_back(a.jumps[id].dest);
+            todo.push_back(a.jumps[id].bank);
+            jumps.push_back(id);
+        }
+    }
+    sort_unique(todo);
+    // Registers are followed all the way back. For cells that would lead to most of
+    // memory in most of the program; where those come from is listed by scope and by
+    // routine.
+    const size_t used = todo.size();
+    for (size_t at = 0; at < todo.size(); at++) {
+        for (const E s : a.ar.symbols(todo[at])) {
+            const Key k = a.ar.node(s).b;
+            if (symbols.contains(s) || (at >= used && is_mem(k))) continue;
+            if (is_mem(k) && !is_sym(k) && k != KEY_RET) read.insert(k, {1, 0});
+            const std::vector<E> vals = definitions(analyzer, s);
+            todo.insert(todo.end(), vals.begin(), vals.end());
+            symbols.insert(s, {alternatives.size(), static_cast<uint32_t>(vals.size())});
+            for (const E v : vals) alternatives.push_back(v);
+            symbol_order.push_back(s);
+        }
+    }
+    std::sort(symbol_order.begin(), symbol_order.end());
+    for (const E e : symbol_order) {
+        const Node n = a.ar.node(e);
+        if (n.op == Op::In) inputs[n.a].push_back(e);
+        if (n.op == Op::Phi) merged[n.a].push_back(e);
+    }
+    for (auto& [_, list] : merged) {
+        std::sort(list.begin(), list.end(), [&](E x, E y) { return a.ar.node(x).b < a.ar.node(y).b; });
+    }
+    for (const ScopeId s : live) {
+        const Scope& sc = a.sc[s];
+        const auto add = [&](Loc l, E addr, bool writes) {
+            Lead& lead = leads[l];
+            lead.addresses.insert(a.show(addr));
+            (writes ? lead.writes : lead.reads) = true;
+            const Pointer* p = a.pointers.get({s, addr});
+            if (!p || p->reach.empty() || p->reach.size() == 0x10000) {
+                lead.unknown = true;
+            } else {
+                lead.reach.merge(p->reach);
+            }
+        };
+        for (const auto& [l, addr] : sc.wild) add(l, addr, true);
+        for (const auto& [l, addr] : sc.wild_reads) add(l, addr, false);
+        for (const Settled& x : sc.settled) add(x.at, x.addr, x.writes);
+    }
+    // Code that several routines share can use a plain number in one of them.
+    for (const ScopeId s : live) {
+        const Scope& sc = a.sc[s];
+        const auto listed = [&](Loc l) {
+            const auto here = [l](const auto& x) { return x.first == l; };
+            return std::any_of(sc.wild.begin(), sc.wild.end(), here) ||
+                   std::any_of(sc.wild_reads.begin(), sc.wild_reads.end(), here) ||
+                   std::any_of(sc.settled.begin(), sc.settled.end(), [l](const Settled& x) { return x.at == l; });
+        };
+        const auto shared = [&](const Instr& i) {
+            return (pair_used(i) || uses_c(i)) && leads.contains(i.loc) && !listed(i.loc);
+        };
+        if (std::none_of(sc.instrs.begin(), sc.instrs.end(), shared)) continue;
+        const auto all = replay(analyzer, s);
+        for (size_t n = 0; n < sc.instrs.size(); n++) {
+            if (!shared(sc.instrs[n])) continue;
+            Lead& lead = leads[sc.instrs[n].loc];
+            if (!all[n].used) {
+                // What is there was known, so nobody had to ask for the address.
+                const auto at = all[n].address;
+                const Pointer* p = at ? a.pointers.get({s, *at}) : nullptr;
+                if (at) lead.addresses.insert(a.show(*at));
+                if (!p || p->reach.empty() || p->reach.size() == 0x10000) {
+                    lead.unknown = true;
+                } else {
+                    lead.reach.merge(p->reach);
+                }
+                continue;
+            }
+            lead.addresses.insert(std::format("${:04X}", *all[n].used));
+            lead.reach.merge(Ranges(*all[n].used));
+        }
+    }
+    std::sort(jumps.begin(), jumps.end(), [&](JumpId x, JumpId y) {
+        return std::pair(a.jumps[x].loc, x) < std::pair(a.jumps[y].loc, y);
+    });
+    for (FuncId id = 0; id < a.f.size(); id++) {
+        if (a.f[id].retired) continue;
+        for (auto& [header, body] : a.find_loops(id)) {
+            const Loop* lp = a.sc[header].loop.get();
+            std::optional<uint32_t> iterations;
+            if (lp && lp->body == body && lp->fixed) iterations = lp->fixed->iterations;
+            loops.push_back({id, header, body, iterations});
+        }
+    }
+    for (const ScopeId s : live) {
+        const auto& instrs = a.sc[s].instrs;
+        if (a.sc[s].dead) continue;
+        for (uint32_t n = 0; n < instrs.size(); n++) places.emplace_back(instrs[n].loc, s, n);
+    }
+    std::sort(places.begin(), places.end());
+    find_assumptions();
+    find_waits(analyzer);
+}
+
+void Report::trust(Loc at, uint8_t handlers) {
+    uint32_t registers = 0;
+    for (size_t n = 0; n < a.maybe_lost.size(); n++) {
+        if ((handlers >> n & 1) != 0) registers |= a.maybe_lost[n];
+    }
+    for (size_t n = 0; n < a.maybe_lost.size(); n++) {
+        if ((handlers >> n & 1) != 0) registers &= ~a.handlers.registers[n];
+    }
+    if (registers != 0) trusts[at] |= registers;
+}
+
+/// Loops that wait for a handler to change a cell, as in `Analyzer::walk`.
+void Report::find_waits(Analyzer& analyzer) {
+    for (const ScopeId s : live) {
+        const Scope& sc = a.sc[s];
+        if (sc.instrs.empty() || sc.instrs.size() > 8 || !sc.writes.empty() || !sc.wild.empty()) continue;
+        uint8_t who = 0;
+        for (const Key k : sc.reads) who |= a.handlers.write(a.leads.banks, k);
+        for (const Edge& e : sc.succ) {
+            if (who == 0 || e.to != s) continue;
+            Log log;
+            Env env = analyzer.env(sc.func, s, sc.instrs.back().loc, log);
+            trust(sc.instrs.back().loc, who & e.state.arriving(env));
+        }
+    }
+}
+
+std::string Report::cond(std::pair<E, bool> c, FuncId within) const {
+    if (const auto k = a.ar.as_const(c.first)) return (*k == 1) == c.second ? "always" : "never";
+    // Show "x is false" as the negated comparison.
+    std::string text = a.show(c.first, within);
+    if (c.second) return text;
+    const Op op = a.ar.node(c.first).op;
+    if (op == Op::IsZero) {
+        if (const auto sides = split_only(text, " == ")) return sides->first + " != " + sides->second;
+    } else if (op == Op::Borrow) {
+        if (const auto sides = split_only(text, " < ")) return sides->first + " >= " + sides->second;
+    }
+    return "!(" + text + ")";
+}
+
+/// The first jump whose targets are not all known, in the routines that are called at the
+/// end of `s` or in those they call and do not come back from. It could lead back.
+std::optional<Loc> Report::way_out(ScopeId s) const {
+    std::optional<Loc> first;
+    std::set<FuncId> seen;
+    std::vector<ScopeId> todo{s};
+    while (!todo.empty()) {
+        const Scope& from = a.sc[todo.back()];
+        todo.pop_back();
+        for (const SiteId x : from.sites) {
+            for (const FuncId g : a.sites[x].callees) {
+                if (a.f[g].summary || !seen.insert(g).second) continue;
+                for (const ScopeId inner : a.f[g].scopes) {
+                    if (!first_effect.contains(inner)) continue;
+                    todo.push_back(inner);
+                    for (const JumpId j : a.sc[inner].jumps) {
+                        const Loc at = a.jumps[j].loc;
+                        if (!a.jumps[j].complete && !a.ar.as_const(a.jumps[j].dest) && (!first || at < *first)) first = at;
+                    }
+                }
+            }
+        }
+    }
+    return first;
+}
+
+std::optional<std::string> Report::end_text(ScopeId s) const {
+    const End end = a.sc[s].end;
+    switch (end.tag) {
+        case End::Edges: return std::nullopt;
+        case End::NeverReturns:
+            if (const auto jump = way_out(s)) {
+                return "no way back from the routine called here was found; not all targets are known at " + show_loc(*jump);
+            }
+            return "the routine called here never returns";
+        case End::Illegal: return "illegal opcode: probably not code";
+        case End::NoCode: return "code in RAM that was never seen being written";
+        case End::Restart: return "leaves its callers behind and starts over at " + show_loc(end.to);
+        case End::Unresolved: return "destination unknown";
+        case End::Unbalanced: return "returns to a saved register: the program never takes this path";
+        case End::GaveUp: return "did not settle; results here are incomplete";
+    }
+    return std::nullopt;
+}
+
+/// Why each lane stopped, from where its last scope leads.
+std::vector<std::string> Report::lane_ends() const {
+    std::vector<std::string> ends(a.lanes.size());
+    FxMap<ScopeId, const FlatSet<ScopeId>*> headers;
+    for (const LoopInfo& l : loops) headers.insert(l.header, &l.body);
+    for (const ScopeId s : live) {
+        const Scope& sc = a.sc[s];
+        std::string& out = ends[sc.lane];
+        const auto note = [&](const std::string& text) {
+            if (out.find(text) != std::string::npos) return;
+            if (!out.empty()) out += "; ";
+            out += text;
+        };
+        if (const auto text = end_text(s)) note(*text);
+        for (const Edge& e : sc.succ) {
+            const Scope& to = a.sc[e.to];
+            const auto* body = headers.get(e.to);
+            if (to.loc == EXIT) {
+                note("returned");
+            } else if (body && (*body)->contains(s)) {
+                note("looped to " + show_loc(to.loc));
+            } else if (to.lane != sc.lane && e.kind != EdgeKind::Taken && e.kind != EdgeKind::Indirect) {
+                note(std::format("joined lane {} at {}", to.lane, show_loc(to.loc)));
+            }
+        }
+    }
+    return ends;
+}
+
+/// Bytes decoded as instructions, by location. Where several scopes contain an
+/// instruction, the most ordinary one stands for it.
+Report::Code Report::code() const {
+    std::vector<ScopeId> order = live;
+    const auto rank = [&](ScopeId s) {
+        const Scope& sc = a.sc[s];
+        return std::tuple(sc.dead, sc.ctx != 0, sc.func, s);
+    };
+    std::sort(order.begin(), order.end(), [&](ScopeId x, ScopeId y) { return rank(x) < rank(y); });
+    Code code;
+    for (const ScopeId s : order) {
+        const auto& instrs = a.sc[s].instrs;
+        for (size_t n = 0; n < instrs.size(); n++) code.emplace(instrs[n].loc, std::pair(s, n));
+    }
+    return code;
+}
+
+std::string Report::values(E e, FuncId within, size_t max) const {
+    const auto vals = definitions_of(e);
+    if (vals.empty()) return "unknown";
+    std::string out = join(first_few(vals, max), " | ", [&](E v) { return a.show(v, within); });
+    if (vals.size() > max) put(out, " | {} more", vals.size() - max);
+    return out;
+}
+
+// ----- Disassembly ----------------------------------------------------------
+
+void Report::disassembly(std::ostream& to) const {
+    const Code code = this->code();
+    std::string out;
+    put(out, "; {} - annotated by gblanes\n", a.rom->title);
+    out +=
+        "; X_in: value on entry to the routine.  X@loc: symbol where paths merge.\n"
+        "; Jump targets: 01:4000 proven, 01:4000~ likely (every table slot is code), 01:4000? a guess, 01:4000! seen "
+        "in play.\n"
+        "; X_after@loc: result of the call there.  X_now@loc: an interrupt or a pointer may have changed it.\n"
+        "; Values assume that a store \"at anywhere\", \"at about ...\" or at more than 8192 addresses does not hit a\n"
+        "; cell with a known value; reads that depend on that say \"if loc did not change it\".\n"
+        "; [X]@loc#2: another reading (or call) by the instruction at loc.  X@loc'2: in one copy of a routine walked inside its\n"
+        "; callers.  X_irq@loc: an interrupt handler that does not restore X may have run there.\n"
+        "; Of code with several copies the first is shown; \"other copies differ\" marks what does not hold in all.\n";
+    const std::string about = summary();
+    for (size_t at = 0; at < about.size();) {
+        const size_t end = about.find('\n', at);
+        put(out, "; {}\n", std::string_view(about).substr(at, end - at));
+        at = end + 1;
+    }
+    FxSet<Loc> starts;
+    for (const ScopeId s : live) starts.insert(a.sc[s].loc);
+    FxMap<Loc, FuncId> routines;
+    for (FuncId id = static_cast<FuncId>(a.f.size()); id-- > 0;) {
+        if (!a.f[id].retired || starts.contains(a.f[id].entry)) routines.insert(a.f[id].entry, id);
+    }
+    const auto label = [&](Loc l) {
+        if (const FuncId* id = routines.get(l)) return a.routine_name(*id);
+        if (addr_of(l) >= 0x8000) return std::format("L_RAM_{:04X}", addr_of(l));
+        return std::format("L_{:02X}_{:04X}", bank_of(l), addr_of(l));
+    };
+    constexpr uint32_t RAM = 0x1'0000;
+    const std::string rule(70, '#');
+    Loc at = 0;
+    uint32_t region = UINT32_MAX;
+    ScopeId prev = NOBODY;
+    for (const auto& [l, where] : code) {
+        pour(out, to, POURED);
+        const auto [s, n] = where;
+        const Scope& sc = a.sc[s];
+        const Instr& i = sc.instrs[n];
+        const uint32_t r = addr_of(l) >= 0x8000 ? RAM : bank_of(l) + (is_banked(l) ? 0x2'0000 : 0);
+        if (r != region) {
+            gap(out, at, std::nullopt);
+            const std::string name = r == RAM ? "Code in RAM" : std::format("ROM bank ${:02X}", bank_of(l));
+            put(out, "\n; {0}\n; {1}\n; {0}\n", rule, name);
+            region = r;
+            at = r == RAM ? l : loc(bank_of(l), is_banked(l) ? 0x4000 : 0);
+        }
+        if (l > at) gap(out, at, l);
+        if (l < at) out += "; overlaps the instruction above\n";
+        if (starts.contains(l) || s != prev) {
+            const FuncId* routine = routines.get(l);
+            scope_header(out, s, l, routine ? std::optional(*routine) : std::nullopt, label(l), n == 0);
+        }
+        prev = s;
+        at = std::max(at, l + i.len);
+        const auto target = [&, &sc = sc, l = l](uint16_t t) {
+            const auto known = [&]() -> std::optional<Loc> {
+                const auto fits = [t](Loc x) { return x != EXIT && addr_of(x) == t; };
+                for (const Edge& e : sc.succ) {
+                    if (fits(a.sc[e.to].loc)) return a.sc[e.to].loc;
+                }
+                for (const SiteId x : sc.sites) {
+                    for (const FuncId g : a.sites[x].callees) {
+                        if (fits(a.f[g].entry)) return a.f[g].entry;
+                    }
+                }
+                return std::nullopt;
+            }();
+            const Loc to = known.value_or(loc(is_banked(l) ? bank_of(l) : static_cast<uint16_t>(a.rom->banks - 1), t));
+            return known || code.contains(to) ? label(to) : std::format("${:04X}", t);
+        };
+        const bool computed =
+            std::any_of(sc.computed.begin(), sc.computed.end(), [n = n](const auto& x) { return x.first == n; });
+        const std::string text = computed ? i.text([](uint16_t) { return "<computed>"; }) : i.text(target);
+        put(out, "    {:<26} ; {}", text, show_loc(l));
+        if (const std::string note = instr_note(s, n); !note.empty()) out += "  " + note;
+        out += '\n';
+        if (n + 1 == sc.instrs.size()) {
+            if (const auto end = end_text(s)) put(out, "    ; lane ends: {}\n", *end);
+        }
+    }
+    gap(out, at, std::nullopt);
+    pour(out, to, 0);
+}
+
+/// Mention bytes between two locations that no lane reached. Without `to`, up to
+/// the end of the bank.
+void Report::gap(std::string& out, Loc from, std::optional<Loc> to) const {
+    const uint32_t start = addr_of(from);
+    if (!to && (start == 0 || start > 0x8000)) return;
+    const uint32_t end = to ? addr_of(*to) : bank_of(from) == 0 && start <= 0x4000 ? 0x4000 : 0x8000;
+    if (end > start && start < 0x8000) {
+        put(out, "\n; {} - ${:04X} not reached ({} bytes)\n", show_loc(from), end - 1, end - start);
+    }
+}
+
+void Report::scope_header(std::string& out, ScopeId s, Loc l, std::optional<FuncId> routine, const std::string& label,
+                          bool first) const {
+    const Scope& sc = a.sc[s];
+    out += '\n';
+    if (routine) {
+        const Func& func = a.f[*routine];
+        // As a literal: MSVC 14.50 gets `std::string(70, '=')` wrong when it optimizes
+        // the whole program. The last four characters become zero.
+        out += "; ======================================================================\n";
+        std::set<Loc> from;
+        for (const SiteId x : func.callers) from.insert(a.sites[x].loc);
+        if (!from.empty()) {
+            put(out, "; called from {}", join(first_few(from, 10), " ", show_loc));
+            if (from.size() > 10) put(out, " and {} more", from.size() - 10);
+            out += '\n';
+        }
+        if (func.inline_why) {
+            put(out, "; depends on its caller at {} (return address or jump target): walked inside each caller\n",
+                show_loc(*func.inline_why));
+        }
+        int shown = 0;
+        if (func.kind.tag == Kind::Routine) {
+            for (const E e : inputs[*routine]) {
+                const Key k = a.ar.node(e).b;
+                if (between(k, reg::SP, reg::BANK_MODE)) continue;
+                if (shown++ == 16) break;
+                put(out, "; takes   {} = {}\n", a.key_name(k), values(e, NOBODY, 6));
+            }
+        }
+        shown = 0;
+        for (const auto& [k, v] : results(*routine)) {
+            if (between(k, reg::FZ, reg::BANK_MODE)) continue;
+            if (shown++ == 16) break;
+            put(out, "; returns {} = {}\n", a.key_name(k), a.show(v, *routine));
+        }
+        for (const Run& r : cell_results(*routine)) {
+            if (shown++ >= 16) break;
+            put(out, "; returns {} = {}\n", name(r), run_text(r, r.contents[0], *routine, *routine));
+        }
+    }
+    put(out, "{}:\n    ; scope {}, lane {}", label, s, sc.lane);
+    if (!first) out += " (continued)";
+    std::set<std::string> from;
+    for (const ScopeId p : sc.parents) {
+        if (!a.sc[p].instrs.empty()) from.insert(show_loc(a.sc[p].instrs.back().loc));
+    }
+    if (!from.empty()) out += ", from " + join(from, " ", [](const std::string& x) { return x; });
+    if (const size_t all = copies_of(l).size(); all > 1 && !sc.dead) put(out, ", one of {} copies", all);
+    if (!sc.dead && !a.certain.contains(s)) out += ", reached only through a guess";
+    if (sc.dead) out += ", never runs: the conditions on the way here cannot all hold";
+    for (const LoopInfo& lp : loops) {
+        if (lp.header != s) continue;
+        out += lp.iterations ? std::format(", loop: runs {} times", *lp.iterations) : ", loop";
+    }
+    out += '\n';
+    if (!first || l != sc.loc) return;
+    std::vector<E> syms;
+    if (const auto* known = merged.get(s)) syms = *known;
+    for (const E e : first_few(syms, 12)) put(out, "    ; {} = {}\n", a.show(e, sc.func), values(e, sc.func, 5));
+    if (syms.size() > 12) put(out, "    ; and {} more symbols\n", syms.size() - 12);
+    // Cells that paths disagree about without this being used anywhere.
+    PMap unused = sc.phi_cells;
+    for (const E e : syms) {
+        if (const Key k = a.ar.node(e).b; k >= NREG) unused.erase(k);
+    }
+    const auto quiet = runs(unused, {});
+    if (quiet.empty()) return;
+    put(out, "    ; symbols that are not used directly: {}", join(first_few(quiet, 8), " ", [&](const Run& r) { return name(r); }));
+    if (quiet.size() > 8) put(out, " and {} more", quiet.size() - 8);
+    out += '\n';
+}
+
+/// The cells of a map, divided into runs for which every source holds the same.
+std::vector<Report::Run> Report::runs(const PMap& where, const std::vector<const PMap*>& sources) const {
+    std::vector<Run> out;
+    const auto add = [&](Key k, int size, std::vector<PMap::Maybe> contents) {
+        const Key last = k + ((Key{1} << size) - 1);
+        // Symbolic addresses are no neighbors even if their numbers are.
+        const bool joins = !out.empty() && !is_sym(k) && out.back().last + 1 == k && (k & 0xFFFF) != 0 &&
+                           out.back().contents == contents;
+        if (joins) {
+            out.back().last = last;
+        } else {
+            out.push_back({k, last, std::move(contents)});
+        }
+    };
+    where.each([&](Key key, int size, Content) {
+        std::vector<Block> parts;
+        std::vector<std::vector<PMap::Maybe>> contents;
+        const Key count = is_sym(key) ? Key{1} << size : 1;
+        for (Key n = 0; n < count; n++) parts.push_back({key + n, is_sym(key) ? 0 : size, {}});
+        contents.resize(parts.size());
+        for (const PMap* source : sources) {
+            std::vector<Block> finer;
+            std::vector<std::vector<PMap::Maybe>> more;
+            for (size_t i = 0; i < parts.size(); i++) {
+                source->within(parts[i].key, parts[i].size, [&](Key k, int n, PMap::Maybe c) {
+                    finer.push_back({k, n, {}});
+                    more.push_back(contents[i]);
+                    more.back().push_back(c);
+                });
+            }
+            parts = std::move(finer);
+            contents = std::move(more);
+        }
+        std::vector<size_t> order(parts.size());
+        for (size_t i = 0; i < order.size(); i++) order[i] = i;
+        std::sort(order.begin(), order.end(), [&](size_t x, size_t y) { return parts[x].key < parts[y].key; });
+        for (const size_t i : order) add(parts[i].key, parts[i].size, std::move(contents[i]));
+    });
+    return out;
+}
+
+std::string Report::name(const Run& r) const {
+    std::string s = a.key_name(r.first);
+    if (r.first == r.last) return s;
+    s.back() = '-';
+    append_value(s, r.last & 0xFFFF, 4);
+    return s + ']';
+}
+
+/// What a run holds in a state of routine `func`.
+std::string Report::run_text(const Run& r, const PMap::Maybe& c, FuncId func, FuncId within) const {
+    if (c && c->kind == 0) return a.show(c->id, within);
+    if (c) return a.symbol_name({static_cast<Op>(c->kind), c->id, r.first, 0}, name(r), within);
+    if (r.first == r.last) return a.show(initial(a.ar, a.origin(func), a.opt.cgb, r.first), within);
+    const auto routine = a.origin(func).routine;
+    return a.symbol_name({routine ? Op::In : Op::Init, routine.value_or(0), r.first, 0}, name(r), within);
+}
+
+/// Registers a routine leaves behind different from what it was given.
+Report::Written Report::results(FuncId id) const {
+    const auto& sum = a.f[id].summary;
+    Written out;
+    if (!sum) return out;
+    for (Key r = 0; r < NREG; r++) {
+        const Node n = a.ar.node(sum->r[r]);
+        const bool untouched = n.op == Op::In && n.a == id && n.b == r;
+        if (r != reg::SP && !untouched) out.push_back({r, sum->r[r]});
+    }
+    return out;
+}
+
+/// The same for memory.
+std::vector<Report::Run> Report::cell_results(FuncId id) const {
+    const auto& sum = a.f[id].summary;
+    if (!sum) return {};
+    return runs(sum->mem, {&sum->mem});
+}
+
+/// What a routine's callers pass to it, as far as any code reads it. Cells that they
+/// all leave the same way are listed together, with `[*]` for the cell itself.
+std::vector<Report::Inputs> Report::inputs_of(FuncId id) const {
+    std::vector<Inputs> out;
+    std::vector<const Site*> from;
+    for (const SiteId x : a.f[id].callers) from.push_back(&a.sites[x]);
+    if (from.empty()) return out;
+    const auto add = [](std::vector<std::string>& to, std::string x) {
+        if (!contains(to, x)) to.push_back(std::move(x));
+    };
+    for (Key r = 0; r < NREG; r++) {
+        Inputs in{{a.key_name(r)}, {}};
+        std::vector<E> seen;
+        for (const Site* x : from) {
+            const E v = x->state.r[r];
+            if (contains(seen, v)) continue;
+            seen.push_back(v);
+            add(in.values, a.show(v));
+        }
+        out.push_back(std::move(in));
+    }
+    std::vector<const PMap*> maps;
+    for (const Site* x : from) maps.push_back(&x->state.mem);
+    std::map<std::vector<std::string>, size_t> known;
+    for (const Run& r : runs(read, maps)) {
+        // Nobody has touched it.
+        if (std::none_of(r.contents.begin(), r.contents.end(), [](const auto& c) { return c.has_value(); })) continue;
+        std::vector<std::string> values;
+        std::set<std::tuple<bool, uint32_t, uint32_t>> seen;
+        for (size_t i = 0; i < from.size(); i++) {
+            const PMap::Maybe& c = r.contents[i];
+            const auto routine = a.origin(from[i]->func).routine;
+            if (!seen.emplace(c.has_value(), c ? c->kind : routine.has_value(), c ? c->id : routine.value_or(0)).second) {
+                continue;
+            }
+            if (c && c->kind == 0) {
+                add(values, a.show(c->id));
+            } else {
+                const Node n = c ? Node{static_cast<Op>(c->kind), c->id, r.first, 0}
+                                 : Node{routine ? Op::In : Op::Init, routine.value_or(0), r.first, 0};
+                add(values, a.symbol_name(n, "[*]", NOBODY));
+            }
+        }
+        const auto [at, fresh] = known.emplace(values, out.size());
+        if (fresh) out.push_back({{}, std::move(values)});
+        out[at->second].names.push_back(name(r));
+    }
+    return out;
+}
+
+/// The analysis takes it that stores with an unknown address do not hit the cells it knows
+/// something about. Follow such stores along the paths, to see which reads depend on that.
+void Report::find_assumptions() {
+    constexpr uint16_t ANYWHERE = 0xFFFF;
+    for (const auto& [l, lead] : leads) {
+        if (lead.writes && (lead.unknown || !lead.reach.few()))
+            wild_stores.emplace(l, lead.unknown ? ANYWHERE : lead.reach.areas());
+    }
+    if (wild_stores.empty()) return;
+    // By cell: the store that may have changed it since it was last written.
+    const auto add = [](PMap& to, const PMap& more) {
+        PMap both = more;
+        both.overlay(to);
+        if (both == to) return false;
+        to = std::move(both);
+        return true;
+    };
+    std::map<Loc, PMap> hits;
+    for (const auto& [l, areas] : wild_stores) {
+        PMap& m = hits[l];
+        const auto part = [&](int area, uint16_t first, int size) {
+            if ((areas >> area & 1) != 0) m.put(a.plain_cell(first), size, {1, l});
+        };
+        part(3, 0xA000, 13);
+        part(4, 0xC000, 12);
+        part(4, 0xD000, 12);
+        part(9, 0xFF80, 7);
+    }
+    const auto read_at = [&](const Instr& i) -> std::optional<uint16_t> {
+        if (!i.cb && i.op == 0xFA) return i.imm;
+        if (!i.cb && i.op == 0xF0) return static_cast<uint16_t>(0xFF00 | (i.imm & 0xFF));
+        const auto lead = leads.find(i.loc);
+        const bool one =
+            lead != leads.end() && lead->second.reads && !lead->second.unknown && lead->second.reach.size() == 1;
+        return one ? std::optional(lead->second.reach.min()) : std::nullopt;
+    };
+    FxMap<FuncId, PMap> after, before;
+    // First what each routine does by itself, then what its callers have done as well.
+    for (const bool whole : {false, true}) {
+        FxMap<ScopeId, PMap> in;
+        std::set<ScopeId> todo(live.begin(), live.end());
+        while (!todo.empty()) {
+            const ScopeId s = *todo.begin();
+            todo.erase(todo.begin());
+            const Scope& sc = a.sc[s];
+            PMap now = in[s];
+            if (whole && a.at_entry(sc)) add(now, before[sc.func]);
+            for (size_t n = 0; n < sc.instrs.size(); n++) {
+                const Instr& i = sc.instrs[n];
+                const auto written = writes(effects_of(s, n));
+                if (const auto at = whole ? read_at(i) : std::nullopt; at && *at >= 0xA000) {
+                    const auto hit = now.get(a.plain_cell(*at));
+                    // Nothing is claimed about what is unknown anyway.
+                    const bool open = std::any_of(written.begin(), written.end(), [&](const Stored& w) {
+                        const Op op = a.ar.node(w.e).op;
+                        return w.key < NREG && (op == Op::Vol || op == Op::Load || op == Op::Hw);
+                    });
+                    if (hit && !open) {
+                        const auto [known, fresh] = relies_on.emplace(i.loc, hit->id);
+                        if (!fresh) known->second = std::min(known->second, static_cast<Loc>(hit->id));
+                    }
+                }
+                bool call = false;
+                for (const SiteId x : sc.sites) {
+                    if (a.sites[x].loc != i.loc) continue;
+                    call = true;
+                    const PMap then = now;
+                    for (const FuncId g : a.sites[x].callees) {
+                        if (whole && add(before[g], then)) {
+                            for (const ScopeId e : a.f[g].scopes) {
+                                if (first_effect.contains(e) && a.at_entry(a.sc[e])) todo.insert(e);
+                            }
+                        }
+                        add(now, after[g]);
+                    }
+                }
+                if (const auto hit = hits.find(i.loc); hit != hits.end()) add(now, hit->second);
+                for (const Stored& w : written) {
+                    if (!call && is_mem(w.key)) now.erase(a.leads.banks.any(w.key));
+                }
+            }
+            for (const Edge& e : sc.succ) {
+                if (e.dead && !sc.dead) continue;
+                if (a.sc[e.to].loc == EXIT) {
+                    if (whole || !add(after[sc.func], now)) continue;
+                    for (const SiteId x : a.f[sc.func].callers) {
+                        if (first_effect.contains(a.sites[x].scope)) todo.insert(a.sites[x].scope);
+                    }
+                } else if (add(in[e.to], now) && first_effect.contains(e.to)) {
+                    todo.insert(e.to);
+                }
+            }
+        }
+    }
+}
+
+static std::string register_names(uint32_t registers, bool flags = false) {
+    std::string out;
+    for (Key r = 0; r < reg::SP; r++) {
+        if (!flags && between(r, reg::FZ, reg::SP)) continue;
+        if ((registers >> r & 1) != 0) out += std::string(out.empty() ? "" : " ") + REGS[r];
+    }
+    return out;
+}
+
+/// The addresses a pointer can have, at most `max` runs of them.
+std::string Report::lead_text(const Lead& lead, size_t max) const {
+    const auto& all = lead.reach.runs();
+    std::string s = lead.reach.estimated ? "about " : "";
+    s += join(first_few(all, max), " ", [](const auto& r) {
+        return r.first == r.last ? std::format("${:04X}", r.first) : std::format("${:04X}-${:04X}", r.first, r.last);
+    });
+    if (all.size() > max) put(s, " and {} more", all.size() - max);
+    // The runs of sets that small are exact.
+    const auto step = uint32_t{lead.reach.common().low().mask} + 1;
+    const bool gaps =
+        std::any_of(all.begin(), all.end(), [&](const auto& r) { return r.last - r.first >= static_cast<int>(step); });
+    if (step > 1 && gaps) put(s, " in steps of {}", step);
+    if (lead.unknown) s += all.empty() ? "anywhere" : " or anywhere";
+    return s;
+}
+
+/// What is said about one instruction: what it changes, and then when it jumps.
+std::vector<std::string> Report::claims(ScopeId s, size_t n) const {
+    const Kept& fx = effects_of(s, n);
+    std::vector<std::string> all;
+    for (const auto& [k, v] : shown(fx)) {
+        if (!between(k, reg::FZ, reg::IME)) all.push_back(a.key_name(k) + " = " + a.show(v, a.sc[s].func));
+    }
+    if (fx.conditional) all.push_back("if " + cond({fx.cond, fx.wanted}, a.sc[s].func));
+    return all;
+}
+
+/// If the listing shows one copy of an instruction, does it hold for the others too?
+bool Report::copies_differ(ScopeId s, size_t n) const {
+    const auto all = copies_of(a.sc[s].instrs[n].loc);
+    if (a.sc[s].dead || all.size() < 2) return false;
+    // The same symbol, only in another copy, says the same.
+    const auto said = [&](ScopeId x, size_t i) {
+        std::vector<std::string> texts = claims(x, i);
+        for (std::string& t : texts) {
+            std::string out;
+            for (size_t at = 0; at < t.size(); at++) {
+                if (t[at] != '\'') {
+                    out += t[at];
+                    continue;
+                }
+                while (at + 1 < t.size() && t[at + 1] >= '0' && t[at + 1] <= '9') at++;
+            }
+            t = std::move(out);
+        }
+        return texts;
+    };
+    const auto mine = said(s, n);
+    return !mine.empty() && std::any_of(all.begin(), all.end(), [&](const auto& x) {
+        return std::get<1>(x) != s && said(std::get<1>(x), std::get<2>(x)) != mine;
+    });
+}
+
+std::string Report::instr_note(ScopeId s, size_t n) const {
+    const Scope& sc = a.sc[s];
+    const Kept& fx = effects_of(s, n);
+    std::string out;
+    const auto part = [&](const std::string& text) {
+        if (!out.empty()) out += ", ";
+        out += text;
+    };
+    for (const auto& [k, v] : shown(fx)) {
+        if (between(k, reg::FZ, reg::IME)) continue;
+        std::string text = a.show(v, sc.func);
+        shorten(text);
+        part(a.key_name(k) + " = " + text);
+    }
+    const bool differ = copies_differ(s, n);
+    if (const auto lead = leads.find(sc.instrs[n].loc); lead != leads.end()) part("at " + lead_text(lead->second, 4));
+    if (const auto doubt = relies_on.find(sc.instrs[n].loc); doubt != relies_on.end()) {
+        part("(if " + show_loc(doubt->second) + " did not change it)");
+    }
+    if (fx.conditional) part("if " + cond({fx.cond, fx.wanted}, sc.func));
+    if (const auto x = trusts.find(sc.instrs[n].loc); x != trusts.end()) {
+        if (const std::string which = register_names(x->second); !which.empty()) {
+            part("(if interrupt handlers restore " + which + ")");
+        }
+    }
+    if (differ) part("(other copies differ)");
+    const auto mine = std::find_if(sc.jumps.begin(), sc.jumps.end(), [&](JumpId x) { return a.jumps[x].loc == sc.instrs[n].loc; });
+    if (mine == sc.jumps.end()) return out;
+    const Jump& j = a.jumps[*mine];
+    // Inlined code jumps somewhere else for each caller; list them all.
+    Targets targets;
+    int copies = 0, unknown = 0;
+    auto x = std::partition_point(jumps.begin(), jumps.end(), [&](JumpId y) { return a.jumps[y].loc < j.loc; });
+    for (; x != jumps.end() && a.jumps[*x].loc == j.loc; ++x) {
+        for (const auto& [to, proof] : a.jumps[*x].targets) targets.insert_or_assign(to, proof);
+        unknown += a.jumps[*x].targets.empty();
+        copies++;
+    }
+    if (j.kind != JumpKind::BankedCall && j.kind != JumpKind::BankedJump) part("to " + a.show(j.dest, sc.func));
+    const std::string leads_to = join(first_few(targets, 24), " ", [](const auto& t) {
+        return show_loc(t.first) + (t.second == Proof::Proven   ? ""
+                                    : t.second == Proof::Likely ? "~"
+                                    : t.second == Proof::Guess  ? "?"
+                                                                : "!");
+    });
+    if (copies > 1) {
+        part(std::format("in all {} copies: {}", copies, targets.empty() ? "unknown" : leads_to));
+        if (unknown > 0 && !targets.empty()) put(out, " and unknown in {}", unknown);
+    } else if (!targets.empty() && !a.ar.as_const(j.dest)) {
+        part("= " + leads_to);
+    }
+    if (j.problem) part("(" + *j.problem + ")");
+    return out;
+}
+
+// ----- For other programs ---------------------------------------------------
+
+/// In the order of `Op`, without the symbols at its start.
+constexpr const char* OPERATORS[] = {
+    "Concat",   "Add16",   "Hi",     "Lo",         "Add",        "Sub",       "And",     "Or",
+    "Xor",      "Not",     "Swap",   "Rlc",        "Rrc",        "Shl",       "Shr",     "Sra",
+    "Rl",       "Rr",      "Daa",    "PackF",      "IsZero",     "NotB",      "Bit",     "Pair",
+    "CarryAdd", "HalfAdd", "Borrow", "HalfBorrow", "CarryAdd16", "HalfAdd16", "DaaCarry"};
+static_assert(std::size(OPERATORS) == static_cast<size_t>(Op::DaaCarry) - static_cast<size_t>(Op::Concat) + 1);
+constexpr const char* SYMBOLS[] = {"Const", "In", "Phi", "Out", "Vol", "Hw", "Init", "Load", "Long"};
+static_assert(std::size(SYMBOLS) == static_cast<size_t>(Op::Concat));
+
+const char* operator_name(Op op) {
+    const size_t n = static_cast<size_t>(op);
+    return n < std::size(SYMBOLS) ? SYMBOLS[n] : OPERATORS[n - std::size(SYMBOLS)];
+}
+
+void Report::symbol_file(std::ostream& to) const {
+    std::map<Loc, std::string> names;
+    for (const ScopeId s : live) {
+        const Loc l = a.sc[s].loc;
+        names.emplace(l, addr_of(l) >= 0x8000 ? std::format("L_RAM_{:04X}", addr_of(l))
+                                              : std::format("L_{:02X}_{:04X}", bank_of(l), addr_of(l)));
+    }
+    for (FuncId id = 0; id < a.f.size(); id++) {
+        if (!a.f[id].retired) names.insert_or_assign(a.f[id].entry, a.routine_name(id));
+    }
+    for (const auto& [l, name] : names) to << std::format("{:02X}:{:04X} {}\n", bank_of(l), addr_of(l), name);
+}
+
+void Report::graph(std::ostream& to) const {
+    std::vector<E> todo;
+    FxSet<E> seen;
+    const auto tree = [&](E e) {
+        if (seen.insert(e)) todo.push_back(e);
+        return std::to_string(e);
+    };
+    const auto conditions = [&](const Conds& conds) {
+        return list(conds, [&](const auto& c) { return std::format("[{},{}]", tree(c.first), c.second); });
+    };
+    // A cell holds a tree, a symbol that belongs to it, or what it held at the start.
+    const auto content = [&](const PMap::Maybe& c) -> std::string {
+        if (!c) return "null";
+        if (c->kind == 0) return tree(c->id);
+        return std::format("{{\"op\":\"{}\",\"of\":{}}}", operator_name(static_cast<Op>(c->kind & 0xFF)), c->id);
+    };
+    const auto cells = [&](const PMap& m) {
+        std::vector<std::string> out;
+        m.each([&](Key k, int size, Content c) {
+            out.push_back(std::format("{{\"first\":{},\"last\":{},\"holds\":{}}}", quote(a.key_name(k)),
+                                      quote(a.key_name(k + (Key{1} << size) - 1)), content(c)));
+        });
+        return list(out, [](const std::string& x) { return x; });
+    };
+    std::string o = "{\"format\":\"gblanes graph 1\",\n\"scopes\":[\n";
+    bool first = true;
+    const auto next = [&] {
+        if (!std::exchange(first, false)) o += ",\n";
+        pour(o, to, POURED);
+    };
+    for (const ScopeId s : live) {
+        const Scope& sc = a.sc[s];
+        next();
+        put(o, "{{\"id\":{},\"start\":{},\"routine\":{},\"possible\":{},\"symbols\":[", s, place(sc.loc), sc.func, !sc.dead);
+        std::vector<std::pair<std::string, const State*>> from;
+        for (const ScopeId p : sc.parents) {
+            for (const Edge& e : a.sc[p].succ) {
+                if (e.to == s && (sc.dead || !e.dead)) from.emplace_back(std::to_string(p), &e.state);
+            }
+        }
+        if (a.at_entry(sc)) from.emplace_back("null", &a.f[sc.func].init);
+        bool any = false;
+        for (Key r = 0; r < NREG; r++) {
+            if ((sc.phi_regs >> r & 1) == 0) continue;
+            if (std::exchange(any, true)) o += ',';
+            put(o, "{{\"of\":{},\"from\":{}}}", quote(a.key_name(r)), list(from, [&](const auto& x) {
+                return std::format("[{},{}]", x.first, tree(x.second->r[r]));
+            }));
+        }
+        sc.phi_cells.each([&](Key k, int size, Content) {
+            if (std::exchange(any, true)) o += ',';
+            put(o, "{{\"of\":{},\"to\":{},\"from\":{}}}", quote(a.key_name(k)),
+                quote(a.key_name(k + (Key{1} << size) - 1)), list(from, [&](const auto& x) {
+                    PMap part;
+                    x.second->mem.within(k, size, [&](Key k2, int n, PMap::Maybe c) {
+                        if (c) part.put(k2, n, *c);
+                    });
+                    return std::format("[{},{}]", x.first, cells(part));
+                }));
+        });
+        put(o, "],\"writes\":{},\"writes_behind\":{},\"conditions\":{},\"exits\":{}}}",
+            list(sc.writes,
+                 [&](const auto& w) { return std::format("[{},{}]", quote(a.key_name(w.first)), tree(w.second)); }),
+            list(sc.wild_values, [&](const auto& w) { return std::format("[{},{}]", tree(w.first), tree(w.second)); }),
+            conditions(sc.conds), list(sc.succ, [&](const Edge& e) {
+                return std::format("{{\"to\":{},\"kind\":\"{}\",\"possible\":{},\"conditions\":{}}}",
+                                   a.sc[e.to].loc == EXIT ? "null" : std::to_string(e.to), name_of(e.kind), !e.dead,
+                                   conditions(e.conds));
+            }));
+    }
+    o += "\n],\n\"routines\":[\n";
+    first = true;
+    for (FuncId id = 0; id < a.f.size(); id++) {
+        const Func& func = a.f[id];
+        if (func.retired) continue;
+        next();
+        put(o, "{{\"id\":{},\"name\":{},\"entry\":{},\"returns\":", id, quote(a.routine_name(id)), place(func.entry));
+        if (func.summary) {
+            std::vector<Key> regs(NREG);
+            for (Key r = 0; r < NREG; r++) regs[r] = r;
+            put(o, "{{\"registers\":{},\"cells\":{}}}}}",
+                list(regs,
+                     [&](Key r) { return std::format("[{},{}]", quote(a.key_name(r)), tree(func.summary->r[r])); }),
+                cells(func.summary->mem));
+        } else {
+            o += "null}";
+        }
+    }
+    o += "\n],\n\"trees\":[\n";
+    first = true;
+    while (!todo.empty()) {
+        const E e = todo.back();
+        todo.pop_back();
+        const Node n = a.ar.node(e);
+        next();
+        put(o, "{{\"id\":{},\"op\":\"{}\"", e, operator_name(n.op));
+        const auto key = [&](Key k) {
+            // What is behind an address.
+            if (is_sym(k)) put(o, ",\"behind\":{}", tree(k & ~SYM));
+            else put(o, ",\"key\":{}", quote(a.key_name(k)));
+        };
+        switch (n.op) {
+            case Op::Const: put(o, ",\"value\":{}", n.a); break;
+            case Op::In: put(o, ",\"routine\":{}", n.a); key(n.b); break;
+            case Op::Phi: put(o, ",\"scope\":{}", n.a); key(n.b); break;
+            case Op::Out:
+                put(o, ",\"call\":{}", place(a.sites[n.a].loc));
+                if (a.sites[n.a].step > 0) put(o, ",\"step\":{}", a.sites[n.a].step);
+                key(n.b);
+                break;
+            case Op::Vol: put(o, ",\"before\":{},\"when\":{}", tree(n.a), quote(a.ar.show_when(n.c))); key(n.b); break;
+            case Op::Hw: put(o, ",\"register\":{},\"when\":{}", n.a, quote(a.ar.show_when(n.b))); break;
+            case Op::Init: key(n.a); break;
+            case Op::Load: put(o, ",\"args\":[{},{}],\"when\":{}", tree(n.a), tree(n.b), quote(a.ar.show_when(n.c))); break;
+            case Op::Long: put(o, ",\"args\":[{}]", tree(n.c)); break;
+            default: {
+                const int count = arity(n.op);
+                o += ",\"args\":[" + tree(n.a);
+                if (count >= 2) o += "," + tree(n.b);
+                if (count >= 3) o += "," + tree(n.c);
+                o += ']';
+            }
+        }
+        o += '}';
+    }
+    o += "\n]}\n";
+    pour(o, to, 0);
+}
+
+// ----- JSON -----------------------------------------------------------------
+
+void Report::json(std::ostream& to) const {
+    const auto maybe = [](const auto& x, auto f) { return x ? f(*x) : std::string("null"); };
+    const auto text = [](const std::string& s) { return quote(s); };
+    std::string o = "{\n";
+    put(o, "\"rom\":{{\"title\":{},\"controller\":\"{}\",\"banks\":{},\"model\":\"{}\"}},\n", quote(a.rom->title),
+        name_of(a.rom->mbc), a.rom->banks, a.opt.cgb ? "cgb" : "dmg");
+    put(o, "\"incomplete\":{},\n", maybe(a.stopped, text));
+    const auto section = [&](const char* name, const auto& items, auto row) {
+        put(o, "\"{}\":[\n", name);
+        bool first = true;
+        for (const auto& x : items) {
+            if (!first) o += ",\n";
+            first = false;
+            row(x);
+            pour(o, to, POURED);
+        }
+        o += "\n]";
+    };
+    const auto entries = [&](const Written& items, FuncId within) {
+        return join(items, ",", [&](const Stored& x) {
+            return quote(a.key_name(x.key)) + ":" + quote(a.show(x.e, within));
+        });
+    };
+
+    const auto ends = lane_ends();
+    size_t lane = 0;
+    section("lanes", a.lanes, [&](const Lane& l) {
+        put(o, "{{\"id\":{},\"kind\":\"{}\",\"start\":{},\"from\":{},\"condition\":{},\"end\":{}}}", lane,
+            name_of(l.kind), place(l.start), maybe(l.from, place),
+            maybe(l.cond, [&](const auto& c) { return quote(cond(c, NOBODY)); }), quote(ends[lane]));
+        lane++;
+    });
+    o += ",\n";
+
+    std::vector<FuncId> routines;
+    for (FuncId id = 0; id < a.f.size(); id++) {
+        if (!a.f[id].retired) routines.push_back(id);
+    }
+    section("routines", routines, [&](FuncId id) {
+        const Func& func = a.f[id];
+        std::set<Loc> calls;
+        for (const SiteId s : func.callers) calls.insert(a.sites[s].loc);
+        std::vector<ScopeId> scopes;
+        for (const ScopeId s : func.scopes) {
+            if (first_effect.contains(s)) scopes.push_back(s);
+        }
+        std::string left = entries(results(id), id);
+        for (const Run& r : cell_results(id)) {
+            if (!left.empty()) left += ',';
+            left += quote(name(r)) + ":" + quote(run_text(r, r.contents[0], id, id));
+        }
+        put(o,
+            "{{\"id\":{},\"name\":{},\"entry\":{},\"kind\":\"{}\",\"returns\":{},\"inlined\":{},"
+            "\"called_from\":{},\"inputs\":{},\"results\":{{{}}},\"scopes\":{}}}",
+            id, quote(a.routine_name(id)), place(func.entry), name_of(func.kind), func.summary.has_value(),
+            func.inlined, list(calls, place), list(inputs_of(id), [&](const Inputs& in) {
+                return std::format("{{\"of\":{},\"values\":{}}}", list(in.names, text), list(in.values, text));
+            }), left, list(scopes, number));
+    });
+    o += ",\n";
+
+    section("scopes", live, [&](ScopeId s) {
+        const Scope& sc = a.sc[s];
+        std::vector<Loc> chain;
+        for (Ctx c = sc.ctx; c != 0; c = a.frames[c].parent) chain.push_back(a.frames[c].site);
+        std::map<Key, E> writes;
+        for (size_t n = 0; n < sc.instrs.size(); n++) {
+            for (const auto& [k, v] : this->writes(effects_of(s, n))) writes.insert_or_assign(k, v);
+        }
+        Written written;
+        for (const auto& [k, v] : writes) written.push_back({k, v});
+        put(o,
+            "{{\"id\":{},\"start\":{},\"end\":{},\"routine\":{},\"lane\":{},\"inlined_at\":{},\"possible\":{},"
+            "\"guess\":{},\"parents\":{},\"conditions\":{},",
+            s, place(sc.loc), sc.instrs.empty() ? "null" : place(sc.instrs.back().loc), sc.func, sc.lane,
+            list(chain, place), !sc.dead, !a.certain.contains(s), list(sc.parents, number),
+            list(sc.conds, [&](const auto& c) { return quote(cond(c, sc.func)); }));
+        o += "\"symbols\":{";
+        bool any = false;
+        const auto symbol = [&](const std::string& what, const std::vector<std::string>& alternatives) {
+            if (std::exchange(any, true)) o += ',';
+            o += quote(what) + ":" + list(alternatives, quote_text);
+        };
+        // Every parent's version, whether the code uses the symbol or not.
+        std::vector<const State*> from;
+        for (const Edge* e : a.arrivals(s)) from.push_back(&e->state);
+        if (a.at_entry(sc)) from.push_back(&a.f[sc.func].init);
+        const auto note = [](std::vector<std::string>& to, std::string x) {
+            if (!contains(to, x)) to.push_back(std::move(x));
+        };
+        for (Key r = 0; r < NREG; r++) {
+            if ((sc.phi_regs >> r & 1) == 0) continue;
+            std::vector<std::string> alternatives;
+            for (const State* st : from) {
+                const Node n = a.ar.node(st->r[r]);
+                if (n.op != Op::Phi || n.a != s || n.b != r) note(alternatives, a.show(st->r[r], sc.func));
+            }
+            symbol(a.key_name(r), alternatives);
+        }
+        std::vector<const PMap*> maps;
+        for (const State* st : from) maps.push_back(&st->mem);
+        for (const Run& r : runs(sc.phi_cells, maps)) {
+            std::vector<std::string> alternatives;
+            for (const auto& c : r.contents) {
+                if (c != Content{static_cast<uint32_t>(Op::Phi), s}) note(alternatives, run_text(r, c, sc.func, sc.func));
+            }
+            symbol(name(r), alternatives);
+        }
+        o += "},\"writes\":{";
+        o += entries(written, sc.func);
+        o += '}';
+        o += ",\"exits\":";
+        o += list(sc.succ, [&](const Edge& e) {
+            return std::format("{{\"to\":{},\"kind\":\"{}\",\"possible\":{}}}",
+                               a.sc[e.to].loc == EXIT ? "null" : std::to_string(e.to), name_of(e.kind), !e.dead);
+        });
+        put(o, ",\"problem\":{}}}", maybe(end_text(s), text));
+    });
+    o += ",\n";
+
+    section("loops", loops, [&](const LoopInfo& l) {
+        put(o, "{{\"routine\":{},\"header\":{},\"at\":{},\"scopes\":{},\"iterations\":{}}}", l.func, l.header,
+            place(a.sc[l.header].loc), list(l.body, number), maybe(l.iterations, number));
+    });
+    o += ",\n";
+
+    section("indirect_jumps", jumps, [&](JumpId id) {
+        const Jump& j = a.jumps[id];
+        put(o,
+            "{{\"at\":{},\"scope\":{},\"routine\":{},\"kind\":\"{}\",\"destination\":{},\"bank\":{},"
+            "\"targets\":{},\"complete\":{},\"problem\":{}}}",
+            place(j.loc), j.scope, j.func, name_of(j.kind), quote(a.show(j.dest)), quote(a.show(j.bank)),
+            list(j.targets, [](const auto& t) {
+                return std::format("{{\"to\":{},\"proof\":\"{}\"}}", place(t.first), name_of(t.second));
+            }),
+            j.complete, maybe(j.problem, text));
+    });
+    o += ",\n";
+
+    // The ones the code uses. Scope symbols are listed with their scopes, all of
+    // them, and inputs with their routines.
+    std::vector<E> others;
+    for (const E e : symbol_order) {
+        if (a.ar.node(e).op != Op::Phi) others.push_back(e);
+    }
+    section("symbols", others, [&](E e) {
+        put(o, "{{\"name\":{},\"kind\":\"{}\",\"values\":{}}}", quote(a.show(e)), name_of(a.ar.node(e).op),
+            list(definitions_of(e), [&](E v) { return quote(a.show(v)); }));
+    });
+    o += ",\n";
+
+    section("pointers", leads, [&](const auto& x) {
+        const auto& [l, lead] = x;
+        put(o, "{{\"at\":{},\"access\":\"{}\",\"addresses\":{},\"leads_to\":{},\"estimated\":{},\"unknown\":{}}}", place(l),
+            !lead.writes ? "read" : lead.reads ? "read and write" : "write", list(first_few(lead.addresses, 16), text),
+            list(lead.reach.runs(), [](const auto& r) {
+                return r.first == r.last ? std::format("\"${:04X}\"", r.first)
+                                         : std::format("\"${:04X}-${:04X}\"", r.first, r.last);
+            }),
+            lead.reach.estimated, lead.unknown);
+    });
+    o += ",\n";
+
+    // What is read there is only right if the store missed it.
+    section("assumptions", relies_on, [&](const auto& x) {
+        put(o, "{{\"at\":{},\"missed_by\":{}}}", place(x.first), place(x.second));
+    });
+    o += ",\n";
+    section("trusted_handlers", trusts, [&](const auto& x) {
+        put(o, "{{\"at\":{},\"restore\":{}}}", place(x.first), quote(register_names(x.second, true)));
+    });
+    o += "\n}\n";
+    pour(o, to, 0);
+}
+
+// ----- Summary --------------------------------------------------------------
+
+std::string Report::summary() const {
+    const Code code = this->code();
+    // Instructions can overlap, so count each byte once.
+    size_t bytes = 0;
+    Loc counted = 0;
+    for (const auto& [l, where] : code) {
+        if (addr_of(l) >= 0x8000) continue;
+        const Loc end = l + a.sc[where.first].instrs[where.second].len;
+        if (end > std::max(l, counted)) bytes += end - std::max(l, counted);
+        counted = std::max(counted, end);
+    }
+    std::string o;
+    const auto routines = std::count_if(a.f.begin(), a.f.end(), [](const Func& x) { return !x.retired; });
+    std::set<FuncId> inlined;
+    for (size_t n = 1; n < a.frames.size(); n++) inlined.insert(a.frames[n].func);
+    put(o, "{}: {}, {} banks, analysed as {}\n", a.rom->title, name_of(a.rom->mbc), a.rom->banks,
+        a.opt.cgb ? "Color" : "DMG");
+    put(o, "{} passes, {} lanes, {} scopes, {} routines ({} walked inside their callers)\n", a.passes, a.lanes.size(),
+        live.size(), routines, inlined.size());
+    put(o, "{} bytes of ROM are code ({:.1f}%), {} instructions\n", bytes,
+        static_cast<double>(bytes) * 100.0 / static_cast<double>(a.rom->data.size()), code.size());
+    if (a.stopped) put(o, "INCOMPLETE: {}; code, values and symbols may be missing or wrong\n", *a.stopped);
+    const auto fixed = std::count_if(loops.begin(), loops.end(), [](const LoopInfo& l) { return l.iterations; });
+    put(o, "{} loops, {} of them run in full\n", loops.size(), fixed);
+    std::vector<std::string> ints;
+    for (const Func& x : a.f) {
+        if (x.kind.tag == Kind::Interrupt) ints.push_back(INTERRUPTS[x.kind.n]);
+    }
+    put(o, "Interrupts that can be enabled: {}\n",
+        ints.empty() ? "none" : join(ints, ", ", [](const std::string& x) { return x; }));
+    for (size_t n = 0; n < a.handlers.registers.size(); n++) {
+        const uint32_t lost = a.handlers.registers[n], maybe = a.maybe_lost[n] & ~lost;
+        if (lost != 0) put(o, "  {} does not restore {}\n", INTERRUPTS[n], register_names(lost, true));
+        if (maybe != 0) {
+            put(o, "  {} is taken to restore {}; code that is only a guess says otherwise\n", INTERRUPTS[n],
+                register_names(maybe, true));
+        }
+    }
+
+    // The same instruction can appear once per caller it was inlined into.
+    struct Spot {
+        Targets targets;
+        const std::string* problem = nullptr;
+    };
+    std::map<Loc, Spot> spots;
+    for (const JumpId id : jumps) {
+        const Jump& j = a.jumps[id];
+        // A routine walked inside its callers is judged there.
+        const bool own = a.sc[j.scope].ctx == 0 && a.f[j.func].inlined;
+        if (own && j.targets.empty()) continue;
+        Spot& x = spots[j.loc];
+        for (const auto& [to, proof] : j.targets) x.targets.insert_or_assign(to, proof);
+        if (j.targets.empty() && !x.problem && j.problem) x.problem = &*j.problem;
+    }
+    size_t guessed = 0, likely = 0, witnessed = 0;
+    std::vector<std::pair<Loc, const std::string*>> lost;
+    for (const auto& [l, x] : spots) {
+        const auto has = [&t = x.targets](Proof p) {
+            return std::any_of(t.begin(), t.end(), [p](const auto& y) { return y.second == p; });
+        };
+        if (x.targets.empty()) {
+            lost.emplace_back(l, x.problem);
+        } else if (has(Proof::Guess)) {
+            guessed++;
+        } else if (has(Proof::Likely)) {
+            likely++;
+        } else if (has(Proof::Witnessed)) {
+            witnessed++;
+        }
+    }
+    put(o, "{} indirect jumps: {} proven, {} likely, {} guessed, {} unresolved\n", spots.size(),
+        spots.size() - guessed - likely - witnessed - lost.size(), likely, guessed, lost.size());
+    if (witnessed > 0) put(o, "  {} more only seen in play\n", witnessed);
+    for (const auto& [l, problem] : first_few(lost, 12)) {
+        put(o, "  unresolved at {}: {}\n", show_loc(l), problem ? *problem : "not evaluated");
+    }
+    if (lost.size() > 12) put(o, "  and {} more\n", lost.size() - 12);
+
+    if (!relies_on.empty()) {
+        std::map<Loc, size_t> blamed;
+        for (const auto& [_, store] : relies_on) blamed[store]++;
+        put(o, "{} reads are only right if a store with an unknown address missed the cell: ", relies_on.size());
+        std::vector<std::pair<size_t, Loc>> order;
+        for (const auto& [store, n] : blamed) order.emplace_back(n, store);
+        std::sort(order.begin(), order.end(), [](const auto& x, const auto& y) {
+            return x.first != y.first ? x.first > y.first : x.second < y.second;
+        });
+        put(o, "{}{}\n",
+            join(first_few(order, 4), ", ",
+                 [](const auto& x) { return std::format("{} at {}", x.first, show_loc(x.second)); }),
+            order.size() > 4 ? std::format(" and {} more stores", order.size() - 4) : "");
+    }
+    const auto restless = std::count_if(a.ram_code_changes.begin(), a.ram_code_changes.end(),
+                                        [](const auto& x) { return x.second > Analyzer::MAX_CODE_CHANGES; });
+    if (restless > 0) put(o, "{} bytes of code in RAM kept changing; only one version of them was followed\n", restless);
+
+    size_t one = 0, several = 0, estimated = 0, unknown = 0;
+    for (const auto& [_, lead] : leads) {
+        (lead.unknown ? unknown : lead.reach.estimated ? estimated : lead.reach.size() == 1 ? one : several)++;
+    }
+    put(o, "{} instructions use a computed address: {} always the same one, {} one of several, {} estimated, {} unknown\n",
+        leads.size(), one, several, estimated, unknown);
+
+    constexpr std::pair<End::Tag, const char*> TROUBLE[] = {
+        {End::Illegal, "lanes ran into illegal opcodes"},
+        {End::GaveUp, "scopes did not settle"},
+        {End::NoCode, "lanes ran into RAM with unknown contents"},
+    };
+    for (const auto& [what, text] : TROUBLE) {
+        std::set<Loc> at;
+        for (const ScopeId s : live) {
+            const Scope& sc = a.sc[s];
+            if (sc.end.tag == what && !sc.dead) at.insert(sc.instrs.empty() ? sc.loc : sc.instrs.back().loc);
+        }
+        if (at.empty()) continue;
+        put(o, "{} {}: {}{}\n", at.size(), text, join(first_few(at, 8), " ", show_loc), at.size() > 8 ? " ..." : "");
+    }
+    return o;
+}
+
+}  // namespace gblanes

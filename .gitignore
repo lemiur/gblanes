@@ -1,0 +1,16 @@
+/target
+/out
+/results
+/gblanes.exe
+/cpp/build*
+
+# Games and what is made from them. Only our own test programs belong here.
+*.gb
+*.gbc
+*.sgb
+*.sav
+*.zip
+*.rar
+*.7z
+*.tmp
+!/tests/roms/*.gb

@@ -1,0 +1,579 @@
+// Analyze the small programs in `tests/roms` and compare the results with what
+// their sources say must happen. Locations are looked up by label.
+
+#include "check.hpp"
+
+#include "analysis.hpp"
+#include "output.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <format>
+#include <fstream>
+#include <iterator>
+#include <map>
+#include <sstream>
+
+using namespace gblanes;
+
+namespace {
+
+std::ifstream open(const std::string& name) {
+    std::ifstream in(std::string(GBLANES_ROMS) + "/" + name, std::ios::binary);
+    check(in.is_open(), "cannot open " + name);
+    return in;
+}
+
+std::vector<std::string> lines(const std::string& text) {
+    std::istringstream in(text);
+    std::vector<std::string> out;
+    for (std::string l; std::getline(in, l);) out.push_back(l);
+    return out;
+}
+
+struct Result {
+    std::string text, json;
+    std::map<std::string, std::string> labels;
+
+    const std::string& at(const std::string& label) const { return labels.at(label); }
+
+    /// Whether the code at a label was found.
+    bool reached(const std::string& label) const {
+        const std::string at = "; " + this->at(label);
+        for (const std::string& l : lines(text)) {
+            const size_t pos = l.find(at);
+            if (!l.starts_with("    ") || pos == std::string::npos) continue;
+            const size_t end = pos + at.size();
+            if (l[pos - 1] == ' ' && (end == l.size() || l.substr(end, 2) == "  ")) return true;
+        }
+        return false;
+    }
+
+    void has(const std::string& wanted) const {
+        check(text.find(wanted) != std::string::npos, "'" + wanted + "' not found in:\n" + text);
+    }
+    void json_has(const std::string& wanted) const {
+        check(json.find(wanted) != std::string::npos, "'" + wanted + "' not found in:\n" + json);
+    }
+
+    void only_reached(const std::vector<std::string>& yes, const std::vector<std::string>& no) const {
+        for (const auto& l : yes) check(reached(l), l + " was not found:\n" + text);
+        for (const auto& l : no) check(!reached(l), l + " should not be reachable:\n" + text);
+    }
+};
+
+Result analyze(const std::string& name, const Options& options = {}) {
+    std::ifstream rom = open(name + ".gb");
+    Analyzer a(Rom({std::istreambuf_iterator<char>(rom), std::istreambuf_iterator<char>()}), options);
+    a.run_passes();
+    const Report report(a);
+    std::ostringstream text, json;
+    report.disassembly(text);
+    report.json(json);
+    Result r{text.str(), json.str(), {}};
+    std::ifstream symbols = open(name + ".sym");
+    std::string at, label;
+    for (std::string l; std::getline(symbols, l);) {
+        if (l.starts_with(';') || !(std::istringstream(l) >> at >> label)) continue;
+        for (char& c : at) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        r.labels[label] = at;
+    }
+    return r;
+}
+
+void paths_that_disagree_get_a_symbol() {
+    const Result r = analyze("merge");
+    const std::string join = r.at("Start.join"), spin = r.at("Start.spin");
+    r.has("; B@" + join + " = $01 | $02");
+    r.has("[$C000] = B@" + join);
+    // C is 7 on both paths, so it stays a plain value.
+    r.has("[$C001] = $07");
+    r.has(std::format("; B@{0} = B@{0} + $01 | B@{1}", spin, join));
+    r.json_has("\"at\":\"" + spin + "\"");  // the loop
+    // The branch lane carries its condition.
+    r.json_has("\"condition\":\"[LY]@00:0150 == $90\"");
+    r.json_has("\"incomplete\":null");
+}
+
+void cells_nobody_reads_get_a_symbol() {
+    const Result r = analyze("unread");
+    r.has("symbols that are not used directly: [$C010-$C012]");
+    r.json_has("\"[$C010-$C012]\":[");
+    // Both paths leave the same here.
+    check(r.text.find("not used directly: [$C020]") == std::string::npos, "[$C020] is no symbol");
+    check(r.json.find("\"[$C020]\":[") == std::string::npos, "[$C020] is no symbol");
+}
+
+void pointers_are_evaluated_in_their_scope() {
+    const Result r = analyze("pointers");
+    // A loop in a loop.
+    r.has("= $00, at $C400-$C7FF");
+    // An address from two callers, and what it leaves of a cell known before.
+    r.has("; " + r.at("StoreAt") + "  [HL_in@" + r.at("Store") + "] = [DIV]@" + r.at("Store") + ", at $C900 $CA00");
+    check(r.text.find("[$CB00] = $11") == std::string::npos, "[$C900] was overwritten through a pointer");
+    // Returning behind a text, and with a return address that a pointer could hit.
+    r.only_reached({"After1", "After2", "Handler0", "Handler1", "Back"}, {"Text1", "Text2"});
+    r.has("2 indirect jumps: 2 proven");
+    r.has("0 estimated, 0 unknown");
+    r.json_has("\"leads_to\":[\"$C900\",\"$CA00\"],\"estimated\":false,\"unknown\":false");
+}
+
+void checks_limit_values_from_memory() {
+    const Result r = analyze("bounds");
+    r.only_reached({"One", "Two", "Three"}, {"Wrong"});
+    r.has("1 indirect jumps: 1 proven");
+    // Three entries of two bytes.
+    const std::string note = "; " + r.at("Entry");
+    const size_t line = r.text.find(note);
+    check(line != std::string::npos, "Entry was not found");
+    const std::string rest = r.text.substr(line, r.text.find('\n', line) - line);
+    check(rest.find("at $") != std::string::npos && rest.find("more") == std::string::npos, "the table is not limited: " + rest);
+}
+
+void return_addresses_can_be_pushed_by_hand() {
+    const Result r = analyze("byhand");
+    r.only_reached({"One", "Far.back", "AfterFar", "Zero", "Next", "Run.next", "AfterRun", "Hook"}, {});
+    r.has("0 unresolved");
+}
+
+void little_memory_changes_nothing() {
+    std::vector<Result> before;
+    const std::vector<std::string> names = {"merge", "hram", "tables", "pointers"};
+    for (const std::string& name : names) before.push_back(analyze(name));
+    Scratch::limit_memory(1);
+    for (size_t i = 0; i < names.size(); i++) {
+        const Result now = analyze(names[i]);
+        check(now.text == before[i].text && now.json == before[i].json, names[i] + " is different with little memory");
+    }
+    Scratch::limit_memory(0);
+}
+
+void each_caller_gets_its_own_result() {
+    const Result r = analyze("calls");
+    r.has("[$C000] = $03 + $05 (= $08)");
+    r.has("[$C001] = $0A + $05 (= $0F)");
+    r.has("[$C002] = [DIV]@00:0163 + $05");
+    r.has("; returns A = A_in + $05");
+    r.has("; takes   A = $03 | $0A | [DIV]@00:0163");
+}
+
+void copied_code_is_followed() {
+    const Result r = analyze("hram");
+    r.has("loop: runs 8192 times");
+    r.has("Sub_RAM_FF80:");
+    r.has("[DMA] = $C1");
+    r.has("[$C200] = [$0195]@00:018A (= $33)");  // copied by a helper with known arguments
+    r.has("[$C201] = $00");  // cleared by the first loop
+}
+
+void later_passes_find_later_states() {
+    const Result r = analyze("states");
+    r.only_reached({"State0", "State1", "State2"}, {"Unused"});
+    r.has("1 indirect jumps: 1 proven");
+}
+
+void conditions_limit_jump_tables() {
+    analyze("tables").only_reached({"T1a", "T1b", "T1c", "T2a", "T2b", "T3a", "T3b", "T3c"}, {"T1bad", "T2bad"});
+}
+
+void banks_are_tracked() {
+    const Result r = analyze("banks");
+    r.only_reached({"One", "Two", "Three", "FarCall.back"}, {});
+    r.has("[$C000] = $03");
+    r.has("[$C001] = $01");
+}
+
+void only_enabled_interrupts_are_walked() {
+    const Result r = analyze("ints");
+    r.only_reached({"VBlank"}, {"Never"});
+    r.has("Interrupts that can be enabled: VBlank, Timer");
+    r.has("if [$FF85]_now@");  // changed by the handler
+    r.has("[$C000] = $00");    // read before interrupts are on
+    r.has("[$C001] = $09");    // saved and restored by the handler
+}
+
+void stack_tricks_are_followed() {
+    const Result r = analyze("stack");
+    r.only_reached({"PushedTo", "SkipsCaller", "PushedTo.stop"}, {"SkippedCode"});
+    r.has("leaves its callers behind and starts over at 00:0150");
+}
+
+void far_tables_and_patched_jumps_are_followed() {
+    const Result r = analyze("far");
+    r.only_reached({"FarOne", "FarTwo", "NearA", "NearB", "PatchA", "PatchB", "Start.stop"},
+                   {"FarUnused", "NearUnused"});
+    r.has("3 indirect jumps: 3 proven");
+}
+
+void tables_in_ram_are_not_read_from_rom() {
+    analyze("ramtable").only_reached({"RamA", "RamB"}, {"Decoy"});
+}
+
+void tables_can_have_the_high_byte_first() {
+    analyze("highfirst").only_reached({"One", "Two", "Three", "Four"}, {"Mixed"});
+}
+
+void one_jump_can_use_two_tables() {
+    analyze("twotables").only_reached({"A1", "A2", "A3", "A4", "A5", "B1", "B2", "B3", "B4", "B5"}, {});
+}
+
+void tables_end_where_known_code_starts() {
+    analyze("tableend").only_reached({"AfterNear", "AfterFar", "N1", "N2", "N3", "F1", "F2", "F3"},
+                                     {"Wrong1", "Wrong2", "Wrong3", "Wrong4"});
+}
+
+void copies_of_a_jump_keep_their_own_targets() {
+    const Result r = analyze("copies");
+    r.only_reached({"C1", "C2", "C3", "C4"}, {"Unused"});
+    r.has("1 indirect jumps: 1 proven");
+    const auto pair = [&](const char* a, const char* b) {
+        return std::format("\"targets\":[{{\"to\":\"{}\",\"proof\":\"Proven\"}},{{\"to\":\"{}\",\"proof\":\"Proven\"}}]", r.at(a), r.at(b));
+    };
+    r.json_has(pair("C1", "C2"));
+    r.json_has(pair("C3", "C4"));
+}
+
+/// Loops with several tests, other loops inside or uneven steps are followed to their
+/// end. If nobody knows where that is, it says so.
+void loops_are_followed_to_their_end() {
+    const Result r = analyze("rounds");
+    for (const char* reach : {"at $0188 $018B $018E $0191 and 1 more", "at $0189 $018C $018F $0192 and 1 more",
+                              "at $C200-$C203 $C210-$C213 $C220-$C223", "at $C301 $C304 $C307 $C30A",
+                              "at $C303 $C306 $C309 $C30C", "at about $C400-$DFFF"}) {
+        r.has(reach);
+    }
+    r.has("0 always the same one, 6 one of several, 1 estimated, 0 unknown");
+}
+
+/// What code that is only a guess stores is mentioned, but it does not take away what
+/// the rest of the program does.
+void guesses_do_not_hide_a_patched_jump() {
+    const Result r = analyze("halfpatch");
+    r.only_reached({"Hook", "Half"}, {});
+    r.has("2 indirect jumps: 1 proven, 0 likely, 1 guessed, 0 unresolved");
+    r.has("(code that is only a guess stores half an address here)");
+}
+
+/// Conditions can rule each other out without being opposites, but two readings of
+/// one register can differ.
+void contradictions_are_found() {
+    const Result r = analyze("contradict");
+    r.only_reached({"TooLarge", "AllBits", "IsSix", "Later", "Later.same"}, {});
+    std::vector<std::string> impossible;
+    const std::vector<std::string> text = lines(r.text);
+    for (size_t n = 1; n < text.size(); n++) {
+        if (text[n].find("never runs") == std::string::npos) continue;
+        std::string label = text[n - 1].substr(0, text[n - 1].find(':'));
+        impossible.push_back(label);
+    }
+    const auto listed = [&](const std::string& label) {
+        std::string name = r.at(label);
+        std::replace(name.begin(), name.end(), ':', '_');
+        return std::any_of(impossible.begin(), impossible.end(), [&](const std::string& x) { return x.ends_with(name); });
+    };
+    for (const char* label : {"TooLarge", "AllBits", "IsSix"}) check(listed(label), std::string(label) + " can never run");
+    check(impossible.size() == 3, "more is called impossible:\n" + r.text);
+    r.has("[$C001] = $01");
+}
+
+/// The line of the listing for the instruction at `label`, plus `offset` bytes.
+std::string line_at(const Result& r, const std::string& label, int offset = 0) {
+    const std::string at = r.at(label);
+    const std::string wanted = std::format("; {}{:04X}", at.substr(0, 3), std::stoi(at.substr(3), nullptr, 16) + offset);
+    for (const std::string& l : lines(r.text)) {
+        if (l.starts_with("    ") && l.find(wanted) != std::string::npos) return l;
+    }
+    check(false, wanted + " is not in the listing:\n" + r.text);
+    return {};
+}
+/// The branch before each label in `open` can go both ways. The one `offset` bytes after
+/// each label in `closed` can not.
+void branches(const Result& r, const std::vector<std::string>& open, const std::vector<std::pair<std::string, int>>& closed) {
+    for (const auto& label : open) {
+        const std::string l = line_at(r, label, -2);
+        check(l.find("  if ") != std::string::npos && l.find("always") == std::string::npos && l.find("never") == std::string::npos,
+              label + " can be reached or not, but the branch before it is: " + l);
+    }
+    for (const auto& [label, offset] : closed) {
+        const std::string l = line_at(r, label, offset);
+        check(l.find("if never") != std::string::npos, "the branch after " + label + " is no longer certain: " + l);
+    }
+}
+
+/// Each of these was called certain once, although running the program shows otherwise.
+/// The branches that really are certain must stay so.
+void pointers_can_mean_the_same_cell() {
+    branches(analyze("alias"), {"Overwritten", "ByCall"}, {{"Neighbour", 2}, {"OtherPage", 2}});
+}
+void waiting_can_take_any_number_of_rounds() {
+    branches(analyze("polls"), {"Often", "OftenMem", "More", "OneBefore"}, {{"Three", 2}, {"Cleared", 0}});
+}
+void every_reading_is_its_own() {
+    const Result r = analyze("repeats");
+    branches(r, {"OtherTurn", "OtherCall", "OtherInLoop"}, {{"SameTurn", 8}});
+    r.has("[DIV]@00:0158#2 == [DIV]@00:0158");
+}
+void wide_stores_count_everywhere() {
+    const Result r = analyze("wide");
+    check(line_at(r, "Store").find("at $D001 $D005") != std::string::npos, "wrong addresses: " + line_at(r, "Store"));
+}
+void shared_code_lists_every_address() {
+    const Result r = analyze("shared");
+    check(line_at(r, "SharedRead").find("at $C100-$C107 $C140") != std::string::npos, "wrong addresses: " + line_at(r, "SharedRead"));
+}
+void calls_hand_over_what_pointers_changed() {
+    const Result r = analyze("handover");
+    branches(r, {"Overwritten", "Different"}, {{"Other", 2}, {"Again", 2}});
+    r.has("; takes   [$C000] = $02");
+}
+
+/// What was read one round or one call ago is not what was read just now.
+void rounds_and_calls_are_told_apart() {
+    const Result r = analyze("turns");
+    r.only_reached({"T0", "T1", "T2", "T3", "C0", "C1", "C2", "C3"}, {});
+    r.has("2 indirect jumps: 2 proven");
+}
+void copies_read_for_themselves() {
+    const Result r = analyze("twocopies");
+    branches(r, {"OtherValue"}, {});
+    // The first copy is shown. It returns to another place than the second.
+    r.has("one of 2 copies");
+    r.has("HL = $0156, (other copies differ)");
+}
+/// Which RAM a cell is in depends on what the program has selected.
+void banks_of_ram_are_told_apart() {
+    branches(analyze("rambanks"), {"BehindPointer", "MaybeSeven", "ByCall"},
+             {{"FirstBank", 0}, {"SameBank", 0}, {"StoredByCall", 0}});
+    branches(analyze("workbank", {.cgb = true}), {"CanBeTheSame", "ByHandler"}, {{"Kept", 0}, {"KeptByHandler", 0}});
+    branches(analyze("rammode"), {"SwitchedOff"}, {{"SameCell", 0}, {"BankZero", 0}});
+}
+/// Unused bits of a register are 1, and some registers change by themselves.
+void registers_do_not_read_back_what_was_written() {
+    branches(analyze("readback", {.cgb = true}), {"NextColor", "SoundIsOff", "DoubleSpeed"},
+             {{"WorkBank", 0}, {"WorkBankMasked", 0}, {"VideoBank", 0},
+              {"TimerControl", 0}, {"TransferSource", 0}, {"TimerModulo", 0}});
+}
+/// Interrupts can arrive until they are switched off, and only those that are enabled.
+void interrupts_have_been_there_before() {
+    branches(analyze("quiet"), {"Changed", "ByCall", "ByMask"}, {{"NotYet", 0}, {"Twice", 0}, {"Stored", 0}, {"Masked", 0}});
+}
+void handlers_that_do_not_restore_registers_are_noticed() {
+    branches(analyze("clobber"), {"ByHalt", "ByLoop"}, {{"Kept", 0}});
+}
+/// What a handler does in code that is a guess does not make everything unknown.
+void guesses_do_not_lose_registers() {
+    const Result r = analyze("hook");
+    branches(r, {}, {{"Lost", 0}});
+    r.has("VBlank is taken to restore B Zf Nf Hf; code that is only a guess says otherwise");
+    r.has("(if interrupt handlers restore B)");
+}
+
+/// A cell that only the code on the way can change is followed along the paths.
+void scratch_cells_are_followed() {
+    const Result r = analyze("scratch");
+    check(line_at(r, "SlotStore").find("at $C100 $C108 $C110 $C118 and 1 more") != std::string::npos,
+          "wrong addresses: " + line_at(r, "SlotStore"));
+}
+void pointers_that_move_together_stay_apart() { branches(analyze("copyloop"), {}, {{"Still", 0}, {"Apart", 0}}); }
+/// Reads that are only right if a store with an unknown address missed the cell say so.
+void assumptions_are_listed() {
+    const Result r = analyze("doubts");
+    const std::string missed = "(if " + r.at("Anywhere") + " did not change it)";
+    check(line_at(r, "Relies").find(missed) != std::string::npos, "not marked: " + line_at(r, "Relies"));
+    check(line_at(r, "InRoutine").find(missed) != std::string::npos, "not marked: " + line_at(r, "InRoutine"));
+    check(line_at(r, "Fresh").find("did not change") == std::string::npos, "marked: " + line_at(r, "Fresh"));
+    check(line_at(r, "Before").find("did not change") == std::string::npos, "marked: " + line_at(r, "Before"));
+    r.json_has("\"missed_by\":\"" + r.at("Anywhere") + "\"");
+}
+/// "Never returns" is only said if all jumps of the routine are known.
+void routines_that_do_not_return_are_told_apart() {
+    const Result r = analyze("noreturn");
+    r.has("the routine called here never returns");
+    r.has("no way back from the routine called here was found; not all targets are known at " + r.at("AnywhereJump"));
+}
+/// The bytes behind a call that takes them for a table do not speak against the code before.
+void tables_behind_calls_are_no_code() {
+    const Result r = analyze("nested");
+    for (const char* label : {"ReadsAnother", "Second", "Third", "Fourth"}) line_at(r, label, 0);
+}
+/// A store through a pointer can change one half of an address and leave the other.
+void half_an_address_can_change() {
+    const Result r = analyze("onehalf");
+    r.has("@00:0170, at $0303 $0340\n");
+    r.only_reached({"AfterUse", "Other"}, {});
+    // The same for a whole address that is stored one cell before this one.
+    analyze("shifted").has(", at $0303 $0317 $0340\n");
+}
+/// Which table a jump uses can depend on the same byte as the index.
+void checks_can_choose_a_table() {
+    const Result r = analyze("whichtable");
+    r.only_reached({"A0", "A1", "A2", "B0", "B1", "B2", "B3"}, {});
+}
+/// A jump into a row of jump instructions goes to one of them, not between them.
+void a_row_of_jumps_is_a_table() {
+    analyze("jumprow").only_reached({"First", "Second", "Third", "Fourth"}, {"Never"});
+}
+/// The entries between those that were found count, too, if each of them holds a bank.
+void gaps_in_wide_tables_are_filled() {
+    analyze("gaps").only_reached({"A0", "A2", "A4", "A6", "B1", "B3", "B5"}, {});
+}
+/// One instruction can call several routines in a row. None of them replaces another.
+void one_return_can_make_several_calls() {
+    const Result r = analyze("chain");
+    r.only_reached({"One", "Two", "Middle", "Last", "AfterChain"}, {});
+    r.has("; 00:015F  if never");
+}
+/// A check of an index still counts if paths meet between it and the jump.
+void checks_count_after_paths_meet() {
+    const Result r = analyze("checked");
+    for (const char* label : {"First", "Second", "Third", "Fourth", "Fifth"}) line_at(r, label, 0);
+    r.has(", = 00:0204 00:0208 00:020E 00:0214 00:021A\n");
+}
+/// If any bank could be selected, the one from before the last call is the best guess.
+void banks_are_mostly_restored() {
+    const Result r = analyze("oldbank");
+    r.has("jp L_03_4100");
+    r.only_reached({"Target"}, {"Other1", "Other2", "Other4", "Other5"});
+}
+/// A helper that is called from several places works with what this call gives it.
+void helpers_go_back_to_their_call() {
+    const Result r = analyze("helper");
+    for (const char* label : {"First", "Second", "Third", "Fourth"}) line_at(r, label, 0);
+    r.has("to HL_after@00:0001, = 00:017B 00:017C 00:017F 00:0182\n");
+}
+/// Unused entries do not end a table, but numbers that cannot be addresses do.
+void wide_tables_end_at_nonsense() {
+    // In one of them the table is in another bank than the code it leads to.
+    for (const char* name : {"overread", "otherbank"}) {
+        const Result r = analyze(name);
+        for (const char* label : {"First", "Second", "Third"}) line_at(r, label, 0);
+        check(r.text.find("; " + r.at("LooksLikeCode") + " ") == std::string::npos,
+              std::string("what is behind the table was taken for a target in ") + name);
+    }
+}
+/// A routine that is found late is still called by jumps that pushed where to go on.
+void pushed_addresses_are_returned_to() {
+    branches(analyze("pushedback"), {}, {{"AfterHelper", 0}});
+}
+/// Targets that were seen in play are followed, and marked as such.
+void witnessed_targets_are_followed() {
+    Options options;
+    const Result before = analyze("byhand");
+    options.witnesses[loc(0, 0x0150)] = {loc(0, 0x0150)};  // no such jump
+    check(analyze("byhand", options).text == before.text, "a target without a jump changes something");
+    // A jump whose target nothing in the program tells.
+    const Result blind = analyze("doubts");
+    blind.has("1 unresolved");
+    options.witnesses.clear();
+    const auto place = [&](const std::string& label) {
+        return loc(0, static_cast<uint16_t>(std::stoul(blind.at(label).substr(3), nullptr, 16)));
+    };
+    options.witnesses[place("Blind")] = {place("Seen")};
+    const Result now = analyze("doubts", options);
+    now.only_reached({"Seen"}, {});
+    now.has("= " + now.at("Seen") + "!");
+    now.has("1 more only seen in play");
+}
+
+void what_emulated_play_turned_up() {
+    const Result r = analyze("played");
+    // The screen can block a store to video memory.
+    r.only_reached({"Blocked", "Bigger", "First", "Second"}, {"MixedOne", "MixedTwo"});
+    r.has("if [$9800]@00:0158 != $55");
+    r.has("stop $01 ");
+    r.has("if !(borrow([$C001]_in, $12, [$C000]_in < $34))");
+    r.has("to word([$C011]_in, [$C010]_in), = 00:0320 00:0440");
+}
+
+void unlimited_tables_need_guessing_or_every_slot() {
+    // Turning guesses off must never add code.
+    const auto count = [](const Result& r) {
+        const auto all = lines(r.text);
+        return std::count_if(all.begin(), all.end(), [](const std::string& l) {
+            return l.starts_with("    ") && l.find("; 00:") != std::string::npos;
+        });
+    };
+    Options options;
+    options.guess = false;
+    const Result strict = analyze("tables", options);
+    check(count(strict) <= count(analyze("tables")), "more code without guessing");
+    strict.only_reached({"T1a", "T2b"}, {"T1bad", "T2bad"});
+}
+
+void results_do_not_change_between_runs() {
+    for (const char* name : {"merge", "states", "tables", "far"}) {
+        const Result a = analyze(name), b = analyze(name);
+        check(a.text == b.text && a.json == b.json, std::string(name) + " differs");
+    }
+}
+
+void the_listing_is_plain_text() {
+    for (const char* name : {"merge", "states", "tables", "played"}) {
+        const std::string text = analyze(name).text;
+        const auto odd = std::find_if(text.begin(), text.end(), [](char c) { return static_cast<unsigned char>(c) < ' ' && c != '\n'; });
+        check(odd == text.end(), std::format("{} has the character {} at {}", name, odd == text.end() ? 0 : int{*odd}, odd - text.begin()));
+    }
+}
+
+void a_time_limit_still_gives_a_labelled_result() {
+    Options options;
+    options.time_limit = std::chrono::seconds(0);
+    const Result r = analyze("tables", options);
+    r.has("INCOMPLETE: the time limit");
+    check(r.json.find("\"incomplete\":null") == std::string::npos, "not marked as incomplete");
+}
+
+void json_is_well_formed() {
+    for (const std::string name : {"merge", "calls", "hram", "states", "tables", "banks", "ints", "stack", "far", "ramtable", "unread", "pointers", "bounds", "byhand", "tableend", "copies", "contradict", "rounds", "halfpatch", "alias", "polls", "repeats", "wide", "handover", "shared", "turns", "twocopies", "rambanks", "rammode", "quiet", "clobber", "scratch", "copyloop", "doubts", "noreturn", "hook", "workbank", "readback", "pushedback", "overread", "otherbank", "nested", "helper", "checked", "oldbank", "chain", "onehalf", "whichtable", "jumprow", "gaps", "shifted"}) {
+        std::string open;
+        bool text = false, escaped = false;
+        for (const char c : analyze(name).json) {
+            if (escaped) {
+                escaped = false;
+            } else if (text && c == '\\') {
+                escaped = true;
+            } else if (c == '"') {
+                text = !text;
+            } else if (text) {
+                check(static_cast<unsigned char>(c) >= ' ', name + ": control character in a string");
+            } else if (c == '{' || c == '[') {
+                open += c;
+            } else if (c == '}' || c == ']') {
+                check(!open.empty() && open.back() == (c == '}' ? '{' : '['), name + ": wrong bracket");
+                open.pop_back();
+            }
+        }
+        check(open.empty() && !text, name + ": unbalanced");
+    }
+}
+
+}  // namespace
+
+#define TEST(name) {#name, name}
+
+int main(int argc, char** argv) {
+    return run_tests({TEST(paths_that_disagree_get_a_symbol), TEST(cells_nobody_reads_get_a_symbol),
+                      TEST(pointers_are_evaluated_in_their_scope), TEST(checks_limit_values_from_memory), TEST(return_addresses_can_be_pushed_by_hand),
+                      TEST(little_memory_changes_nothing),
+                      TEST(each_caller_gets_its_own_result),
+                      TEST(copied_code_is_followed), TEST(later_passes_find_later_states),
+                      TEST(conditions_limit_jump_tables), TEST(banks_are_tracked),
+                      TEST(only_enabled_interrupts_are_walked), TEST(stack_tricks_are_followed),
+                      TEST(far_tables_and_patched_jumps_are_followed),
+                      TEST(tables_in_ram_are_not_read_from_rom), TEST(what_emulated_play_turned_up),
+                      TEST(contradictions_are_found), TEST(pointers_can_mean_the_same_cell),
+                      TEST(waiting_can_take_any_number_of_rounds), TEST(every_reading_is_its_own),
+                      TEST(wide_stores_count_everywhere), TEST(shared_code_lists_every_address), TEST(calls_hand_over_what_pointers_changed),
+                      TEST(rounds_and_calls_are_told_apart), TEST(copies_read_for_themselves), TEST(banks_of_ram_are_told_apart),
+                      TEST(registers_do_not_read_back_what_was_written), TEST(pushed_addresses_are_returned_to), TEST(wide_tables_end_at_nonsense), TEST(tables_behind_calls_are_no_code), TEST(helpers_go_back_to_their_call), TEST(a_row_of_jumps_is_a_table), TEST(gaps_in_wide_tables_are_filled), TEST(half_an_address_can_change), TEST(checks_can_choose_a_table), TEST(one_return_can_make_several_calls), TEST(checks_count_after_paths_meet), TEST(banks_are_mostly_restored),
+                      TEST(interrupts_have_been_there_before), TEST(handlers_that_do_not_restore_registers_are_noticed),
+                      TEST(scratch_cells_are_followed), TEST(witnessed_targets_are_followed),
+                      TEST(pointers_that_move_together_stay_apart), TEST(assumptions_are_listed), TEST(guesses_do_not_lose_registers), TEST(routines_that_do_not_return_are_told_apart), TEST(loops_are_followed_to_their_end),
+                      TEST(guesses_do_not_hide_a_patched_jump),
+                      TEST(tables_can_have_the_high_byte_first), TEST(one_jump_can_use_two_tables),
+                      TEST(tables_end_where_known_code_starts), TEST(copies_of_a_jump_keep_their_own_targets),
+                      TEST(unlimited_tables_need_guessing_or_every_slot), TEST(results_do_not_change_between_runs),
+                      TEST(the_listing_is_plain_text), TEST(a_time_limit_still_gives_a_labelled_result),
+                      TEST(json_is_well_formed)},
+                     argc, argv);
+}

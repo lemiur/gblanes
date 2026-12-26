@@ -1,0 +1,90 @@
+// Cartridge image: header, memory bank controller, banked reads.
+
+#pragma once
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace gblanes {
+
+/// A code or data location: bank in the high half, CPU address in the low half.
+/// Addresses outside `$4000-$7FFF` always use bank 0.
+using Loc = uint32_t;
+
+constexpr bool in_switchable(uint32_t addr) { return addr >= 0x4000 && addr < 0x8000; }
+
+constexpr Loc loc(uint16_t bank, uint16_t addr) {
+    return static_cast<Loc>(in_switchable(addr) ? bank : 0) << 16 | addr;
+}
+constexpr uint16_t addr_of(Loc l) { return static_cast<uint16_t>(l); }
+constexpr uint16_t bank_of(Loc l) { return static_cast<uint16_t>(l >> 16); }
+constexpr bool is_banked(Loc l) { return in_switchable(addr_of(l)); }
+
+/// The location of `addr` as seen from code at `from`, when `mapped` is in the
+/// switchable area. Code there only ever sees its own bank.
+constexpr Loc beside(Loc from, uint16_t addr, std::optional<uint16_t> mapped = std::nullopt) {
+    return loc(is_banked(from) ? bank_of(from) : mapped.value_or(1), addr);
+}
+
+std::string show_loc(Loc l);
+
+/// Append `v` in upper case hexadecimal, with at least `width` digits.
+void append_hex(std::string& out, uint32_t v, int width);
+
+/// Append `v` as `$1F` or `$1F2E`.
+inline void append_value(std::string& out, uint32_t v, int width) {
+    out += '$';
+    append_hex(out, v, width);
+}
+
+enum class Mbc { None, Mbc1, Mbc2, Mbc3, Mbc5 };
+
+const char* name_of(Mbc m);
+
+/// Something is wrong with the input; the message is for the user.
+struct Error {
+    std::string text;
+};
+
+struct Rom {
+    std::vector<uint8_t> data;
+    Mbc mbc = Mbc::None;
+    uint16_t banks = 2;
+    std::string title;
+    /// Header byte `$0143`: bit 7 set means the game knows about the Color.
+    uint8_t cgb_flag = 0;
+    uint8_t cart_type = 0;
+    /// How many banks of RAM the cartridge has, going by its header.
+    uint8_t ram_banks = 0;
+
+    /// Throws `Error` if this is not a ROM the analyzer can handle.
+    explicit Rom(std::vector<uint8_t> image);
+
+    uint8_t byte(Loc l) const {
+        const size_t addr = addr_of(l);
+        const size_t i = addr < 0x4000 ? addr : bank_of(l) * size_t{0x4000} + (addr - 0x4000);
+        return i < data.size() ? data[i] : 0xFF;
+    }
+
+    /// The bank mapped at `$4000` for the raw values last written to the
+    /// controller's low and high bank registers.
+    uint16_t effective_bank(uint8_t lo, uint8_t hi) const;
+    /// The same for both registers in one word.
+    uint16_t effective_bank(uint16_t regs) const {
+        return effective_bank(static_cast<uint8_t>(regs), static_cast<uint8_t>(regs >> 8));
+    }
+
+    /// Whether the cartridge is large enough to use the high bank register.
+    bool has_high_bank() const;
+
+    /// Whether the RAM bank register can also select a clock.
+    bool has_clock() const { return cart_type == 0x0F || cart_type == 0x10; }
+
+    /// Register values that map `bank`; the inverse of `effective_bank`.
+    std::pair<uint8_t, uint8_t> bank_regs(uint16_t bank) const;
+};
+
+}  // namespace gblanes

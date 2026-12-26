@@ -1,0 +1,203 @@
+# gblanes
+
+A static analyzer for Game Boy and Game Boy Color ROMs. It walks a game "lane by
+lane" from the entry point without running it, tracks what every register and
+memory cell holds as an abstract syntax tree (AST), and writes:
+
+- `<game>.asm`: a disassembly of the code it found, with values, conditions,
+  loops, callers and jump targets as comments;
+- `<game>.json`: lanes, routines, scopes, loops, indirect jumps, symbols and
+  pointers.
+
+How the tool developed, what each step brought, and what does not work yet is explained
+in the [timeline](https://lemiur.github.io/gblanes/).
+
+## Use
+
+There are two versions: the current one in C++20 (`cpp`) and the original in Rust
+(`src`). This file describes the C++ version; [cpp/README.md](cpp/README.md) says
+what the Rust version does differently. The C++ version needs CMake and Visual
+Studio 2022 or newer, or another compiler with `std::format`.
+
+    cmake -S cpp -B cpp/build
+    cmake --build cpp/build --config Release
+    cpp/build/Release/gblanes game.gb -o results
+
+    cargo build --release
+    target/release/gblanes game.gb -o results
+
+`gblanes --help` lists the options. If the linker reports `LNK1104`, the path of
+this folder is too long for it: set `CARGO_TARGET_DIR` to a short path.
+
+The Rust version stops after 120 seconds unless told otherwise (`--time-limit`);
+the C++ version runs until it is done. If the analysis was cut short, the results
+start with `INCOMPLETE`, and anything in them may still have changed.
+
+Most of the data is kept in a temporary file that is deleted at the end, not in
+memory. `--scratch <dir>` puts it in another folder; a fast drive helps. `--memory
+<GB>` limits how much of it stays in memory at a time.
+
+`--export` also writes `game.sym`, the names of all routines and jump targets for a
+debugger, and `game.graph.json` for other programs: the scopes, what their symbols
+stand for, what every routine returns, and all ASTs as one graph in which each of them
+occurs once.
+
+`--witnesses <file>` follows computed jumps to where they were seen to go in play. Each
+line has a jump and one of its targets, such as `00:0033 01:4000`. `recall` writes such
+a file if `WITNESSES=<file>` is in the environment.
+
+The JSON can reach tens of megabytes for large games. An AST longer than about 600
+characters is cut off with `…`.
+
+## Reading the disassembly
+
+| Notation | Meaning |
+|---|---|
+| `B@00:015E = $01 \| $02` | `B` is a symbol there: paths meet with these ASTs |
+| `[$C000] = $03 + $05 (= $08)` | the AST, and its value if that is known |
+| `[HL_in] = $00, at $C000-$C0FF` | the addresses a pointer can have; `about` is an estimate, `anywhere` means that they are not known; `in steps of 8`: only every eighth of them |
+| `(if 00:0A36 did not change it)` | what was read is only right if the store at `00:0A36`, whose address is not known, missed this cell |
+| `(if interrupt handlers restore B)` | the program waits here for a handler that restores `B` on one way out, but on another one that is a guess it does not |
+| `[$C100-$C1FF]@00:015E` | a symbol for each of these cells |
+| `A_in` | value when the routine was entered |
+| `A_after@00:0165` | result of the call at that address |
+| `[$FF85]_now@00:016A` | an interrupt handler or a pointer may have changed it before it was read there; for a call: a pointer may have changed it before that |
+| `[LY]@00:0150` | hardware register, read at that address |
+| `[LY]@00:0150#2` | another reading by the same instruction, in a loop or call that was executed; the number only tells them apart, and the one without a number was the first |
+| `[LY]@00:0150'2` | the same in one copy of a routine that is walked inside its callers |
+| `(other copies differ)` | the code has several such copies, and the line does not hold in all of them |
+| `B_irq@00:0150` | an interrupt handler that does not restore `B` may have run there |
+| `[?:$D000]` | the cell at `$D000` in the RAM bank that is selected, where it is not known which one that is |
+| `[$C000]_powerup` | RAM nobody has written yet |
+| `lo(A@00:0150 + $80)` | only the low byte, where the sum can be more than a byte and is used in a word |
+| `stop $01` | the byte after `stop` is not zero |
+| `if ... == $00` | condition of the lane that takes the jump |
+| `02:4100` | proven target: follows from the values alone |
+| `02:4100~` | likely: nothing limits the table index, but every slot is code |
+| `02:4100?` | a guess: some values were nonsense, or the bank is not certain |
+| `02:4100!` | not found by the analysis, but seen in play (`--witnesses`) |
+
+## How it works
+
+1. A **lane** starts at `$0100`, and one more for each interrupt that could be
+   enabled. A conditional jump starts a lane that takes it, with its condition.
+2. A **scope** is a straight run of code from an entry point, jump target or merge
+   point. Where a lane arrives at a known scope, that scope gets another parent.
+   Registers and cells whose ASTs differ become symbols with a list of ASTs,
+   whether or not anything reads them, and the code after them is walked again.
+   Returning to its own path is a loop.
+3. A **routine** is walked once, with its inputs as symbols. Each caller gets the
+   results with its own values filled in. Routines that jump where the caller
+   says are walked inside each caller instead.
+4. When all lanes are done, the next **pass** evaluates the destination of every
+   indirect jump and starts lanes there. This repeats until nothing is new.
+5. Then every computed address is evaluated in the scope that uses it. What was
+   found out about pointers can change what the code does, so this too repeats
+   until nothing is new.
+
+Decisions worth knowing:
+
+- ASTs are kept as they were built and only evaluated when their value matters: as
+  an address, in a condition, or to compare paths. Values are remembered. The stack
+  pointer and the ROM and RAM banks are always evaluated.
+- Loops whose values are all known are executed (up to `--run-cap` instructions),
+  so that code copied to RAM can be followed. Loops that poll a hardware register
+  are assumed to end, but not after any particular number of rounds: they are only
+  passed by if another round would leave the same behind, and otherwise treated like
+  any loop whose number of rounds is not known.
+- What an unresolved jump leads to is missing. Values, addresses, `always` and
+  `never` only hold for the code that was found: in `cpu_instrs`, which loads one test
+  after another to the same place, two instructions are said to never run because the
+  way there is missing. If that includes all ways out of a routine, code
+  after a call of it is only known from other paths. The listing then says that no way
+  back was found.
+- `complete` in the JSON says that every value the address of a jump can have was found
+  and is a target. A single proven target can be one of several if that is not set.
+- Guessed code that is out of step with better code, so that instructions overlap,
+  is rejected.
+- Rules simplify the ASTs. What they miss is found by trying: an AST or a set of
+  conditions with at most 16 unknown bits is worked out for every value these can
+  have. So `A & $1F == $FF` is known to be false, and so is `A >= $20` where
+  `A < $10` holds. Conditions with more unknown bits go to a small SAT solver. If that
+  does not find a contradiction soon, they count as possible.
+- Both sides of a branch are walked even if the condition is always true; the
+  comment then says `always` or `never`. Code that would need conditions that cannot
+  all hold is marked `never runs`, and what it does is left out where paths meet.
+- After a write through a pointer that can lead to several cells, each of them may
+  have changed, also for the routines that are called next. That holds for up to
+  8192 addresses, or 256 if they are an estimate. If there are more or none are known,
+  what is known about cells it could hit stays as it is. The listing says so at the
+  top, and marks every read that depends on it. In most games one or two stores are
+  behind nearly all of these marks.
+- An address in two cells can also change by half: if one byte is stored through a pointer
+  that can hit either of them, or two bytes one cell before or after it.
+- RAM that the program never writes adds nothing to what is known, also not the RAM of a
+  cartridge with a battery. A jump that depends on such a cell can be called `complete`.
+- What is behind one pointer may have changed after a write through another one,
+  unless the two can never be equal: they are a fixed distance apart, or the
+  addresses of both are known and have nothing in common.
+- Each time an instruction reads the hardware it can get something else, also when the
+  loop or call around it is executed.
+- The screen can block a store to video memory, so what is read back from there is
+  never taken to be what was stored.
+- If the number of rounds of a loop cannot be calculated, the loop is gone through
+  with every number that its pointer and counters can have. That is exact, too. Only
+  if it depends on something unknown how far a pointer goes, its addresses are an
+  estimate: 20 rounds, and then the rest of the memory it is in.
+- A pointer that is moved step by step is assumed to stay in the kind of memory it
+  started in, unless a loop with a known number of rounds takes it further, and not
+  to hit the return addresses on the stack.
+- Interrupts are assumed to find the registers the program has while waiting.
+- What a handler changes can have changed for as long as its interrupt is enabled, also if
+  the program looks only after `di`. From then on it stays the same. Which interrupts are
+  enabled is known if `IE` is.
+- Handlers are assumed to restore the registers. Those that do not are listed at the top,
+  with the registers they lose. If one way out restores them and only code that is a guess
+  loses them, that is listed too, also where the program waits, but the handler is taken to
+  restore them. All this counts where the program waits for an interrupt: at
+  `halt`, and in short loops that look at a cell that the handler changes.
+- A cell in switched RAM belongs to a bank. A store to one bank changes no other. While the
+  bank is not known, the cell is the one that is selected, and nothing is known about it
+  any more once another bank is selected. That includes the clock of an MBC3, the two modes
+  of an MBC1, and RAM that is switched off. Only the ROM area below `$4000`, which an MBC1
+  with 1 MB or more can switch as well, is taken to be fixed.
+- If a routine or a handler selects the first RAM bank again before it ends, only what it
+  stored has changed.
+- Hardware registers do not simply give back what was written. Unused bits are 1, some
+  registers cannot be read, and the sound registers are cleared without power. What
+  changes by itself is read as unknown: also `KEY1`, the color numbers in `BCPS` and
+  `OCPS`, and all sound registers. Sprites too, because DMA fills them.
+- A table of jump targets ends where its first target or other known code starts, or where a
+  number is no address of code. A routine that takes its return address, like `rst $00` in
+  many games, can have a table behind each call. Those bytes do not speak against the code
+  before.
+- If there are too many ways to an index to follow them all, the entries of a table between
+  those that were found are read as well. For entries that also hold a bank, those that
+  were found have to agree on where it is. If a jump can go anywhere into a row of three or
+  more `jp` instructions, only these count, not what lies between them. Targets that were
+  found in this way are `likely`, never proven.
+- Code that resets the stack pointer and goes on somewhere else leaves its callers
+  behind: that ends the lane, and where it goes is walked as a routine of its own.
+- An interrupt that only guessed code enables is walked, but counts as a guess.
+- Guessed code that stores half the address of a jump in RAM does not make its other
+  targets less certain. What that half would make is left out, and the jump says so.
+
+## Checking it
+
+    ctest --test-dir cpp/build -C Release
+    cpp/build/Release/recall game.gb 20
+
+The tests analyze the small programs in `tests/roms` (assembled with RGBDS) and
+compare the results with their sources. `recall` plays a game in a small emulator
+with random input for 20 million instructions and lists every ROM instruction
+that ran but was not found. It also compares the values the analysis is certain of,
+the addresses that pointers can have, and the targets of computed jumps, with those that
+occurred; `WRONG=1` in the environment lists where they differ. The Rust version has fewer tests and a
+simpler `recall`: `cargo test --release` and `cargo run --release --example recall`.
+
+`recall` uses an emulator of its own. The stricter check is in
+[cpp/tools/play](cpp/tools/play/README.md): it assembles a listing back into a ROM,
+plays that in SameBoy, and holds every line that runs against what happens.
+
+To see what a change does to many games, `cpp/tools/sweep.py` runs `recall` over a
+folder of ROMs and compares two builds. Keep commercial ROMs outside this folder.

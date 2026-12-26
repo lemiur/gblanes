@@ -1,0 +1,245 @@
+# gblanes in C++
+
+A rewrite of the analyzer in C++20, without dependencies. What the program does,
+and how to read its output, is described in the [main README](../README.md).
+
+## Build
+
+    cmake -S . -B build
+    cmake --build build --config Release
+    ctest --test-dir build -C Release --output-on-failure
+
+This makes `gblanes`, `recall` and the tests; with Visual Studio they are in
+`build/Release`. `-DGBLANES_ASAN=ON` builds with AddressSanitizer.
+
+It was built with MSVC 14.44 and 14.50, GCC 15 and Clang 21; all of them write the
+same files. MSVC 14.50 compiled one statement wrong when it optimized the whole
+program, `std::string(70, '=')`; the last four characters were zero. It is avoided in
+`Report::scope_header`, and a test looks for such characters.
+
+## Differences from the Rust version
+
+Until 23 December 2026 both versions wrote the same files, byte for byte. Since
+then this one has gone its own way. The Rust version
+
+- gives a cell a symbol only if some instruction reads it;
+- stores the value of an AST as soon as it is made of constants only;
+- only lists writes through unknown pointers (`unresolved_writes` in the JSON), and
+  does not work out where they lead;
+- keeps everything in memory, more than 20 GB for some games;
+- stops after 120 seconds by default and after 60 passes, here there is no time
+  limit and the limit is 1000 passes (`--time-limit`, `--max-passes`);
+- only simplifies by rules, and only notices that conditions contradict each other
+  if one is the exact opposite of another;
+- estimates where a pointer goes in every loop that does not simply count: with
+  another loop inside, several tests, or uneven steps;
+- takes a target that a caller hands over as a plain number for a guess, if other
+  callers of the same jump are unclear;
+- doubts the targets of a jump in RAM if code that is only a guess stores half of its
+  address;
+- can take unrelated bytes of the ROM for a jump table that was copied to RAM
+  (`kirby` at `00:2F33`, `harvestmoon` at `00:2077`);
+- does not have the corrections that came from playing listings in SameBoy: the
+  operand of `stop`, sums that are more than a byte, stores to video memory that the
+  screen blocks, code that leaves its callers behind, computed calls in the middle
+  of a scope, stored pointers whose halves belong together, jump tables with the high
+  byte first, and jumps that choose between two tables.
+- calls some things certain that are not: what is behind a pointer after a store
+  through another one that can be equal, what a loop counts while it polls the hardware,
+  that two readings by one instruction in an executed loop or call are the same, and
+  what a cell holds at a call after a pointer may have hit it;
+- mixes up what a loop read in this round and in the one before when it works out the
+  targets of a jump, keeps what is behind a pointer when the RAM bank changes, and takes a
+  cell for unchanged after `di` although a handler may have changed it before;
+- expects hardware registers to give back what was written (`tests/roms/readback.asm`);
+- can miss code without saying so. It takes code that calls a routine with a table behind the
+  call for data, if the table is none that could be code (`nested`). It loses the address
+  that a routine pushed by hand before it jumped to another one that was only found later
+  (`pushedback`). Of several routines that one `ret` runs in a row, only the last one stays
+  (`chain`). If a table is in another bank than its targets, it looks for its end in
+  the wrong place, and then takes nonsense behind it for more targets (`otherbank`). It does
+  not use rows of `jp` instructions as a table (`jumprow`), or read the entries that are
+  missing between others if they are wider than an address (`gaps`);
+- does not have the rules in the next section. It never finished `molemania`.
+
+## Trying every value
+
+`Arena::mk` applies the rules, then `settle` works out what is left for every value
+of its symbols, 256 at a time (`Trials` in `expr.cpp`). If it always gives the same
+number, or always the same as one of its own parts, it is replaced by that.
+`Arena::possible` does the same for conditions that have to hold together. The limits
+are 16 unknown bits and 64 nodes. Most trees are settled by the first 256 values, so this
+takes hardly any time. Conditions beyond that go to `Arena::solvable`, which turns them
+into a circuit for the solver in `sat`. Only its answer "impossible" counts; after 400
+conflicts, or if there are more than 400 nodes, it says "possible". Conditions that large
+are rare: of five games it was tried with, only the listing of `X` changed.
+
+Two things to know before changing it:
+
+- Trees that belong to calculating with a word a byte at a time are left as they are,
+  even if they are known: halves, the carry between them, and a high byte with that
+  carry added (`belongs_to_word`). When `lo(HL + 1) - 1` became `L`, or `hi($9800 + x)`
+  became `$98`, the halves of pointers could not be put together again, and
+  `drmario` had 112 unknown addresses in place of 33.
+- A symbol for something that was read is named after the instruction, and in a copy of a
+  routine that is walked inside its callers also after the copy (`Arena::in_copy`).
+- In code that is executed (`run_from`) every reading first gets a name of its own
+  (`Arena::reading`). When the run ends, `name_readings` names those that are left: the
+  first one of the loop itself is called what it would be called if the loop were
+  walked, and all others get a number (`Arena::repeated`). The same run always gives the
+  same names, or the analysis would not come to an end.
+- A loop that polls the hardware is passed by in executed code if the number of rounds
+  does not matter. `same_every_round` sees that for the simple ones. For the others
+  `one_more_is_the_same` executes another round and compares: storing a byte again until
+  the screen lets it through is fine, counting is not.
+
+## Going back in time
+
+A symbol means the last time that something happened: the last round of a loop, the last
+call from some place. `solve` works out a jump by going back along the paths, and that
+moves the point from which "last" is seen. `B` in this round and the `B` that the round
+before has left in `D` have the same symbol, but they are not equal. So every
+`Alternative` numbers the points in time that its symbols are seen from (`frames`). Going
+back through a symbol gives everything that can have happened again since then a new
+number; only what certainly happened earlier keeps its own (`is_older`: its scope
+dominates the one that is left). The number is part of the symbol (`Arena::in_frame`).
+All trees that are kept have the number 0.
+
+A frame also knows the call through whose end it was entered. At the start of the routine
+the search goes back to that call and to no other. Otherwise the two halves of an address
+that a helper works out, like `rst $08` in `Kid Dracula`, would come from different callers.
+
+If the search for a jump's targets does not get to its end, it runs again with `by_checks`.
+A byte that was read through a pointer and then checked now counts as anything that passes
+the check, also where the check is only of use after a step back (`checked`).
+
+`find_targets` then turns the values into targets. If the search ended early, `fill_gaps`
+reads the entries between those that were found. If targets overlap because the index could
+be anything, `row_of_jumps` keeps those that are jump instructions in a row.
+
+If a single byte decides where a jump goes, the search ends once there is a target for each
+of its values (`rows_of_a_byte`). If there are too many ways to follow, `Solved::rest` has those that are left. If the sets
+in `values` know nothing about the jump as a whole, `finish` asks them about each of
+these instead.
+
+## Which stores count
+
+`Ranges::few` decides whether a store through a pointer counts as one that can hit each
+of its cells: up to 8192, or 256 if they are an estimate. Both halves of the analysis
+use it, the walk along the paths and the sets in `values`; when they had limits of
+their own, a store to 2048 cells was seen by one and not by the other. `Leads` says
+where each computed address can lead, and which ones can lead to more than that. A cell
+at a computed address stays certain after another store only if `State::may_meet` rules
+out that both are the same cell. `Analyzer::handed_over` is what a caller really gives
+to a routine: what it stored, or a symbol if a store through a pointer can have changed
+it since.
+
+`Handlers` says which interrupt handlers write to a cell or behind an address, and which
+registers they leave changed. `State::arriving` tells which interrupts can come at the
+moment, from `IME` and `IE`. When that becomes fewer, `stop_expecting` marks what their
+handlers write as changed (`State::blurred`); after that, a cell keeps the value that was
+read first (`State::load`). If one way out of a handler restores a register, only code that
+is certain can say that another one does not (`Analyzer::loses`). A wrong target in a handler
+would otherwise make everything unknown wherever the program waits. The listing names such
+registers at the top.
+
+Cells in switched RAM (`Banks`) have the number of their bank in the key. `ANY` is the bank
+that is selected at the moment if that is not known. A store to it marks the cells of all
+known banks (`KNOWN`, only in `blurred`), and a store to a known bank forgets the selected
+one, as they can be the same. `switch_bank` forgets everything in the selected one. If a
+routine or a handler selects the first bank again before it ends, only what it stored has
+changed (`without_switches`): a store leaves a mark under the number of a bank, a switch does
+not. Code that is executed stops at such a switch, so that this can be used. The
+sets in `values` do not tell banks apart.
+
+`values` looks up what a cell holds among everything that is ever stored in it. A cell that
+no handler and no pointer changes is instead followed along the paths, like a register
+(`Values::follows_paths`). So a scratch cell that is an index in one place and a counter in
+another does not mix the two.
+
+Two cells that are stored together are also looked up as one word, so that the halves of
+two addresses are not mixed. A store that hits only one of them still counts: `add_halves`
+puts its byte together with everything that the other cell can hold (`onehalf`, `shifted`).
+
+A set with many gaps is stored as fewer, longer runs. It still knows the bits that all of
+its numbers have in common (`Common`), so a pointer to every eighth byte stays one.
+
+`Report::find_assumptions` goes along the paths once more at the end, to find the reads that
+are only right if a store with an unknown address missed them.
+
+## Loops
+
+`Values::around_loop` calculates where a pointer goes if it moves by the same amount
+every round and something counts the rounds. For all other loops,
+`Values::through_loop` goes through the scopes of the loop with numbers: from every
+value the pointer and the counters can start with, along every way that the
+conditions allow, until nothing new turns up. A condition on something else holds if
+any known value of that allows it.
+
+It gives up after 65536 steps, or if the pointer depends on something unknown. It also
+does if the pointer leaves the memory it started in and something unknown decides
+when the loop ends: that could be anywhere. A loop that took too many steps three
+times is only tried once more, when it is about to become an estimate. All of this
+has a budget of its own (`MAX_LOOP_WORK`), so that it cannot use up what the rest of
+the analysis needs. Only if a loop is given up the addresses are an estimate
+(`widened`). An example is the search at `00:0486` in `kirby`: the end of the table is
+only recognized if `[$D03B]` is not `$FF`, and nothing in the program rules that out.
+
+## How the analysis comes to an end
+
+Each pass can find new code, and new code can change what is known. The analysis is
+done when a pass changes nothing. In large games, false jump targets used to keep it
+going: they lead to more false code, with more jumps in it. These rules prevent that:
+
+- A jump table ends where code starts that is at least as certain as the jump
+  (`code_starts`). If that code is itself a guess and the table goes on well, it is
+  the code that is wrong.
+- Code that overlaps other code is dropped if it depends on more guesses, or if the
+  other code is proven (`doubts`, `out_of_step`).
+- If only the bank of a jump is unknown and more than four banks fit, only those stay
+  that the routine selects or that are known to be code without a guess. If it selects
+  none, it is the bank from before the last call, as most routines restore it (`oldbank`).
+- A jump inside a shared routine exists once per caller. A new copy starts with the
+  targets that another copy has for the same table (`copy_targets`), and is then
+  checked itself.
+- A jump that takes long to evaluate and keeps giving the same answer waits for a few
+  passes. Before the analysis ends, all of them are evaluated again.
+- Where a pointer leads can shrink from one pass to the next, because later passes
+  know more. Once it has grown four times, it can only grow. This used to count every
+  change; then an address that was unknown for just one pass could stay unknown
+  (49 of them in `X`).
+- What handlers change, and what they reach through pointers, can shrink as well, but only
+  a few times (`use_handlers`).
+- What code in RAM is decides which stores there are, and those what the code is. A byte of
+  it that has changed 12 times stays as it is, and the summary says so (`settle_ram_code`).
+- Symbols that only pass on one value among themselves are replaced by that value
+  (`Analyzer::Meanings`), at most three times for each scope.
+
+This is no proof that every game comes to an end. All 13 games it was checked with in
+SameBoy do. `molemania` is the slowest: 62 passes in 23 minutes, with several other
+runs next to it, and 1.4 GB of memory at most. Of 708 ROMs picked at random, all but
+one were done within 40 seconds, and that one is among the 13.
+
+## Where things are
+
+| File | Rust | Contents |
+|---|---|---|
+| `rom`, `decode` | same | cartridge and instruction decoding |
+| `expr` | same | ASTs: building, simplifying, printing |
+| `pmap` | same | snapshots of memory that share structure; runs of cells are stored once |
+| `disk` | | arrays that continue in a temporary file |
+| `state` | same | registers and memory, and what an instruction does to them |
+| `analysis` | same | lanes, scopes, routines, loops, passes |
+| `eval` | same | evaluating ASTs path by path, jump tables |
+| `values` | same | sets of values for the whole program: pointers, hard jumps |
+| `ranges` | | such a set |
+| `sat` | | a small SAT solver |
+| `output` | same | disassembly, JSON, summary, exports, what reads depend on |
+| `hash_map`, `flat_set`, `rc` | standard library | containers |
+
+## Keeping the output stable
+
+ASTs are numbered in the order they are first built, and alternatives are listed
+in that order. So never build two ASTs in one argument list: C++ does not say which
+one is built first. Use a variable for each. `hash_map.hpp` has a fixed order of its
+own, unlike `std::unordered_map`, for the same reason.

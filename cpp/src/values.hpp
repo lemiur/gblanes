@@ -1,0 +1,171 @@
+// Whole-program value sets.
+//
+// `Analyzer::solve` follows paths and keeps related values together, which is
+// precise but can run out of steps. This trades that for speed: every symbol gets
+// the set of all values it can have, memory cells collect everything ever stored
+// to them, and stores through computed pointers land on every cell the pointer
+// can reach. Sets only grow, so a worklist runs this to completion.
+//
+// Loops are not unrolled. How often a loop runs follows from its counter, and how
+// far a pointer moves in each round from what the loop adds to it; together that
+// is where the pointer can lead.
+
+#pragma once
+
+#include "analysis.hpp"
+#include "ranges.hpp"
+
+#include <deque>
+
+namespace gblanes {
+
+class Values {
+public:
+    /// Start from every store in the program.
+    Values(Analyzer& analyzer, const Stores& stores);
+
+    /// Run until no set grows.
+    void spread();
+
+    /// Where a pointer used in scope `s` can lead.
+    /// Addresses of code that are stored through pointers, as when a task is given
+    /// its first return address.
+    std::vector<Loc> planted();
+    Ranges reach(ScopeId s, E addr);
+
+    /// Values of a jump's destination, bank and table address.
+    /// `slot` is the address in a table that `dest` was read from, if it is known.
+    Solved solve(JumpId id, E dest, E bank, const Conds& conds, std::optional<E> slot = std::nullopt);
+
+private:
+    using Set = Rc<Ranges>;
+
+    struct Atom {
+        enum Tag : uint8_t {
+            /// A register symbol, or a pair of them that belong together.
+            Sym,
+            Cell,
+            /// Two adjacent cells with one number, by the address of the first,
+            /// which holds the low byte or the high one.
+            Word, Swapped,
+            /// The address of computed store number `v`.
+            Pointer,
+            /// A stored tree, kept so that one change does not re-evaluate them
+            /// all.
+            Tree,
+            /// Somebody who only wants to know: `reach` or `solve`.
+            Question,
+        };
+        Tag tag;
+        uint64_t v;
+        bool operator==(const Atom&) const = default;
+        friend void hash_into(Fx& fx, const Atom& a) {
+            fx.add(a.tag);
+            fx.add(a.v);
+        }
+    };
+
+    /// Something a tree depends on: a symbol, or the two halves of a number, which
+    /// have to change together. `low` is not used for a single symbol.
+    struct Unknown {
+        Atom atom;
+        E e, low = 0;
+        bool pair = false;
+    };
+
+    struct Def {
+        E e;
+        Conds conds;
+        /// Comes around the loop that starts at the symbol's own scope.
+        bool back = false;
+    };
+    /// A computed store: address, value, and the scope's conditions.
+    struct Pointer {
+        E addr, val;
+        Conds conds;
+        /// A byte that is stored together with the one above it, or the one below it. The two
+        /// are also there as a word.
+        bool lower = false, upper = false;
+        bool operator==(const Pointer&) const = default;
+    };
+    /// Least and most that something moves.
+    using Shift = std::pair<int64_t, int64_t>;
+
+    Analyzer& a;
+    Arena& ar;
+    FxMap<Atom, Set> sets;
+    FxMap<Atom, FxSet<Atom>> users;
+    FxMap<Atom, std::vector<Def>> defs;
+    std::deque<Atom> queue;
+    FxSet<Atom> queued;
+    std::vector<Pointer> pointers;
+    /// Computed stores by the pages they can reach, and the cells asked about.
+    std::array<std::vector<uint32_t>, 256> landing;
+    std::array<std::vector<Atom>, 256> asked;
+    /// Pages that whole words are stored to through pointers.
+    std::array<bool, 256> word_landing{};
+    Words words;
+    /// Results by tree and conditions, with the sets they were made from.
+    struct Result {
+        std::vector<std::pair<Atom, Set>> from;
+        Set value;
+    };
+    FxMap<std::pair<E, uint64_t>, Result> computed;
+    size_t remembered = 0;
+    /// The sets looked up for the current result.
+    std::vector<std::pair<Atom, Set>>* inputs = nullptr;
+    FxMap<Atom, uint32_t> growth;
+    /// The areas of memory that a pointer started in.
+    FxMap<Atom, uint16_t> home;
+    FxMap<E, std::optional<Atom>> moved;
+    /// Rounds of a loop by counter and its first value.
+    FxMap<std::pair<E, E>, uint32_t> rounds_from;
+    /// What `through_loop` found, with the sets that it depends on.
+    struct Rounds {
+        std::vector<std::pair<Atom, Set>> from;
+        std::optional<Ranges> value;
+        bool pending = false;
+        /// How often it took too many steps.
+        uint32_t too_long = 0;
+    };
+    FxMap<E, Rounds> gone_through;
+    /// Something a loop depends on has no values yet. It will be looked at again.
+    bool pending = false;
+    size_t steps = 0;
+    /// Nodes evaluated and cells looked up; bounds the total effort.
+    size_t work = 0;
+    /// The same for going through loops. If that is used up, there will be more
+    /// estimates, but it does not keep anything else from being worked out.
+    size_t loop_work = 0;
+
+    void wake(Atom x);
+    Set get(Atom x, Atom user);
+    void add_halves(Atom word, std::vector<Def>& all);
+    bool set(Atom x, const Set& s);
+
+    bool are_halves(E hi, E lo) const;
+    std::optional<Atom> atom(E e) const;
+    std::vector<Unknown> atoms(std::span<const E> roots) const;
+    bool are_words(Key k) const { return words.together.contains(a.leads.banks.any(k)) || word_landing[k >> 8 & 0xFF]; }
+    std::optional<std::vector<Def>> sources(E e);
+    bool follows_paths(const Node& n) const;
+    const std::vector<Def>* defs_of(Atom x);
+    Set value_set(Atom user, E e, const Conds& conds);
+    Set compute(Atom user, E e, const Conds& conds);
+    std::optional<Set> each_value(Atom user, E e);
+    std::optional<Atom> moved_from(E e);
+    std::optional<std::vector<Row>> checked(Atom user, std::span<const E> roots, const Conds& conds, bool any = false);
+    std::optional<std::vector<Row>> rows(Atom user, std::span<const E> roots, const Conds& conds);
+    Set combine(Atom user, E e, std::span<const Pin> env);
+    Set fetch_all(Atom user, const Ranges& at, E bank, std::span<const Pin> env, bool word);
+
+    std::optional<ScopeId> loop_of(E e) const;
+    std::optional<uint32_t> rounds(ScopeId h, Atom user);
+    std::optional<Shift> shift(E e, E from, Atom user, std::vector<E>& path, std::vector<E>& loops);
+    std::optional<Ranges> around_loop(Atom x, E e, const std::vector<Def>& all, const Ranges& start);
+    std::optional<Ranges> through_loop(Atom x, E e);
+    std::optional<Ranges> every_round(Atom x, E e, ScopeId h, bool& too_long);
+    bool may_have_values(Atom x);
+};
+
+}  // namespace gblanes

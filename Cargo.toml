@@ -1,0 +1,10 @@
+[package]
+name = "gblanes"
+version = "0.1.0"
+edition = "2021"
+description = "Lane-based static analyzer for Game Boy ROMs"
+
+[dependencies]
+
+[profile.release]
+debug = 1

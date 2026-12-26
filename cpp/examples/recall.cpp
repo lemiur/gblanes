@@ -1,0 +1,754 @@
+// Check the analysis against reality: emulate a game with random input, note
+// every ROM instruction it executes, and list those the analysis missed. Also
+// compare the register values the analysis is certain of with the real ones, and
+// the addresses that pointers can have with those they had.
+//
+//     recall <rom> [million instructions] [time limit in seconds]
+//
+// The emulator is only good enough to get games running: instructions,
+// interrupts, timer, LY/STAT timing, joypad, OAM DMA and banking. It shares the
+// instruction decoder with the analyzer but none of its semantics.
+//
+// Setting the environment variable TRACE=bb:aaaa prints what led to the first
+// execution of a location instead. WRONG=1 lists examples of wrong values.
+
+#define _CRT_SECURE_NO_WARNINGS
+
+#include "analysis.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <bitset>
+#include <cstdio>
+#include <cstdlib>
+#include <deque>
+#include <format>
+#include <fstream>
+#include <iterator>
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+
+using namespace gblanes;
+
+namespace {
+
+uint16_t u16(int v) { return static_cast<uint16_t>(v); }
+uint8_t u8(int v) { return static_cast<uint8_t>(v); }
+
+struct Cpu {
+    /// B C D E H L, an unused slot for [HL], A.
+    static constexpr int AT_HL = 6, A = 7;
+
+    const Rom& rom;
+    bool cgb;
+    std::array<uint8_t, 8> r{};
+    bool z = true, n = false, h = true, c = true;
+    uint16_t sp = 0xFFFE, pc = 0x100;
+    bool ime = false, halted = false;
+    uint8_t lo = 1, hi = 0, ram_bank = 0;
+    /// The cartridge's RAM is switched on, and an MBC1 selects RAM banks.
+    bool ram_on = false, ram_mode = false;
+    std::vector<uint8_t> ram = std::vector<uint8_t>(0x10000), sram = std::vector<uint8_t>(0x20000, 0xFF),
+                         wram = std::vector<uint8_t>(0x8000), vram = std::vector<uint8_t>(0x4000);
+    uint32_t dot = 0, div = 0xABCC;
+    uint8_t keys = 0;
+    uint32_t rng = 0x1234'5678;
+
+    Cpu(const Rom& image, bool color) : rom(image), cgb(color) {
+        r = {0, 0x13, 0, 0xD8, 1, 0x4D, 0, u8(cgb ? 0x11 : 1)};
+        ram[0xFF40] = 0x91;
+        ram[0xFF47] = 0xFC;
+    }
+
+    uint16_t bank() const { return rom.effective_bank(lo, hi); }
+    size_t vbank() const { return cgb ? ram[0xFF4F] & 1u : 0u; }
+    size_t wbank() const { return cgb ? std::max(ram[0xFF70] & 7, 1) : 1; }
+    bool screen_on() const { return (ram[0xFF40] & 0x80) != 0; }
+    /// Where the cartridge's RAM has a cell, or nothing if there is none now.
+    std::optional<size_t> cart_ram(uint16_t a) const {
+        if (rom.mbc != Mbc::None && !ram_on) return std::nullopt;
+        if (rom.mbc == Mbc::Mbc2) return a & 0x1FFu;
+        if (rom.has_clock() && (ram_bank & 0x0F) >= 8) return std::nullopt;
+        const size_t banks = std::max<size_t>(rom.ram_banks, 1), bank = rom.mbc == Mbc::Mbc1 && !ram_mode ? 0 : ram_bank;
+        return bank % banks * 0x2000 + a - 0xA000;
+    }
+
+    uint8_t read(uint16_t a) const {
+        if (a < 0x4000) return rom.byte(a);
+        if (a < 0x8000) return rom.byte(loc(bank(), a));
+        if (a < 0xA000) return vram[vbank() * 0x2000 + a - 0x8000];
+        if (a < 0xC000) {
+            const auto cell = cart_ram(a);
+            return cell ? u8(sram[*cell] | (rom.mbc == Mbc::Mbc2 ? 0xF0 : 0)) : uint8_t{0xFF};
+        }
+        if (a < 0xD000) return wram[a - 0xC000];
+        if (a < 0xE000) return wram[wbank() * 0x1000 + a - 0xD000];
+        if (a < 0xFE00) return read(u16(a - 0x2000));
+        switch (a) {
+            case 0xFF00: {
+                const uint8_t sel = ram[a];
+                int v = 0x0F;
+                if ((sel & 0x10) == 0) v &= ~(keys & 15);
+                if ((sel & 0x20) == 0) v &= ~(keys >> 4);
+                return u8(0xC0 | (sel & 0x30) | (v & 15));
+            }
+            case 0xFF02: return ram[a] & 0x7F;
+            case 0xFF04: return u8(div >> 8);
+            case 0xFF44: return screen_on() ? u8(dot / 456) : 0;
+            case 0xFF41: {
+                const uint32_t ly = dot / 456, x = dot % 456;
+                const int mode = !screen_on() ? 0 : ly >= 144 ? 1 : x < 80 ? 2 : x < 252 ? 3 : 0;
+                return u8(0x80 | (ram[a] & 0x78) | (u8(ly) == ram[0xFF45]) << 2 | mode);
+            }
+            // Bits that do not exist are 1.
+            default: return u8(ram[a] | unused_bits(a, cgb));
+        }
+    }
+
+    void write_mbc(uint16_t a, uint8_t v) {
+        const int page = a >> 12;
+        if (rom.mbc == Mbc::Mbc2 ? page < 4 && (a & 0x100) == 0 : page < 2) ram_on = (v & 0x0F) == 0x0A;
+        switch (rom.mbc) {
+            case Mbc::None: break;
+            case Mbc::Mbc1:
+                if (page >= 6) ram_mode = v & 1;
+                if (page == 2 || page == 3) lo = v;
+                if (page == 4 || page == 5) hi = v, ram_bank = v & 3;
+                break;
+            case Mbc::Mbc2:
+                if (page < 4 && a & 0x100) lo = v;
+                break;
+            case Mbc::Mbc3:
+                if (page == 2 || page == 3) lo = v;
+                if (page == 4 || page == 5) ram_bank = v;
+                break;
+            case Mbc::Mbc5:
+                if (page == 2) lo = v;
+                if (page == 3) hi = v;
+                if (page == 4 || page == 5) ram_bank = v;
+                break;
+        }
+    }
+
+    void write(uint16_t a, uint8_t v) {
+        if (a < 0x8000) return write_mbc(a, v);
+        if (a < 0xA000) return void(vram[vbank() * 0x2000 + a - 0x8000] = v);
+        if (a < 0xC000) {
+            if (const auto cell = cart_ram(a)) sram[*cell] = v;
+            return;
+        }
+        if (a < 0xD000) return void(wram[a - 0xC000] = v);
+        if (a < 0xE000) return void(wram[wbank() * 0x1000 + a - 0xD000] = v);
+        if (a < 0xFE00) return write(u16(a - 0x2000), v);
+        if (a == 0xFF04) return void(div = 0);
+        ram[a] = v;
+        if (a == 0xFF46) {
+            for (int k = 0; k < 0xA0; k++) ram[0xFE00 + k] = read(u16(v << 8 | k));
+        } else if (a == 0xFF02 && (v & 0x81) == 0x81) {
+            // A transfer clocked by this side finishes at once, receiving $FF.
+            ram[0xFF01] = 0xFF;
+            ram[0xFF0F] |= 8;
+            ram[a] = v & 0x7F;
+        }
+    }
+
+    void tick(uint32_t cycles) {
+        const uint32_t t = cycles * 4, was = div;
+        div = (div + t) & 0xFFFF;
+        if (ram[0xFF07] & 4) {
+            static constexpr uint32_t PERIODS[] = {1024, 16, 64, 256};
+            const uint32_t period = PERIODS[ram[0xFF07] & 3];
+            for (uint32_t k = was / period; k < (was + t) / period; k++) {
+                if (++ram[0xFF05] == 0) {
+                    ram[0xFF0F] |= 4;
+                    ram[0xFF05] = ram[0xFF06];
+                }
+            }
+        }
+        if (!screen_on()) {
+            dot = 0;
+            return;
+        }
+        const uint32_t l0 = dot / 456, x0 = dot % 456;
+        dot = (dot + t) % (456 * 154);
+        const uint32_t l1 = dot / 456, x1 = dot % 456;
+        const uint8_t stat = ram[0xFF41];
+        if (l1 != l0) {
+            if (l1 == 144) {
+                ram[0xFF0F] |= 1;
+                if (stat & 0x10) ram[0xFF0F] |= 2;
+                // New buttons every few frames, held for a while.
+                rng ^= rng << 13;
+                rng ^= rng >> 17;
+                rng ^= rng << 5;
+                if ((rng & 7) == 0) keys = (rng & 8) == 0 ? 0 : u8(1 << (rng >> 8 & 7));
+            }
+            if (u8(l1) == ram[0xFF45] && stat & 0x40) ram[0xFF0F] |= 2;
+            if (l1 < 144 && stat & 0x20) ram[0xFF0F] |= 2;
+        }
+        if (l1 < 144 && stat & 0x08 && x1 >= 252 && (x0 < 252 || l0 != l1)) ram[0xFF0F] |= 2;
+    }
+
+    uint16_t pair(int p) const { return p == 3 ? sp : u16(r[p * 2] << 8 | r[p * 2 + 1]); }
+    void set_pair(int p, uint16_t v) {
+        if (p == 3) {
+            sp = v;
+        } else {
+            r[p * 2] = u8(v >> 8);
+            r[p * 2 + 1] = u8(v);
+        }
+    }
+    uint16_t hl() const { return pair(2); }
+    uint8_t get(int i) const { return i == AT_HL ? read(hl()) : r[i]; }
+    void put(int i, uint8_t v) {
+        if (i == AT_HL) {
+            write(hl(), v);
+        } else {
+            r[i] = v;
+        }
+    }
+    void push(uint16_t v) {
+        sp = u16(sp - 2);
+        write(sp, u8(v));
+        write(u16(sp + 1), u8(v >> 8));
+    }
+    uint16_t top() const { return u16(read(sp) | read(u16(sp + 1)) << 8); }
+    uint16_t pop() {
+        const uint16_t v = top();
+        sp = u16(sp + 2);
+        return v;
+    }
+    bool test(Cond k) const {
+        switch (k) {
+            case Cond::Nz: return !z;
+            case Cond::Z: return z;
+            case Cond::Nc: return !c;
+            default: return c;
+        }
+    }
+
+    void set_flags(bool zero, bool negative, bool half, bool carry) { z = zero, n = negative, h = half, c = carry; }
+
+    void alu(int y, uint8_t v) {
+        const int a = r[A], cy = c && (y == 1 || y == 3);
+        int res;
+        if (y < 2) {
+            res = a + v + cy;
+            set_flags(u8(res) == 0, false, (a & 15) + (v & 15) + cy > 15, res > 255);
+        } else if (y < 4 || y == 7) {
+            res = a - v - cy;
+            set_flags(u8(res) == 0, true, (a & 15) < (v & 15) + cy, res < 0);
+        } else {
+            res = y == 4 ? a & v : y == 5 ? a ^ v : a | v;
+            set_flags(res == 0, false, y == 4, false);
+        }
+        if (y != 7) r[A] = u8(res);
+    }
+
+    uint8_t shift(int y, uint8_t v) {
+        const int cy = c;
+        uint8_t res = 0;
+        bool carry = y == 0 || y == 2 || y == 4 ? v >> 7 : v & 1;
+        switch (y) {
+            case 0: res = std::rotl(v, 1); break;
+            case 1: res = std::rotr(v, 1); break;
+            case 2: res = u8(v << 1 | cy); break;
+            case 3: res = u8(v >> 1 | cy << 7); break;
+            case 4: res = u8(v << 1); break;
+            case 5: res = u8(v >> 1 | (v & 0x80)); break;
+            case 6: res = std::rotl(v, 4), carry = false; break;
+            default: res = v >> 1; break;
+        }
+        set_flags(res == 0, false, false, carry);
+        return res;
+    }
+
+    void exec(const Instr& i) {
+        const uint8_t op = i.op;
+        const uint16_t imm = i.imm;
+        const int y = op >> 3 & 7, zz = op & 7, p = op >> 4 & 3;
+        if (i.cb) {
+            const uint8_t v = get(zz);
+            switch (op >> 6) {
+                case 0: put(zz, shift(y, v)); break;
+                case 1: set_flags((v >> y & 1) == 0, false, true, c); break;
+                case 2: put(zz, u8(v & ~(1 << y))); break;
+                default: put(zz, u8(v | 1 << y)); break;
+            }
+            return;
+        }
+        switch (op) {
+            case 0x00: case 0x10: return;
+            case 0x76: halted = true; return;
+            case 0x01: case 0x11: case 0x21: case 0x31: set_pair(p, imm); return;
+            case 0x02: case 0x12: write(pair(p), r[A]); return;
+            case 0x0A: case 0x1A: r[A] = read(pair(p)); return;
+            case 0x22: case 0x32: case 0x2A: case 0x3A: {
+                const uint16_t at = hl();
+                if (op & 8) {
+                    r[A] = read(at);
+                } else {
+                    write(at, r[A]);
+                }
+                set_pair(2, u16(op < 0x30 ? at + 1 : at - 1));
+                return;
+            }
+            case 0x03: case 0x13: case 0x23: case 0x33: set_pair(p, u16(pair(p) + 1)); return;
+            case 0x0B: case 0x1B: case 0x2B: case 0x3B: set_pair(p, u16(pair(p) - 1)); return;
+            case 0x08:
+                write(imm, u8(sp));
+                write(u16(imm + 1), u8(sp >> 8));
+                return;
+            case 0x09: case 0x19: case 0x29: case 0x39: {
+                const int a = hl(), b = pair(p);
+                set_flags(z, false, (a & 0xFFF) + (b & 0xFFF) > 0xFFF, a + b > 0xFFFF);
+                set_pair(2, u16(a + b));
+                return;
+            }
+            case 0x07: case 0x0F: case 0x17: case 0x1F:
+                r[A] = shift(y, r[A]);
+                z = false;
+                return;
+            case 0x27: {
+                int a = r[A];
+                if (n) {
+                    a -= (h ? 6 : 0) + (c ? 0x60 : 0);
+                } else {
+                    const bool over = c || a > 0x99;
+                    a += (h || (a & 15) > 9 ? 6 : 0) + (over ? 0x60 : 0);
+                    c = over;
+                }
+                r[A] = u8(a);
+                z = r[A] == 0;
+                h = false;
+                return;
+            }
+            case 0x2F:
+                r[A] = u8(~r[A]);
+                n = h = true;
+                return;
+            case 0x37: set_flags(z, false, false, true); return;
+            case 0x3F: set_flags(z, false, false, !c); return;
+            case 0xC1: case 0xD1: case 0xE1: set_pair(p, pop()); return;
+            case 0xF1: {
+                const uint16_t v = pop();
+                r[A] = u8(v >> 8);
+                set_flags(v & 128, v & 64, v & 32, v & 16);
+                return;
+            }
+            case 0xC5: case 0xD5: case 0xE5: push(pair(p)); return;
+            case 0xF5: push(u16(r[A] << 8 | z << 7 | n << 6 | h << 5 | c << 4)); return;
+            case 0xE0: write(u16(0xFF00 | imm), r[A]); return;
+            case 0xF0: r[A] = read(u16(0xFF00 | imm)); return;
+            case 0xE2: write(u16(0xFF00 | r[1]), r[A]); return;
+            case 0xF2: r[A] = read(u16(0xFF00 | r[1])); return;
+            case 0xEA: write(imm, r[A]); return;
+            case 0xFA: r[A] = read(imm); return;
+            case 0xE8: case 0xF8: {
+                const int s = sp;
+                set_flags(false, false, (s & 15) + (imm & 15) > 15, (s & 255) + (imm & 255) > 255);
+                set_pair(op == 0xE8 ? 3 : 2, u16(s + i.offset()));
+                return;
+            }
+            case 0xF9: sp = hl(); return;
+            case 0xF3: ime = false; return;
+            case 0xFB: ime = true; return;
+            default: break;
+        }
+        if (op < 0x40 && zz < 6) {
+            const uint8_t v = get(y);
+            const uint8_t res = u8(zz == 4 ? v + 1 : v - 1);
+            set_flags(res == 0, zz == 5, zz == 4 ? (v & 15) == 15 : (v & 15) == 0, c);
+            put(y, res);
+        } else if (op < 0x40) {
+            put(y, u8(imm));
+        } else if (op < 0x80) {
+            put(y, get(zz));
+        } else if (op < 0xC0) {
+            alu(y, get(zz));
+        } else {
+            alu(y, u8(imm));
+        }
+    }
+
+    /// Enter the handler of an interrupt that is due, if any.
+    void interrupt() {
+        const unsigned pending = ram[0xFF0F] & ram[0xFFFF] & 0x1Fu;
+        if (pending == 0) return;
+        halted = false;
+        if (!ime) return;
+        const int k = std::countr_zero(pending);
+        ime = false;
+        ram[0xFF0F] &= u8(~(1 << k));
+        push(pc);
+        pc = u16(0x40 + 8 * k);
+        tick(5);
+    }
+
+    Instr fetch() const {
+        return *decode(loc(bank(), pc), [&](uint16_t k) { return std::optional(read(u16(pc + k))); });
+    }
+
+    /// Execute one instruction. Returns whether it was a legal one.
+    bool step(const Instr& i) {
+        const uint16_t next = i.next_addr();
+        pc = next;
+        const Flow flow = i.flow();
+        const bool taken = !flow.conditional() || test(flow.cond);
+        switch (flow.kind) {
+            case Flow::Next: exec(i); break;
+            case Flow::Jump: case Flow::JumpIf:
+                if (taken) pc = flow.to;
+                break;
+            case Flow::Call: case Flow::CallIf:
+                if (taken) {
+                    push(next);
+                    pc = flow.to;
+                }
+                break;
+            case Flow::Ret: case Flow::RetIf:
+                if (taken) pc = pop();
+                break;
+            case Flow::Reti:
+                pc = pop();
+                ime = true;
+                break;
+            case Flow::JumpHl: pc = hl(); break;
+            case Flow::Illegal: return false;
+        }
+        tick(2);
+        return true;
+    }
+};
+
+Rom load(const char* path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) throw Error{std::string("cannot read ") + path};
+    return Rom({std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()});
+}
+
+struct Hit {
+    uint64_t times = 0;
+    /// The location executed before it the first time.
+    Loc from = 0;
+    /// Values seen in A, B, C, D, E, H, L before the instruction.
+    std::array<std::bitset<256>, 7> values;
+    /// Addresses it used, if it uses a register pair as one.
+    std::set<uint16_t> addresses;
+    /// Where it went, if that is computed.
+    std::set<Loc> targets;
+};
+
+/// Whether an instruction jumps to an address that is not part of it.
+bool jumps_anywhere(const Instr& i) {
+    if (i.cb) return false;
+    const bool ret = i.op == 0xC9 || i.op == 0xD9 || (i.op & 0xE7) == 0xC0;
+    return ret || i.op == 0xE9 || (i.op == 0xC3 && addr_of(i.loc) >= 0x8000);
+}
+
+/// The register pair an instruction uses as an address: 0 BC, 1 DE, 2 HL.
+std::optional<int> pointer(const Instr& i) {
+    const int z = i.op & 7, y = i.op >> 3 & 7;
+    if (i.cb) return z == 6 ? std::optional(2) : std::nullopt;
+    switch (i.op) {
+        case 0x02: case 0x0A: return 0;
+        case 0x12: case 0x1A: return 1;
+        case 0x22: case 0x2A: case 0x32: case 0x3A: case 0x34: case 0x35: case 0x36: return 2;
+        default: break;
+    }
+    const bool uses_hl = i.op != 0x76 && i.op >= 0x40 && i.op < 0xC0 && (z == 6 || (i.op < 0x80 && y == 6));
+    return uses_hl ? std::optional(2) : std::nullopt;
+}
+
+/// What the analysis says about a register at some instruction.
+struct Claim {
+    std::bitset<256> values;
+    /// There is a path on which the value is not known.
+    bool open = false;
+};
+/// And about the address it uses.
+struct Lead {
+    Ranges reach;
+    bool open = false;
+    std::string why;
+};
+struct Claims {
+    std::map<Loc, std::array<Claim, 7>> registers;
+    std::map<Loc, Lead> pointers;
+};
+
+/// Go through every scope once more and note the registers at each instruction.
+Claims claims(Analyzer& a) {
+    Claims out;
+    for (const ScopeId s : a.live_scopes()) {
+        const Scope& sc = a.sc[s];
+        State st = *sc.entry;
+        for (size_t n = 0; n < sc.instrs.size(); n++) {
+            const Instr& i = sc.instrs[n];
+            for (Key r = 0; r < 7; r++) {
+                Claim& c = out.registers[i.loc][r];
+                if (const auto v = a.ar.number(st.r[r])) {
+                    c.values.set(*v & 0xFF);
+                } else {
+                    c.open = true;
+                }
+            }
+            if (const auto pair = pointer(i)) {
+                Lead& lead = out.pointers[i.loc];
+                State copy = st;
+                const E addr = copy.value(a.ar, *pair);
+                const Pointer* p = a.pointers.get({s, addr});
+                if (const auto v = a.ar.as_const(addr)) {
+                    lead.reach.merge(Ranges(*v));
+                } else if (p && !p->reach.empty() && p->reach.size() < 0x10000) {
+                    lead.reach.merge(p->reach);
+                } else {
+                    lead.open = true;
+                    lead.why = std::format("{} {}", p ? p->reach.empty() ? "no value" : "any" : "not asked", a.show(addr));
+                }
+            }
+            const auto here = [n](const auto& x) { return x.first == n; };
+            if (i.flow().kind != Flow::Next) {
+                const auto after = std::find_if(sc.after_call.begin(), sc.after_call.end(), here);
+                if (after != sc.after_call.end()) st = after->second;
+                continue;
+            }
+            Log log;
+            Env env = a.env(sc.func, s, i.loc, log);
+            const auto operand = std::find_if(sc.computed.begin(), sc.computed.end(), here);
+            if (operand != sc.computed.end()) env.operand = operand->second;
+            st.exec(env, i);
+            if (is_banked(i.loc) && !st.bank(a.ar)) st.set_bank(a.ar, bank_of(i.loc));
+        }
+    }
+    return out;
+}
+
+/// Compare what the analysis is certain of with what happened.
+void compare_values(const std::map<Loc, Hit>& hits, Analyzer& a) {
+    const Claims all = claims(a);
+    size_t certain = 0, wrong = 0, total = 0;
+    std::vector<std::string> examples;
+    for (const auto& [l, hit] : hits) {
+        const auto claim = all.registers.find(l);
+        if (addr_of(l) >= 0x8000 || claim == all.registers.end()) continue;
+        for (size_t r = 0; r < 7; r++) {
+            total++;
+            const Claim& c = claim->second[r];
+            if (c.open) continue;
+            certain++;
+            const auto surprise = hit.values[r] & ~c.values;
+            if (surprise.none()) continue;
+            wrong++;
+            const auto first = [](const std::bitset<256>& b) {
+                size_t v = 0;
+                while (v < 255 && !b[v]) v++;
+                return v;
+            };
+            if (examples.size() < 12) {
+                examples.push_back(std::format("  wrong at {}: {} is {:02X}{}, but was {:02X}", show_loc(l), "ABCDEHL"[r],
+                                               first(c.values), c.values.count() > 1 ? " or others" : "", first(surprise)));
+            }
+        }
+    }
+    std::puts(std::format("  registers: {} of {} known, {} of those wrong ({:.2f}%)", certain, total, wrong,
+                          100.0 * static_cast<double>(wrong) / static_cast<double>(std::max<size_t>(certain, 1))).c_str());
+    size_t used = 0, open = 0, estimated = 0, missed = 0, one = 0;
+    std::vector<size_t> sizes;
+    for (const auto& [l, hit] : hits) {
+        const auto lead = all.pointers.find(l);
+        if (hit.addresses.empty() || lead == all.pointers.end()) continue;
+        used++;
+        const Ranges& r = lead->second.reach;
+        const auto gone = std::find_if(hit.addresses.begin(), hit.addresses.end(), [&](uint16_t x) { return !r.contains(x); });
+        if (lead->second.open) {
+            open++;
+            if (std::getenv("OPEN")) std::puts(std::format("  unknown pointer at {}: {}", show_loc(l), lead->second.why).c_str());
+        } else if (gone != hit.addresses.end()) {
+            missed++;
+            if (examples.size() < 24) {
+                examples.push_back(std::format("  wrong pointer at {}: was {:04X}; {} addresses from {:04X} to {:04X}{}", show_loc(l),
+                                               *gone, r.size(), r.empty() ? 0 : r.min(), r.empty() ? 0 : r.max(), r.estimated ? " estimated" : ""));
+            }
+        } else {
+            estimated += r.estimated;
+            one += r.size() == 1;
+            sizes.push_back(r.size());
+        }
+    }
+    std::sort(sizes.begin(), sizes.end());
+    std::puts(std::format("  pointers: {} used, {} right ({} of them one address, {} an estimate; median {} addresses), {} wrong, {} unknown",
+                          used, sizes.size(), one, estimated, sizes.empty() ? 0 : sizes[sizes.size() / 2], missed, open).c_str());
+    if (std::getenv("WRONG")) {
+        for (const std::string& e : examples) std::puts(e.c_str());
+    }
+}
+
+/// Compare the lists of targets with where jumps went. With `WITNESSES=file`, write that to
+/// a file for `gblanes --witnesses`.
+void compare_jumps(const std::map<Loc, Hit>& hits, Analyzer& a) {
+    struct List {
+        std::set<Loc> targets;
+        bool complete = true;
+    };
+    std::map<Loc, List> lists;
+    for (const JumpId id : a.live_jumps()) {
+        const Jump& j = a.jumps[id];
+        List& x = lists[j.loc];
+        for (const auto& [to, _] : j.targets) x.targets.insert(to);
+        // A target in a bank that does not matter can be listed in another one.
+        x.complete = x.complete && j.complete;
+    }
+    std::ofstream file;
+    if (const char* name = std::getenv("WITNESSES")) file.open(name);
+    size_t used = 0, complete = 0, wrong = 0, unlisted = 0;
+    std::vector<std::string> examples;
+    for (const auto& [l, list] : lists) {
+        const auto hit = hits.find(l);
+        if (hit == hits.end() || hit->second.targets.empty()) continue;
+        used++;
+        complete += list.complete;
+        std::vector<Loc> missing;
+        for (const Loc to : hit->second.targets) {
+            if (file.is_open())
+                file << std::format("{:02X}:{:04X} {:02X}:{:04X}\n", bank_of(l), addr_of(l), bank_of(to), addr_of(to));
+            if (!list.targets.contains(to)) missing.push_back(to);
+        }
+        if (missing.empty()) continue;
+        (list.complete ? wrong : unlisted)++;
+        if (examples.size() < 12) {
+            examples.push_back(std::format("  {} at {}: went to {}", list.complete ? "wrong list" : "incomplete list",
+                                           show_loc(l), show_loc(missing[0])));
+        }
+    }
+    std::puts(std::format("  computed jumps: {} used, {} with a list that is called complete, {} of those wrong; {} "
+                          "others miss a target",
+                          used, complete, wrong, unlisted)
+                  .c_str());
+    if (std::getenv("WRONG")) {
+        for (const std::string& e : examples) std::puts(e.c_str());
+    }
+}
+
+void run(const std::vector<const char*>& args) {
+    if (args.empty()) throw Error{"Usage: recall <rom> [million instructions] [time limit in seconds]"};
+    const Rom rom = load(args[0]);
+    const uint64_t steps = (args.size() > 1 ? std::strtoull(args[1], nullptr, 10) : 40) * 1'000'000;
+    const bool cgb = (rom.cgb_flag & 0x80) != 0;
+    Cpu cpu(rom, cgb);
+    std::map<Loc, Hit> hits;
+    Loc prev = 0;
+    std::optional<Loc> trace;
+    std::deque<std::string> trail;
+    if (const char* t = std::getenv("TRACE")) {
+        char* rest = nullptr;
+        const auto b = std::strtoul(t, &rest, 16);
+        if (*rest != ':') throw Error{"use TRACE=bb:aaaa"};
+        trace = loc(static_cast<uint16_t>(b), static_cast<uint16_t>(std::strtoul(rest + 1, nullptr, 16)));
+    }
+    std::optional<std::pair<uint64_t, Loc>> died;
+    for (uint64_t n = 0; n < steps; n++) {
+        cpu.interrupt();
+        if (cpu.halted) {
+            cpu.tick(1);
+            continue;
+        }
+        const Instr i = cpu.fetch();
+        Hit& hit = hits.try_emplace(i.loc, Hit{0, prev, {}, {}, {}}).first->second;
+        hit.times++;
+        for (size_t k = 0; k < 7; k++) hit.values[k].set(cpu.r[k == 0 ? Cpu::A : k - 1]);
+        if (const auto pair = pointer(i)) hit.addresses.insert(cpu.pair(*pair));
+        prev = i.loc;
+        if (trace) {
+            trail.push_back(std::format("{} sp={:04X} top={:04X} af={:02X} bc={:04X} de={:04X} hl={:04X}",
+                                        show_loc(i.loc), cpu.sp, cpu.top(), cpu.r[Cpu::A], cpu.pair(0), cpu.pair(1),
+                                        cpu.hl()));
+            if (trail.size() > 60) trail.pop_front();
+            if (i.loc == *trace) {
+                for (const std::string& line : trail) std::puts(line.c_str());
+                return;
+            }
+        }
+        if (!cpu.step(i)) {
+            died = {n, i.loc};
+            break;
+        }
+        if (jumps_anywhere(i) && cpu.pc != u16(addr_of(i.loc) + i.len)) {
+            hit.targets.insert(loc(cpu.pc >= 0x4000 && cpu.pc < 0x8000 ? cpu.bank() : uint16_t{0}, cpu.pc));
+        }
+    }
+
+    Options options;
+    options.cgb = cgb;
+    if (args.size() > 2) options.time_limit = std::chrono::seconds(std::strtoul(args[2], nullptr, 10));
+    Analyzer a(rom, options);
+    a.run_passes();
+    // Instructions found, and whether only on paths thought impossible.
+    std::map<Loc, bool> known;
+    for (const ScopeId s : a.live_scopes()) {
+        for (const Instr& i : a.sc[s].instrs) {
+            bool& dead = known.try_emplace(i.loc, true).first->second;
+            dead = dead && a.sc[s].dead;
+        }
+    }
+    // Instructions that start inside another one: at most one of them is real.
+    size_t overlap = 0;
+    Loc end = 0;
+    for (const auto& [l, _] : known) {
+        if (addr_of(l) >= 0x8000) continue;
+        if (l < end) overlap++;
+        const auto i = decode(l, [&, l = l](uint16_t k) {
+            return std::optional(a.rom->byte(beside(l, static_cast<uint16_t>(addr_of(l) + k) & 0x7FFF)));
+        });
+        end = l + i->len;
+    }
+    std::set<Loc> certain;
+    for (const ScopeId s : a.certain) {
+        for (const Instr& i : a.sc[s].instrs) certain.insert(i.loc);
+    }
+    size_t executed = 0, dead = 0;
+    std::vector<std::pair<Loc, Hit>> missed;
+    for (const auto& [l, hit] : hits) {
+        if (addr_of(l) >= 0x8000) continue;
+        executed++;
+        const auto found = known.find(l);
+        if (found == known.end()) {
+            missed.emplace_back(l, hit);
+        } else if (found->second) {
+            dead++;
+        }
+    }
+    const size_t found = executed - missed.size();
+    std::string text = std::format(
+        "{}: executed {} distinct ROM instructions, {} found ({:.2f}%), {} missed, {} thought impossible; analysis "
+        "found {} ({} without guessing), {} overlap{}",
+        rom.title, executed, found, 100.0 * static_cast<double>(found) / static_cast<double>(std::max<size_t>(executed, 1)),
+        missed.size(), dead, known.size(), certain.size(), overlap, a.stopped ? "; INCOMPLETE" : "");
+    if (died) text += std::format("; EMULATION CRASHED after {} at {}", died->first, show_loc(died->second));
+    std::puts(text.c_str());
+    // Where execution first left the known code.
+    int shown = 0;
+    for (const auto& [l, hit] : missed) {
+        if (!known.contains(hit.from) && addr_of(hit.from) < 0x8000) continue;
+        std::puts(std::format("  missed {} reached from {} ({} times)", show_loc(l), show_loc(hit.from), hit.times).c_str());
+        if (++shown == 15) break;
+    }
+    compare_values(hits, a);
+    compare_jumps(hits, a);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    try {
+        run({argv + 1, argv + argc});
+        return 0;
+    } catch (const Error& e) {
+        std::fprintf(stderr, "%s\n", e.text.c_str());
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "%s\n", e.what());
+    }
+    return 1;
+}
