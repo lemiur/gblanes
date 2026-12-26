@@ -19,7 +19,7 @@ constexpr size_t MAX_PRODUCT = 1024;
 /// How often a set can grow before it is taken to be a counter or a pointer that
 /// walks on and on.
 constexpr uint32_t MAX_GROWTH = 20;
-constexpr size_t MAX_WORK = 4'000'000'000;
+constexpr size_t MAX_WORK = 20'000'000'000;
 constexpr size_t MAX_LOOP_WORK = 2'000'000'000;
 /// The most bytes of ROM to look at for one read.
 constexpr size_t MAX_READ = 0x80000;
@@ -37,6 +37,13 @@ constexpr size_t MAX_STARTS = 256;
 constexpr size_t MAX_TAKEN = 0x10000;
 /// How often to let that many steps go to waste, not counting the last chance.
 constexpr uint32_t MAX_TOO_LONG = 3;
+/// A cell is followed along every path, which can be a symbol for each routine that leaves it
+/// alone. From this many sets on, only so many symbols of each cell are followed.
+constexpr size_t MANY_SETS = 200'000;
+constexpr uint32_t MAX_SYMBOLS = 16;
+/// The same for all that is relative to the stack of one routine. If a routine seems to
+/// call itself, there is no end to what lies above its return address.
+constexpr uint32_t MAX_ON_STACK = 4096;
 /// Things to find values for, in case new ones keep coming up.
 constexpr size_t MAX_SETS = 3'000'000;
 /// Inputs and runs of remembered results; some 20 bytes each.
@@ -228,6 +235,16 @@ Set Values::get(Atom x, Atom user) {
     if (inputs) inputs->emplace_back(x, none);
     sets.insert(x, none);
     if (x.tag == Atom::Cell || x.tag == Atom::Word || x.tag == Atom::Swapped) asked[x.v >> 8 & 0xFF].push_back(x);
+    if (x.tag == Atom::Sym) {
+        const Node n = ar.node(static_cast<E>(x.v));
+        if (const auto f = on_stack_of(static_cast<E>(x.v))) {
+            symbols_of[SYM | *f]++;
+        } else if (n.op == Op::Concat) {
+            for (const E half : {n.a, n.b}) symbols_of[ar.node(half).b]++;
+        } else if (is_mem(n.b)) {
+            symbols_of[n.b]++;
+        }
+    }
     wake(x);
     return none;
 }
@@ -269,6 +286,11 @@ bool Values::follows_paths(const Node& n) const {
     if (at < 0xC000 || (at >= 0xE000 && at < 0xFF80) || at == 0xFFFF) return false;
     if (n.op == Op::In && (a.f[n.a].kind.tag != Kind::Routine || a.f[n.a].callers.empty())) return false;
     const Key any = a.leads.banks.any(n.b);
+    // Everything that is ever stored there is right as well, just more.
+    if (sets.size() > MANY_SETS) {
+        const uint32_t* symbols = symbols_of.get(n.b);
+        if (symbols && *symbols > MAX_SYMBOLS) return false;
+    }
     return any == n.b && a.handlers.write(a.leads.banks, n.b) == 0 && !a.leads.all.contains(any);
 }
 
@@ -475,8 +497,25 @@ std::optional<std::vector<Values::Def>> Values::sources(E e) {
 }
 
 /// The same, remembered. Null if it is unknown.
+/// The stack pointer that the address of what `e` stands for is relative to, if it is one
+/// that a routine was entered with.
+std::optional<E> Values::on_stack_of(E e) const {
+    Node n = ar.node(e);
+    if (n.op == Op::Concat) n = ar.node(n.a);
+    if (n.op != Op::Load && !is_sym(n.b)) return std::nullopt;
+    const auto base = ar.base_offset(n.op == Op::Load ? n.a : static_cast<E>(n.b & ~SYM)).first;
+    if (!base) return std::nullopt;
+    const Node b = ar.node(*base);
+    return b.op == Op::In && b.b == reg::SP ? base : std::nullopt;
+}
+
 const std::vector<Values::Def>* Values::defs_of(Atom x) {
     if (const auto* known = defs.get(x)) return known;
+    if (sets.size() > MANY_SETS) {
+        const auto f = on_stack_of(static_cast<E>(x.v));
+        const uint32_t* symbols = f ? symbols_of.get(SYM | *f) : nullptr;
+        if (symbols && *symbols > MAX_ON_STACK) return nullptr;
+    }
     auto d = sources(static_cast<E>(x.v));
     if (!d) return nullptr;
     defs.insert(x, std::move(*d));
@@ -1166,21 +1205,40 @@ std::optional<Ranges> Values::every_round(Atom x, E e, ScopeId h, bool& too_long
 
 /// Stores through pointers that change only one half of a word. The other one stays. A word
 /// can do that, too, if it is stored one cell before or after this one.
-void Values::add_halves(Atom word, std::vector<Def>& all) {
+Ranges Values::changed_halves(Atom word) {
+    Ranges out;
     const uint16_t first = static_cast<uint16_t>(word.v);
     const auto either = [&](uint16_t at, bool second) {
-        std::optional<E> other;
+        // Many pointers can reach the same cell, so first everything that they store there.
+        Ranges stored;
         for (const uint32_t p : landing[at >> 8]) {
-            const Pointer& by = pointers[p];
-            const Set& to = *sets.get({Atom::Pointer, p});
-            if ((second ? by.upper : by.lower) || ar.bits(by.val) > 8 || !to->few() || !to->contains(at)) continue;
-            if (!other) other = ar.sym(Op::Vol, ar.k(0), static_cast<Key>(word.v) + (second ? 0 : 1), SOMEWHERE);
-            const bool high = second == (word.tag == Atom::Word);
-            all.push_back({high ? ar.bin(Op::Concat, by.val, *other) : ar.bin(Op::Concat, *other, by.val), {}});
+            if (stored.size() == 0x100) break;
+            const E val = pointers[p].val;
+            const Set to = *sets.get({Atom::Pointer, p});
+            if ((second ? pointers[p].upper : pointers[p].lower) || ar.bits(val) > 8 || !to->few() || !to->contains(at)) continue;
+            // Each in a turn of its own: until then, some pointers turn out to reach too much.
+            stored.merge(*(ar.as_const(val) ? value_set(word, val, {}) : get(atom(val).value_or(Atom{Atom::Tree, val}), word)));
         }
+        if (stored.empty()) return;
+        const Set other = get({Atom::Cell, word.v + (second ? 0 : 1)}, word);
+        const bool high = second == (word.tag == Atom::Word);
+        const Ranges& above = high ? stored : *other;
+        const Ranges& below = high ? *other : stored;
+        std::vector<std::pair<uint32_t, uint32_t>> runs;
+        for (const uint32_t h : above.list()) {
+            for (const auto& l : below.runs()) runs.emplace_back(h << 8 | l.first, h << 8 | l.last);
+        }
+        work += runs.size();
+        Ranges both;
+        both.add_all(std::move(runs));
+        const Common h = above.common(), l = below.common();
+        both.restrict_to({static_cast<uint16_t>(h.mask << 8 | (l.mask & 0xFF)), static_cast<uint16_t>(h.bits << 8 | (l.bits & 0xFF))});
+        both.estimated = stored.estimated || other->estimated;
+        out.merge(both);
     };
     either(first, false);
     either(static_cast<uint16_t>(first + 1), true);
+    return out;
 }
 
 void Values::spread() {
@@ -1196,6 +1254,7 @@ void Values::spread() {
         if (work > MAX_WORK || sets.size() > MAX_SETS || (steps % 256 == 0 && a.out_of_time())) work = SIZE_MAX / 2;
         if (work > MAX_WORK) {
             // What is left could still grow, so nothing is known about it.
+            given_up += x.tag == Atom::Pointer;
             home.insert(x, UINT16_MAX);
             if (x.tag != Atom::Question) set(x, everything(bits));
             continue;
@@ -1234,7 +1293,6 @@ void Values::spread() {
                         all.push_back({ar.bin(Op::Concat, lo, hi), {}});
                     }
                 }
-                if (x.tag != Atom::Cell) add_halves(x, all);
                 break;
             }
         }
@@ -1250,6 +1308,9 @@ void Values::spread() {
             }
         };
         evaluate(false);
+        Ranges halves;
+        if (x.tag == Atom::Word || x.tag == Atom::Swapped) halves = changed_halves(x);
+        sum.merge(halves);
         const uint32_t grown = ++growth[x];
         const bool loops = std::any_of(all.begin(), all.end(), [](const Def& d) { return d.back; });
         std::optional<Ranges> whole;
@@ -1271,7 +1332,7 @@ void Values::spread() {
             // Data does not continue from one kind of memory into the next. So a
             // pointer that is moved step by step stays where it started, unless a
             // loop was found to take it further.
-            uint16_t areas = whole ? sum.areas() : 0;
+            uint16_t areas = whole ? sum.areas() : halves.areas();
             for (const auto& [e, conds, _] : all) {
                 const auto from = moved_from(e);
                 if (from == x) continue;

@@ -9,6 +9,7 @@
 #include "analysis.hpp"
 
 #include <algorithm>
+#include <bitset>
 #include <deque>
 #include <format>
 #include <numeric>
@@ -1469,6 +1470,38 @@ bool Analyzer::fill_gaps(Table& table, const Solved& s, const std::function<Loc(
     return !more.empty();
 }
 
+/// A loop that clears memory changes one byte after the other, so for a moment only half of
+/// an address is left. Nothing jumps there then. Drops the targets that are such halves,
+/// and returns how many of the values that are no code come from clearing.
+size_t Analyzer::drop_half_cleared(Targets& out, const std::set<Loc>& nonsense) const {
+    if (out.empty()) return 0;
+    const auto hi = [](Loc t) { return static_cast<uint8_t>(addr_of(t) >> 8); };
+    const auto lo = [](Loc t) { return static_cast<uint8_t>(addr_of(t)); };
+    std::set<Loc> from_clearing;
+    for (const Loc fill : nonsense) {
+        const uint8_t b = lo(fill);
+        if (hi(fill) != b) continue;
+        std::bitset<0x100> high, low;
+        for (const auto& [t, _] : out) {
+            if (hi(t) == b || lo(t) == b) continue;
+            high.set(hi(t));
+            low.set(lo(t));
+        }
+        if (high.none()) continue;
+        const auto half = [&](Loc t) {
+            const uint8_t h = hi(t), l = lo(t);
+            return (h == b && low[l]) || (l == b && high[h]);
+        };
+        from_clearing.insert(fill);
+        for (const Loc t : nonsense) {
+            if (half(t)) from_clearing.insert(t);
+        }
+        // What the program stores as a whole is no mixture.
+        std::erase_if(out, [&](const auto& t) { return half(t.first) && !stored_words.contains(addr_of(t.first)); });
+    }
+    return from_clearing.size();
+}
+
 /// Where an indirect jump can go, and why that list may be incomplete.
 Found Analyzer::find_targets(JumpId id, const Solved& s) {
     Targets out;
@@ -1489,7 +1522,12 @@ Found Analyzer::find_targets(JumpId id, const Solved& s) {
             nonsense.insert(to);
         }
     }
-    const size_t bad = nonsense.size(), direct = out.size();
+    const size_t bad = nonsense.size();
+    // Memory that is cleared before an address is stored there says nothing against
+    // that address.
+    const bool is_ret = jumps[id].kind == JumpKind::Ret;
+    const size_t cleared = is_ret ? 0 : drop_half_cleared(out, nonsense);
+    const size_t direct = out.size();
     const bool incomplete = s.truncated || !s.stuck.empty();
     bool unlimited = false;
     for (const auto& [_, tos] : table) {
@@ -1504,7 +1542,6 @@ Found Analyzer::find_targets(JumpId id, const Solved& s) {
     for (const Loc t : nonsense) addresses.insert(addr_of(t));
     // When most of the values are nonsense, the rest is luck. Addresses a task
     // switcher takes from a stack are the exception.
-    const bool is_ret = jumps[id].kind == JumpKind::Ret;
     // If only the bank is unknown, a handful of banks that fit is still a useful
     // guess: most banks hold something else at that address.
     const bool few_banks = addresses.size() == 1 && direct <= 4;
@@ -1524,7 +1561,7 @@ Found Analyzer::find_targets(JumpId id, const Solved& s) {
     const std::set<Loc> jump_row = table.empty() && overlap(out) ? row_of_jumps(out) : std::set<Loc>{};
     if (!jump_row.empty()) {
         std::erase_if(out, [&](const auto& t) { return !jump_row.contains(t.first); });
-    } else if (bad > tolerated && !few_banks) {
+    } else if (bad - cleared > tolerated && !few_banks) {
         // Such a stack holds a few addresses, not hundreds of numbers.
         const bool stack = is_ret && bad <= 32;
         std::erase_if(out, [&](const auto& t) { return !stack || !stored_words.contains(addr_of(t.first)) || !starts_well(t.first); });

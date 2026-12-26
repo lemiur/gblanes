@@ -155,11 +155,23 @@ sets in `values` do not tell banks apart.
 `values` looks up what a cell holds among everything that is ever stored in it. A cell that
 no handler and no pointer changes is instead followed along the paths, like a register
 (`Values::follows_paths`). So a scratch cell that is an index in one place and a counter in
-another does not mix the two.
+another does not mix the two. In a large game that can be a symbol for every routine that
+leaves the cell alone. From `MANY_SETS` on, a cell with many symbols is looked up among
+everything stored in it after all, and what is far up the stack of a routine that seems to
+call itself is unknown. Both are right, just less exact.
 
 Two cells that are stored together are also looked up as one word, so that the halves of
-two addresses are not mixed. A store that hits only one of them still counts: `add_halves`
-puts its byte together with everything that the other cell can hold (`onehalf`, `shifted`).
+two addresses are not mixed. A store that hits only one of them still counts:
+`changed_halves` puts its byte together with everything that the other cell can hold
+(`onehalf`, `shifted`, `apart`). It first collects the bytes of all pointers that reach the
+cell. One product for each pointer gives the same, but it used up `MAX_WORK` in `molemania`,
+and the addresses that were left counted as unknown. If that limit is reached now, the
+summary says so.
+
+A loop that clears such an address leaves half of it for a moment. A jump does not count these
+halves, and the zero itself, as evidence that its values are no addresses
+(`drop_half_cleared`, `cleared`). That is not for `ret`, which takes its address from the
+stack.
 
 A set with many gaps is stored as fewer, longer runs. It still knows the bits that all of
 its numbers have in common (`Common`), so a pointer to every eighth byte stays one.

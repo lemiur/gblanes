@@ -435,6 +435,8 @@ public:
     uint32_t behind_shrunk = 0;
     /// What computed stores leave in the cells they can lead to.
     Volatile loose;
+    /// How many computed stores were given up on when values were last worked out.
+    size_t given_up = 0;
     /// Where computed addresses lead, by scope and by address alone.
     Pointers pointers;
     Leads leads;
@@ -857,6 +859,7 @@ private:
     std::vector<uint16_t> selected_banks(E bank);
     std::vector<uint16_t> banks_before_calls(JumpId id);
     std::set<Loc> given_targets(JumpId id);
+    size_t drop_half_cleared(Targets& out, const std::set<Loc>& nonsense) const;
     Found find_targets(JumpId id, const Solved& s);
 };
 

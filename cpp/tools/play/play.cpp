@@ -680,6 +680,8 @@ private:
         std::vector<std::pair<uint32_t, uint32_t>> undo;  // older entries of `last` and `returned`
         /// It has read a cell that a store at an unknown address had changed.
         mutable bool misled = false;
+        /// Since when its return address is off the stack. What runs then is the caller again.
+        uint32_t dropped = 0;
     };
     struct Change {
         uint32_t time;
@@ -949,10 +951,11 @@ private:
         const bool nested = std::any_of(frames.begin(), frames.end(), [&](const Frame& f) { return f.entry == gone.entry; });
         for (size_t i = gone.undo.size(); i-- > 0;) {
             const auto [n, old] = gone.undo[i];
-            if (gone.inlined && !nested) {
+            uint32_t& now = n & RETURNED ? returned[n & ~RETURNED] : last[n];
+            if ((gone.inlined && !nested) || (gone.dropped != 0 && now >= gone.dropped)) {
                 if (old < up.since) up.undo.push_back(gone.undo[i]);
             } else {
-                (n & RETURNED ? returned[n & ~RETURNED] : last[n]) = old;
+                now = old;
             }
         }
     }
@@ -1117,6 +1120,11 @@ void Player::finish(uint16_t next, bool by_interrupt) {
             strange_returns++;
             strange.emplace(l, show(to));
         }
+    }
+    if (!call && !ret) {
+        Frame& f = frames.back();
+        if (after.sp <= f.sp) f.dropped = 0;
+        else if (f.dropped == 0) f.dropped = t + 1;
     }
     // A jump table leads to a routine that returns to the caller of this one.
     if (!call && taken && list.passes_on.contains({l, to})) {

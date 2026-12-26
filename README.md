@@ -130,7 +130,8 @@ Decisions worth knowing:
   top, and marks every read that depends on it. In most games one or two stores are
   behind nearly all of these marks.
 - An address in two cells can also change by half: if one byte is stored through a pointer
-  that can hit either of them, or two bytes one cell before or after it.
+  that can hit either of them, or two bytes one cell before or after it. While a loop clears
+  such an address, half of it is left for a moment. Jumps are assumed not to use that.
 - RAM that the program never writes adds nothing to what is known, also not the RAM of a
   cartridge with a battery. A jump that depends on such a cell can be called `complete`.
 - What is behind one pointer may have changed after a write through another one,
@@ -148,6 +149,9 @@ Decisions worth knowing:
   started in, unless a loop with a known number of rounds takes it further, and not
   to hit the return addresses on the stack.
 - Interrupts are assumed to find the registers the program has while waiting.
+- A jump to code that first loads a new stack pointer never comes back. So a soft reset is no
+  part of the interrupt handler that starts it, also if the handler pushes the address and
+  returns there.
 - What a handler changes can have changed for as long as its interrupt is enabled, also if
   the program looks only after `di`. From then on it stays the same. Which interrupts are
   enabled is known if `IE` is.

@@ -601,6 +601,18 @@ void compare_jumps(const std::map<Loc, Hit>& hits, Analyzer& a) {
         // A target in a bank that does not matter can be listed in another one.
         x.complete = x.complete && j.complete;
     }
+    // In another copy of the same code the target can be plain, so that there is no list.
+    for (const ScopeId s : a.live_scopes()) {
+        const Scope& scope = a.sc[s];
+        if (scope.instrs.empty()) continue;
+        const auto x = lists.find(scope.instrs.back().loc);
+        if (x == lists.end()) continue;
+        for (const Edge& e : scope.succ) {
+            const Loc to = a.sc[e.to].loc;
+            if (to == EXIT) x->second.complete = false;
+            else x->second.targets.insert(to);
+        }
+    }
     std::ofstream file;
     if (const char* name = std::getenv("WITNESSES")) file.open(name);
     size_t used = 0, complete = 0, wrong = 0, unlisted = 0;
@@ -737,6 +749,7 @@ void run(const std::vector<const char*>& args) {
     }
     compare_values(hits, a);
     compare_jumps(hits, a);
+    if (a.given_up > 0) std::puts(std::format("  values: {} stores through pointers were given up on", a.given_up).c_str());
 }
 
 }  // namespace

@@ -1057,6 +1057,11 @@ void Analyzer::arrive(Walk& w, State st, E v, Cause cond, bool trusted) {
             go(w, std::move(st), *to, EdgeKind::Jump, cond);
             return;
         }
+        // `push hl; reti` is how an interrupt handler jumps to a soft reset.
+        if (to && w.f != MAIN && sets_stack(*to)) {
+            start_over(w, st, {*to}, cond);
+            return;
+        }
     }
     if (w.pushed == 0 && (known || (!trusted && !switched))) {
         w.end = {End::Unbalanced};
@@ -3325,6 +3330,7 @@ bool Analyzer::follow_pointers() {
     Values v(*this, stores());
     v.spread();
     bool changed = find_pointers(v);
+    given_up = v.given_up;
     for (const JumpId id : live_jumps()) {
         if (out_of_time()) return true;
         {

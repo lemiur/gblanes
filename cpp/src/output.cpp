@@ -1582,6 +1582,11 @@ std::string Report::summary() const {
                                         [](const auto& x) { return x.second > Analyzer::MAX_CODE_CHANGES; });
     if (restless > 0) put(o, "{} bytes of code in RAM kept changing; only one version of them was followed\n", restless);
 
+    if (a.given_up > 0) {
+        put(o, "Working out values took too long: {} stores through pointers were given up on, and more addresses are unknown than would have to be\n",
+            a.given_up);
+    }
+
     size_t one = 0, several = 0, estimated = 0, unknown = 0;
     for (const auto& [_, lead] : leads) {
         (lead.unknown ? unknown : lead.reach.estimated ? estimated : lead.reach.size() == 1 ? one : several)++;

@@ -27,6 +27,9 @@ public:
     /// Run until no set grows.
     void spread();
 
+    /// Computed stores that could be anywhere because working it out took too long.
+    size_t given_up = 0;
+
     /// Where a pointer used in scope `s` can lead.
     /// Addresses of code that are stored through pointers, as when a task is given
     /// its first return address.
@@ -115,6 +118,8 @@ private:
     /// The sets looked up for the current result.
     std::vector<std::pair<Atom, Set>>* inputs = nullptr;
     FxMap<Atom, uint32_t> growth;
+    /// How many symbols of each cell have a set, and of all that is on the stack of a routine.
+    FxMap<Key, uint32_t> symbols_of;
     /// The areas of memory that a pointer started in.
     FxMap<Atom, uint16_t> home;
     FxMap<E, std::optional<Atom>> moved;
@@ -140,7 +145,7 @@ private:
 
     void wake(Atom x);
     Set get(Atom x, Atom user);
-    void add_halves(Atom word, std::vector<Def>& all);
+    Ranges changed_halves(Atom word);
     bool set(Atom x, const Set& s);
 
     bool are_halves(E hi, E lo) const;
@@ -149,6 +154,7 @@ private:
     bool are_words(Key k) const { return words.together.contains(a.leads.banks.any(k)) || word_landing[k >> 8 & 0xFF]; }
     std::optional<std::vector<Def>> sources(E e);
     bool follows_paths(const Node& n) const;
+    std::optional<E> on_stack_of(E e) const;
     const std::vector<Def>* defs_of(Atom x);
     Set value_set(Atom user, E e, const Conds& conds);
     Set compute(Atom user, E e, const Conds& conds);
