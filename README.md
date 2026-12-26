@@ -201,3 +201,13 @@ plays that in SameBoy, and holds every line that runs against what happens.
 
 To see what a change does to many games, `cpp/tools/sweep.py` runs `recall` over a
 folder of ROMs and compares two builds. Keep commercial ROMs outside this folder.
+
+## License
+
+[CC0 1.0](LICENSE): do whatever you like with it. You can copy, change, share and sell it,
+without asking and without naming anyone. There is no warranty.
+
+Two things in here belong to others and are not covered: the lines of
+[SameBoy](https://github.com/LIJI32/SameBoy) that `cpp/tools/play/sameboy.patch` quotes
+(under SameBoy's own license), and the Nintendo logo in the headers of the test ROMs, without which
+no Game Boy starts them.
