@@ -422,6 +422,8 @@ void half_an_address_can_change() {
 /// A loop that clears an address leaves half of it for a moment. That is no reason to doubt it.
 void clearing_an_address_does_not_hide_it() {
     analyze("cleared").only_reached({"Task"}, {"Middle"});
+    // Clearing would explain this as well, but every high byte comes with every low one.
+    analyze("mixture").only_reached({}, {"NoTarget1", "NoTarget2", "NoTarget3", "NoTarget4"});
 }
 /// A handler that pushes the address of a soft reset and returns there never comes back.
 void handlers_can_start_the_program_over() {
@@ -550,7 +552,7 @@ void a_time_limit_still_gives_a_labelled_result() {
 }
 
 void json_is_well_formed() {
-    for (const std::string name : {"merge", "calls", "hram", "states", "tables", "banks", "ints", "stack", "far", "ramtable", "unread", "pointers", "bounds", "byhand", "tableend", "copies", "contradict", "rounds", "halfpatch", "alias", "polls", "repeats", "wide", "handover", "shared", "turns", "twocopies", "rambanks", "rammode", "quiet", "clobber", "scratch", "copyloop", "doubts", "noreturn", "hook", "workbank", "readback", "pushedback", "overread", "otherbank", "nested", "helper", "checked", "oldbank", "chain", "onehalf", "whichtable", "jumprow", "gaps", "shifted", "filler", "manychecks", "joined", "apart", "cleared", "softreset"}) {
+    for (const std::string name : {"merge", "calls", "hram", "states", "tables", "banks", "ints", "stack", "far", "ramtable", "unread", "pointers", "bounds", "byhand", "tableend", "copies", "contradict", "rounds", "halfpatch", "alias", "polls", "repeats", "wide", "handover", "shared", "turns", "twocopies", "rambanks", "rammode", "quiet", "clobber", "scratch", "copyloop", "doubts", "noreturn", "hook", "workbank", "readback", "pushedback", "overread", "otherbank", "nested", "helper", "checked", "oldbank", "chain", "onehalf", "whichtable", "jumprow", "gaps", "shifted", "filler", "manychecks", "joined", "apart", "cleared", "mixture", "softreset"}) {
         std::string open;
         bool text = false, escaped = false;
         for (const char c : analyze(name).json) {

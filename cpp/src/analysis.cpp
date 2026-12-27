@@ -3356,9 +3356,17 @@ std::optional<Solved> Analyzer::finish(Values& v, JumpId id) {
 /// evaluated path by path.
 bool Analyzer::follow_pointers() {
     Values v(*this, stores());
+    struct Note {
+        Analyzer& a;
+        const Values& v;
+        ~Note() {
+            a.given_up = v.given_up;
+            a.less_exact = v.less_exact.size();
+            a.less_exact_passes += a.less_exact > 0;
+        }
+    } note{*this, v};
     v.spread();
     bool changed = find_pointers(v);
-    given_up = v.given_up;
     for (const JumpId id : live_jumps()) {
         if (out_of_time()) return true;
         {

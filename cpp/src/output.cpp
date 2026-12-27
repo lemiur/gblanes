@@ -1586,6 +1586,13 @@ std::string Report::summary() const {
         put(o, "Working out values took too long: {} stores through pointers were given up on, and more addresses are unknown than would have to be\n",
             a.given_up);
     }
+    if (a.less_exact > 0) {
+        put(o, "Values were followed less exactly to save time: {} cells and stacks count with everything that is stored there, or as unknown\n",
+            a.less_exact);
+    } else if (a.less_exact_passes > 0) {
+        put(o, "Values were followed less exactly to save time in {} earlier passes, but not in the last one; jump targets found there were kept\n",
+            a.less_exact_passes);
+    }
 
     size_t one = 0, several = 0, estimated = 0, unknown = 0;
     for (const auto& [_, lead] : leads) {

@@ -439,6 +439,10 @@ public:
     Volatile loose;
     /// How many computed stores were given up on when values were last worked out.
     size_t given_up = 0;
+    /// How many cells and stacks were followed less exactly then, to save time.
+    size_t less_exact = 0;
+    /// In how many passes that happened. The targets that a jump gets in one pass stay.
+    size_t less_exact_passes = 0;
     /// Where computed addresses lead, by scope and by address alone.
     Pointers pointers;
     Leads leads;

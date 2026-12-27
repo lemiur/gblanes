@@ -289,7 +289,10 @@ bool Values::follows_paths(const Node& n) const {
     // Everything that is ever stored there is right as well, just more.
     if (sets.size() > MANY_SETS) {
         const uint32_t* symbols = symbols_of.get(n.b);
-        if (symbols && *symbols > MAX_SYMBOLS) return false;
+        if (symbols && *symbols > MAX_SYMBOLS) {
+            less_exact.insert(n.b);
+            return false;
+        }
     }
     return any == n.b && a.handlers.write(a.leads.banks, n.b) == 0 && !a.leads.all.contains(any);
 }
@@ -514,7 +517,10 @@ const std::vector<Values::Def>* Values::defs_of(Atom x) {
     if (sets.size() > MANY_SETS) {
         const auto f = on_stack_of(static_cast<E>(x.v));
         const uint32_t* symbols = f ? symbols_of.get(SYM | *f) : nullptr;
-        if (symbols && *symbols > MAX_ON_STACK) return nullptr;
+        if (symbols && *symbols > MAX_ON_STACK) {
+            less_exact.insert(SYM | *f);
+            return nullptr;
+        }
     }
     auto d = sources(static_cast<E>(x.v));
     if (!d) return nullptr;

@@ -1473,35 +1473,35 @@ bool Analyzer::fill_gaps(Table& table, const Solved& s, const std::function<Loc(
 }
 
 /// A loop that clears memory changes one byte after the other, so for a moment only half of
-/// an address is left. Nothing jumps there then. Drops the targets that are such halves,
-/// and returns how many of the values that are no code come from clearing.
+/// an address is left. Nothing jumps there then. If that explains every value that is no
+/// code, drops the targets that are such halves and returns how many values it explains.
 size_t Analyzer::drop_half_cleared(Targets& out, const std::set<Loc>& nonsense) const {
-    if (out.empty()) return 0;
     const auto hi = [](Loc t) { return static_cast<uint8_t>(addr_of(t) >> 8); };
     const auto lo = [](Loc t) { return static_cast<uint8_t>(addr_of(t)); };
-    std::set<Loc> from_clearing;
     for (const Loc fill : nonsense) {
         const uint8_t b = lo(fill);
         if (hi(fill) != b) continue;
         std::bitset<0x100> high, low;
+        std::set<uint16_t> whole;
         for (const auto& [t, _] : out) {
             if (hi(t) == b || lo(t) == b) continue;
             high.set(hi(t));
             low.set(lo(t));
+            whole.insert(addr_of(t));
         }
-        if (high.none()) continue;
+        // If nearly every high byte comes with every low one, these are bytes that have
+        // nothing to do with each other.
+        if (whole.empty() || whole.size() >= high.count() + low.count()) continue;
         const auto half = [&](Loc t) {
             const uint8_t h = hi(t), l = lo(t);
             return (h == b && low[l]) || (l == b && high[h]);
         };
-        from_clearing.insert(fill);
-        for (const Loc t : nonsense) {
-            if (half(t)) from_clearing.insert(t);
-        }
+        if (!std::all_of(nonsense.begin(), nonsense.end(), [&](Loc t) { return t == fill || half(t); })) continue;
         // What the program stores as a whole is no mixture.
         std::erase_if(out, [&](const auto& t) { return half(t.first) && !stored_words.contains(addr_of(t.first)); });
+        return nonsense.size();
     }
-    return from_clearing.size();
+    return 0;
 }
 
 /// Where an indirect jump can go, and why that list may be incomplete.

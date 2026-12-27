@@ -1,28 +1,32 @@
-; The address of a task is kept with its high byte first, in memory that is also cleared by a
-; loop of unknown length. For a moment only half of the address is there. That says nothing
-; against the address itself.
+; The address of a task is kept with its high byte first, in memory that a loop of unknown
+; length clears before it is stored again. No interrupt comes in between, so the handler that
+; jumps there never sees only half of it. All values that the two cells can have say otherwise,
+; but that is no evidence against the address.
+SECTION "vblank", ROM0[$40]
+    jp VBlank
 SECTION "entry", ROM0[$100]
     nop
     jp Start
     ds $150 - @, 0
 SECTION "main", ROM0[$150]
 Start:
+    di
     ld sp, $DFFF
-    call Clear
-    ld a, HIGH(Task)
-    ld [$C090], a
-    ld a, LOW(Task)
-    ld [$C091], a
+    call Reset
+    ld a, $01
+    ldh [$FFFF], a
+    ei
 Loop:
+    halt
+    nop
     ldh a, [$FF00]
     and $01
-    call z, Clear
-    ld a, [$C090]
-    ld h, a
-    ld a, [$C091]
-    ld l, a
-    jp hl
-Clear:
+    jr nz, Loop
+    di
+    call Reset
+    ei
+    jr Loop
+Reset:
     ld hl, $C080
     ldh a, [$FF04]
     and $1F
@@ -33,7 +37,19 @@ Clear:
     inc hl
     dec c
     jr nz, .more
+    ld a, HIGH(Task)
+    ld [$C090], a
+    ld a, LOW(Task)
+    ld [$C091], a
     ret
+VBlank:
+    push af
+    push hl
+    ld a, [$C090]
+    ld h, a
+    ld a, [$C091]
+    ld l, a
+    jp hl
 SECTION "middle", ROM0[$3400]
     nop
 Middle::
@@ -42,4 +58,6 @@ SECTION "task", ROM0[$3446]
 Task::
     ld a, $01
     ld [$C000], a
-    jp Loop
+    pop hl
+    pop af
+    reti

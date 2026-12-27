@@ -134,7 +134,8 @@ Decisions worth knowing:
   behind nearly all of these marks.
 - An address in two cells can also change by half: if one byte is stored through a pointer
   that can hit either of them, or two bytes one cell before or after it. While a loop clears
-  such an address, half of it is left for a moment. Jumps are assumed not to use that.
+  such an address, half of it is left for a moment. If nothing else speaks against the values
+  of a jump, it is assumed not to use that.
 - RAM that the program never writes adds nothing to what is known, also not the RAM of a
   cartridge with a battery. A jump that depends on such a cell can be called `complete`.
 - What is behind one pointer may have changed after a write through another one,

@@ -212,7 +212,7 @@ Functions that look at the structure of a tree expect an evaluated one, so call 
 | code was found and is gone again | `rejected`, `out_of_step`, `doubts` |
 | wrong register or cell | `merge_register`, `agree`, `apply_one`, `State::load`, `State::store` |
 | wrong or estimated address | `find_pointers`, `Values::reach`, `around_loop`, `through_loop` |
-| unknown addresses in a large game | `MAX_WORK` and `MANY_SETS` in `values.cpp`. The summary only says if the first was reached |
+| unknown addresses in a large game | `MAX_WORK` and `MANY_SETS` in `values.cpp`. The summary says if one was reached |
 | a list is called complete and is not | the end of `find_targets`, `keep_stored_together` |
 | `never` or `never runs`, but it happens | `under`, `Arena::possible`; is it the same reading, copy or round? |
 
@@ -278,6 +278,7 @@ exit code is 0 even if something is wrong.
 | `pointers: U used, R right …, W wrong, X unknown` | instructions that use BC, DE or HL as an address. `right` includes estimates |
 | `computed jumps: … W of those wrong; N others miss a target` | `wrong`: the list was called complete, but the jump went somewhere else |
 | `values: N stores through pointers were given up on` | only if `MAX_WORK`, `MAX_SETS` or the time limit was reached: more addresses are unknown than would have to be |
+| `values: N cells and stacks …` | more than `MANY_SETS` sets: these count less exactly |
 
 What is `wrong` or `impossible` is a false claim, unless it comes from a store `at anywhere` or
 `at about` that the listing names, from code that is missing, or from the emulator.
@@ -465,7 +466,7 @@ There is no formatter. Go by the code around yours.
   tests use the folder in `TMP` and `TEMP`, or `TMPDIR` on Linux.
 - `--listings` writes nothing for ROMs that are finished in the output folder. Two ROMs that only
   differ in `.gb` and `.gbc` write the same listing.
-- Many test ROMs can jump anywhere, such as `tables`, `doubts` and `cleared`. In `recall` they
+- Many test ROMs can jump anywhere, such as `tables` and `doubts`. In `recall` they
   run into nonsense, and that says nothing. `merge`, `bounds`, `far` and `oldbank` do not.
 - If a wrong value in `recall` makes no sense, check it in SameBoy first.
 - A symbol means the last time that something happened. In this round of a loop and in the one

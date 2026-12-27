@@ -608,8 +608,10 @@ void compare_jumps(const std::map<Loc, Hit>& hits, Analyzer& a) {
         bool complete = true;
     };
     std::map<Loc, List> lists;
+    std::set<ScopeId> listed;
     for (const JumpId id : a.live_jumps()) {
         const Jump& j = a.jumps[id];
+        listed.insert(j.scope);
         List& x = lists[j.loc];
         for (const auto& [to, _] : j.targets) x.targets.insert(to);
         // A target in a bank that does not matter can be listed in another one.
@@ -618,7 +620,7 @@ void compare_jumps(const std::map<Loc, Hit>& hits, Analyzer& a) {
     // In another copy of the same code the target can be plain, so that there is no list.
     for (const ScopeId s : a.live_scopes()) {
         const Scope& scope = a.sc[s];
-        if (scope.instrs.empty()) continue;
+        if (listed.contains(s) || scope.instrs.empty()) continue;
         const auto x = lists.find(scope.instrs.back().loc);
         if (x == lists.end()) continue;
         for (const Edge& e : scope.succ) {
@@ -780,6 +782,9 @@ void run(const std::vector<const char*>& args) {
     compare_values(hits, a);
     compare_jumps(hits, a);
     if (a.given_up > 0) std::puts(std::format("  values: {} stores through pointers were given up on", a.given_up).c_str());
+    if (a.less_exact_passes > 0) {
+        std::puts(std::format("  values: {} cells and stacks were followed less exactly at the end; this happened in {} passes", a.less_exact, a.less_exact_passes).c_str());
+    }
 }
 
 }  // namespace

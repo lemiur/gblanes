@@ -29,6 +29,9 @@ public:
 
     /// Computed stores that could be anywhere because working it out took too long.
     size_t given_up = 0;
+    /// Cells that are not followed along the paths any more because there are too many
+    /// sets, and stack pointers of routines whose stack is not followed all the way up.
+    mutable FxSet<Key> less_exact;
 
     /// Addresses of code that are stored through pointers, as when a task is given
     /// its first return address.
