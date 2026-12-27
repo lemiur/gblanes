@@ -87,7 +87,9 @@ uint8_t unused_bits(uint16_t a, bool cgb) {
     }
 }
 
-bool reads_back(uint16_t a, bool cgb) { return !changes_by_itself(a, cgb) && unused_bits(a, cgb) == 0; }
+bool reads_back(const Rom& rom, uint16_t a, bool cgb) {
+    return rom.has_cell(a) && !changes_by_itself(a, cgb) && unused_bits(a, cgb) == 0;
+}
 
 E selected_work_bank(Arena& ar, E v) {
     v = ar.eval(ar.bin(Op::And, v, ar.k(7)));
@@ -538,18 +540,19 @@ void State::after_interrupts(Env& env, uint8_t mask) {
 }
 
 /// Whether what is stored at one of these addresses can be something else when it is read:
-/// in ROM, in a register that does not give it back, or in video memory, which the screen can
-/// block. If the address could be anywhere, that says nothing about it. Pointers to objects can
-/// often be zero as well, but then a program does not use them. So ROM only counts if there is
-/// nothing else.
-bool can_lose(const Ranges& reach, bool cgb) {
+/// in ROM, in a register that does not give it back, where there is no RAM, or in video memory,
+/// which the screen can block. If the address could be anywhere, that says nothing about it.
+/// Pointers to objects can often be zero as well, but then a program does not use them. So ROM
+/// only counts if there is nothing else.
+bool can_lose(const Rom& rom, const Ranges& reach, bool cgb) {
     if (reach.empty() || reach.size() == 0x10000) return false;
     if (reach.max() < 0x8000) return true;
     const auto& runs = reach.runs();
-    if (std::any_of(runs.begin(), runs.end(), [](const auto& r) { return r.first < 0xA000 && r.last >= 0x8000; })) return true;
-    // Between video memory and the sprite table there is only RAM.
+    const uint32_t end = rom.has_ram ? 0xA000 : 0xC000;
+    if (std::any_of(runs.begin(), runs.end(), [&](const auto& r) { return r.first < end && r.last >= 0x8000; })) return true;
+    // From there to the sprite table there is only RAM.
     for (uint32_t a = 0xFE00; a <= 0xFFFF; a++) {
-        if (reach.contains(static_cast<uint16_t>(a)) && !reads_back(static_cast<uint16_t>(a), cgb)) return true;
+        if (reach.contains(static_cast<uint16_t>(a)) && !reads_back(rom, static_cast<uint16_t>(a), cgb)) return true;
     }
     return false;
 }
@@ -568,7 +571,7 @@ E half_kept(Arena& ar, E v, E open) {
 
 bool State::unsure(Env& env, Key k) const {
     const uint8_t who = env.handlers.write(env.leads.banks, k);
-    return is_blurred(env.leads, k) || (who != 0 && (who & arriving(env)) != 0) || may_be_hit(env.ar, env.leads, k);
+    return env.log.astray || is_blurred(env.leads, k) || (who != 0 && (who & arriving(env)) != 0) || may_be_hit(env.ar, env.leads, k);
 }
 
 E State::read8(Env& env, E addr) const {
@@ -634,7 +637,7 @@ E State::read(Env& env, E addr, std::optional<E>& whole) const {
         const E bank = in_switchable(a) ? bank_expr(ar) : ar.k(0);
         return ar.make_load(addr, bank, env.at);
     }
-    if (changes_by_itself(a, env.cgb)) return ar.sym(Op::Hw, a, env.now(), 0);
+    if (changes_by_itself(a, env.cgb) || !ar.rom->has_cell(a)) return ar.sym(Op::Hw, a, env.now(), 0);
     if (a < 0xA000) {
         env.log.reads.push_back(cell_at(env, a));
         return ar.make_load(addr, bank_expr(ar), env.now());
@@ -695,6 +698,7 @@ void State::store(Env& env, E addr, E v) {
         if (!env.ar.is_stack_addr(addr)) {
             env.log.wild.emplace_back(env.at, addr);
             env.log.wild_values.emplace_back(addr, v);
+            env.log.astray |= env.ar.is_from_run(addr);
             if (!env.executing) {
                 env.log.between.wild_exposed.resize(env.log.wild_values.size());
                 env.log.between.wild_exposed.back() = exposure(env);
@@ -840,8 +844,11 @@ void State::push(Env& env, E hi, E lo) {
 
 E State::top(Env& env) const {
     const E above = env.ar.eval(offset(env.ar, r[reg::SP], 1));
+    // A program that overwrote its own return addresses would not get far.
+    const bool astray = std::exchange(env.log.astray, false);
     const E lo = read8(env, r[reg::SP]);
     const E hi = read8(env, above);
+    env.log.astray = astray;
     return env.ar.make(Op::Concat, hi, lo);
 }
 

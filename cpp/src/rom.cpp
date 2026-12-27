@@ -68,6 +68,8 @@ Rom::Rom(std::vector<uint8_t> image) : data(std::move(image)) {
     constexpr uint8_t RAM_SIZES[] = {0, 1, 1, 4, 16, 8};
     if (data[0x149] < std::size(RAM_SIZES)) ram_banks = RAM_SIZES[data[0x149]];
     if (mbc == Mbc::Mbc2) ram_banks = 1;
+    constexpr uint8_t WITH_RAM[] = {0x02, 0x03, 0x08, 0x09, 0x0C, 0x0D, 0x10, 0x12, 0x13, 0x1A, 0x1B, 0x1D, 0x1E, 0x22, 0xFC, 0xFD, 0xFE, 0xFF};
+    has_ram = ram_banks != 0 || std::ranges::find(WITH_RAM, cart_type) != std::end(WITH_RAM);
     if (mbc == Mbc::None && n > 2) {
         throw Error{std::format("header says no bank controller, but the ROM has {} banks", n)};
     }

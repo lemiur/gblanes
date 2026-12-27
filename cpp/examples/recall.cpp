@@ -82,7 +82,7 @@ struct Cpu {
     bool screen_on() const { return (ram[0xFF40] & 0x80) != 0; }
     /// Where the cartridge's RAM has a cell, or nothing if there is none now.
     std::optional<size_t> cart_ram(uint16_t a) const {
-        if (rom.mbc != Mbc::None && !ram_on) return std::nullopt;
+        if (!rom.has_ram || (rom.mbc != Mbc::None && !ram_on)) return std::nullopt;
         if (rom.mbc == Mbc::Mbc2) return a & 0x1FFu;
         if (rom.has_clock() && (ram_bank & 0x0F) >= 8) return std::nullopt;
         const size_t banks = std::max<size_t>(rom.ram_banks, 1), bank = rom.mbc == Mbc::Mbc1 && !ram_mode ? 0 : ram_bank;

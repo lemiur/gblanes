@@ -875,7 +875,8 @@ std::optional<Values::Shift> Values::shift(E e, E from, Atom user, std::vector<E
 std::optional<Ranges> Values::around_loop(Atom x, E e, const std::vector<Def>& all, const Ranges& start) {
     pending = false;
     const auto h = loop_of(e);
-    if (start.empty()) pending = true;
+    // If a larger loop leads to every way in, there is nothing to wait for.
+    if (start.empty()) pending = std::any_of(all.begin(), all.end(), [](const Def& d) { return !d.back; });
     if (!h || start.empty() || ar.bits(e) <= 8) return std::nullopt;
     std::optional<Shift> round;
     for (const Def& d : all) {
@@ -1331,8 +1332,8 @@ void Values::spread() {
             default: {
                 if (const auto* d = defs.get(x)) all = *d;
                 const uint16_t addr = static_cast<uint16_t>(x.v);
-                if (!reads_back(addr, a.opt.cgb) ||
-                    (x.tag != Atom::Cell && !reads_back(static_cast<uint16_t>(addr + 1), a.opt.cgb))) {
+                if (!reads_back(*a.rom, addr, a.opt.cgb) ||
+                    (x.tag != Atom::Cell && !reads_back(*a.rom, static_cast<uint16_t>(addr + 1), a.opt.cgb))) {
                     set(x, everything(bits));
                     continue;
                 }

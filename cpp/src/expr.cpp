@@ -402,6 +402,15 @@ E Arena::eval(E e) {
     return r;
 }
 
+bool Arena::is_from_run(E e) const {
+    if (!has_readings()) return false;
+    const auto from = symbols(e);
+    return std::any_of(from.begin(), from.end(), [&](E s) {
+        const Node n = node(s);
+        return (n.op == Op::Hw && is_running(n.b)) || ((n.op == Op::Load || n.op == Op::Vol) && is_running(n.c));
+    });
+}
+
 bool Arena::is_evaluated(E e) const {
     if (info[e].value) return info[e].value == e + 1;
     const Node n = node(e);

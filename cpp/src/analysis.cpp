@@ -3732,7 +3732,7 @@ bool Analyzer::find_pointers(Values& v) {
                 PMap others = cells;
                 call_stack.each([&](Key k, int size, Content) { others.erase(k, size); });
                 if (!only && !others.empty()) cells = std::move(others);
-                if (only != p.only || narrow != p.narrow || !(cells == p.cells) || can_lose(now, opt.cgb) != can_lose(p.reach, opt.cgb) ||
+                if (only != p.only || narrow != p.narrow || !(cells == p.cells) || can_lose(*rom, now, opt.cgb) != can_lose(*rom, p.reach, opt.cgb) ||
                     halves(now) != halves(p.reach)) {
                     changed = true;
                     rewalk(s);
@@ -3742,7 +3742,7 @@ bool Analyzer::find_pointers(Values& v) {
             }
             by_address[addr].overlay(p.cells);
             if (!p.narrow) wide.insert(addr);
-            if (can_lose(p.reach, opt.cgb)) fleeting.insert(addr);
+            if (can_lose(*rom, p.reach, opt.cgb)) fleeting.insert(addr);
             if (halves(p.reach)) halved.insert(addr);
         }
         for (const auto& [addr, val] : sc[s].wild_values) {

@@ -259,7 +259,7 @@ Words Analyzer::words() {
         if (!cells) return at->second;
         for (const auto& [k, _] : out.together) {
             unsigned where = 0;
-            for (unsigned n = 0; n < 3; n++) where |= cells->contains(k - 1 + n) ? 1u << n : 0u;
+            for (unsigned n = 0; n < 3; n++) where |= cells->contains(plain_cell(static_cast<uint16_t>(k - 1 + n))) ? 1u << n : 0u;
             if (where != 0) at->second.emplace_back(k, static_cast<uint8_t>(where));
         }
         return at->second;
@@ -307,6 +307,7 @@ Words Analyzer::words() {
             const bool one = one_place(wild[i].first);
             // One right beside it can be for the other half, as in `ld [de], a` with `inc e`.
             const auto either_hits = [&](Key k) {
+                k = leads.banks.any(k);
                 for (size_t n = i < 2 ? 0 : i - 2; n < std::min(i + 3, wild.size()); n++) {
                     const PMap* theirs = leads.of(wild[n].first);
                     if (theirs && theirs->contains(k)) return true;
@@ -363,13 +364,9 @@ void Analyzer::find_mixed(Words& out, const FxMap<Key, std::vector<Half>>& halve
         std::array<std::vector<E>, 2> all, by_pointer;
         std::array<FxSet<E>, 2> alone;
         for (Key n = 0; n < 2; n++) {
-            if (const auto* list = loose.get(k + n)) {
-                for (const E e : *list) by_pointer[n].push_back(ar.eval(e));
-            }
+            for (const E e : in_any_bank(loose, k + n)) by_pointer[n].push_back(ar.eval(e));
             all[n] = by_pointer[n];
-            if (const auto* list = run_writes.get(k + n)) {
-                for (const uint8_t v : *list) all[n].push_back(ar.k(v));
-            }
+            for (const uint8_t v : in_any_bank(run_writes, k + n)) all[n].push_back(ar.k(v));
             if (const auto* list = (n == 0 ? out.without_next : out.without_previous).get(k + n)) alone[n].insert_all(*list);
             if (const auto* list = out.by_pointer[n].get(k)) alone[n].insert_all(*list);
         }
@@ -699,10 +696,7 @@ std::optional<std::vector<std::pair<E, E>>> Analyzer::both_halves(E sym, E other
     const Node low = is_low ? n : m, high = is_low ? m : n;
     used_cell(low.b, all);
     used_cell(high.b, all);
-    const auto of = [](const auto& map, Key k) {
-        const auto* list = map.get(k);
-        return list ? *list : std::remove_cvref_t<decltype(*list)>{};
-    };
+    const auto of = [&](const auto& map, Key k) { return in_any_bank(map, k); };
     std::vector<std::pair<E, E>> out;
     const auto add = [&](E lo, E hi) {
         const auto x = is_low ? std::pair(lo, hi) : std::pair(hi, lo);
@@ -727,7 +721,7 @@ std::optional<std::vector<std::pair<E, E>>> Analyzer::both_halves(E sym, E other
     for (const E lo : moved_low) {
         for (const E hi : moved_high) apart(lo, hi);
     }
-    deps.words.insert(low.b, neighbors.version(low.b));
+    for (const Key k : leads.banks.alike(low.b)) deps.words.insert(k, neighbors.version(k));
     const bool shared = n.op == Op::Vol;
     // Another task can have run since, and may have stored anything, as in `also_stored`.
     const bool tasks = shared && in_a_task(low.b);
@@ -792,21 +786,28 @@ std::optional<std::vector<std::pair<E, E>>> Analyzer::both_halves(E sym, E other
     // If anything else stores one half alone, the other one can still be from a handler.
     const std::vector<E> lone_lows = shared && !tasks ? of(neighbors.without_next, low.b) : std::vector<E>{};
     const std::vector<E> lone_highs = shared && !tasks ? of(neighbors.without_previous, high.b) : std::vector<E>{};
-    if (out.size() + lows.size() * (any_high.size() + 1) + highs.size() * (any_low.size() + 1) +
-            lone_lows.size() * any_high.size() + lone_highs.size() * any_low.size() > MAX_PAIRS)
+    // The other half can be from a pointer as well.
+    const auto also = [](std::vector<E> list, const std::vector<E>& more) {
+        list.insert(list.end(), more.begin(), more.end());
+        sort_unique(list);
+        return list;
+    };
+    const std::vector<E> other_lows = also(any_low, moved_low), other_highs = also(any_high, moved_high);
+    if (out.size() + lows.size() * (other_highs.size() + 1) + highs.size() * (other_lows.size() + 1) +
+            lone_lows.size() * other_highs.size() + lone_highs.size() * other_lows.size() > MAX_PAIRS)
         return std::nullopt;
     for (const E lo : lone_lows) {
-        for (const E hi : any_high) apart(lo, hi);
+        for (const E hi : other_highs) apart(lo, hi);
     }
     for (const E hi : lone_highs) {
-        for (const E lo : any_low) apart(lo, hi);
+        for (const E lo : other_lows) apart(lo, hi);
     }
     for (const E lo : lows) {
-        for (const E hi : any_high) apart(lo, hi);
+        for (const E hi : other_highs) apart(lo, hi);
         if (shared) add(ar.in_frame_only(lo, then), high.a);
     }
     for (const E hi : highs) {
-        for (const E lo : any_low) apart(lo, hi);
+        for (const E lo : other_lows) apart(lo, hi);
         if (shared) add(low.a, ar.in_frame_only(hi, then));
     }
     FxSet<std::pair<E, E>> known;
@@ -1077,7 +1078,7 @@ std::optional<std::vector<Analyzer::Alternative>> Analyzer::expand(const Alterna
         case Op::Load: {
             // Reached RAM through a pointer that is known by now.
             const auto a = ar.as_const(n.a);
-            if (!a || *a < 0x8000 || !reads_back(*a, opt.cgb)) return std::nullopt;
+            if (!a || *a < 0x8000 || !reads_back(*rom, *a, opt.cgb)) return std::nullopt;
             // A search that comes to the copy of work RAM has most likely joined two halves that never
             // belong together. What lies there is no table, so the list stays open instead.
             if (Rom::in_copy(*a)) return std::nullopt;

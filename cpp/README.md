@@ -60,7 +60,7 @@ then this one has gone its own way. The Rust version
 - expects hardware registers to give back what was written (`tests/roms/readback.asm`), and
   the RAM of an MBC2 to have whole bytes and 8192 of them (`halfbytes`). It knows that
   `$E000-$FDFF` is `$C000-$DDFF` once more, but not for computed addresses or the bank that a
-  Color has from `$F000` on (`echo`, `echobank`);
+  Color has from `$F000` on (`echo`, `echobank`), nor that a cartridge can have no RAM (`noram`);
 - takes what a call leaves behind for certain although other code returns to the same place
   with something else (`comeback`), and the registers of one task for those of the other
   (`twotasks`), and does not know that another task can have stored an address (`taskword`);
@@ -280,10 +280,18 @@ count that, and a jump only gets a note (`handler_came_before`, `afterdi`, `pass
 `harvestmoon`
 these values took away the limit of a table, and what was found that way was mostly no code. A
 byte that goes through a pointer to one of the two cells, and never to the other, is put
-together with everything there, too (`Words::by_pointer`, `halfbyte`). A pointer that can hit
-either of them (`Words::either`, `eitherhalf`) only gets the jump a note: in an interpreter
-such a pointer can seem to reach the very cells that hold it, and the mixtures then hid its
-real targets. A loop that goes on from cell to cell is taken to change both.
+together with everything there, too (`Words::by_pointer`, `halfbyte`). What is stored alone
+without a pointer is put together with what pointers store as well (`lonehalf`). A pointer that
+can hit either of them (`Words::either`, `eitherhalf`) only gets the jump a note: in an
+interpreter such a pointer can seem to reach the very cells that hold it, and the mixtures then
+hid its real targets. A loop that goes on from cell to cell is taken to change both.
+
+What a pointer stores has no number of a RAM bank. Whoever looks for the halves of a word that
+is in a known bank has to look under both names (`Analyzer::in_any_bank`, `bankword`).
+
+A routine that is executed outright can store through an address that it read in the same run. No
+list says yet where that leads, so from then on every cell can have changed (`Log::astray`,
+`runastray`). What `pop` takes from the stack does not count.
 
 What was stored through a pointer is reused when the same address is read again. That is
 wrong if the pointer can lead to a register that does not give back what was written, to
@@ -299,6 +307,9 @@ stored. Only a read takes half of it: `half_kept` in `State::read` and in `expan
 `lower_halves` in `Values::fetch_all`. An address that can lead there among others is in
 `Leads::halved`. Two such cells never count as one word (`halfbytes`, `halfjump`). A stack is
 never there, whatever its pointer could be: no program could return from it (`halfstack`).
+
+A cartridge can have no RAM at all (`Rom::has_ram`). Then what is read from `$A000` to `$BFFF` can
+be anything, and is something else each time, like a hardware register (`Rom::has_cell`, `noram`).
 
 Some cells have several addresses: those of an MBC2, and most of work RAM, which is there once
 more from `$E000` to `$FDFF`. The first address stands for all of them before there is a key
@@ -342,6 +353,10 @@ has a budget of its own (`MAX_LOOP_WORK`), so that it cannot use up what the res
 the analysis needs. Only if a loop is given up the addresses are an estimate
 (`widened`). An example is the search at `00:0486` in `kirby`: the end of the table is
 only recognized if `[$D03B]` is not `$FF`, and nothing in the program rules that out.
+
+A loop with a second way in, behind its start, can count everything around it as its own as well:
+the larger loop that it is in leads to all of its ways in. Then no value comes from outside, and
+it is an estimate, too (`midloop`).
 
 One bad start is enough for that. Programs often find a script or a text through a table of
 addresses, and nothing says how large the index can be. What would be read behind the table

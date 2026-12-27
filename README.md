@@ -64,7 +64,7 @@ characters is cut off with `…`.
 | `A_in` | value when the routine was entered |
 | `A_after@00:0165` | result of the call at that address |
 | `[$FF85]_now@00:016A` | an interrupt handler or a pointer may have changed it before it was read there; for a call: a pointer may have changed it before that |
-| `[LY]@00:0150` | hardware register, read at that address |
+| `[LY]@00:0150` | hardware register, read at that address; or `[$A000]@00:0150` and the like in a cartridge without RAM, where nothing answers |
 | `[$A000]_open@00:0150` | what was read there in the upper four bits, which the RAM of an MBC2 does not have |
 | `[LY]@00:0150#2` | another reading by the same instruction, in a loop or call that was executed; the number only tells them apart, and the one without a number was the first |
 | `[LY]@00:0150'2` | the same in one copy of a routine that is walked inside its callers |

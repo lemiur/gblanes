@@ -59,6 +59,8 @@ struct Rom {
     uint8_t cart_type = 0;
     /// How many banks of RAM the cartridge has, going by its header.
     uint8_t ram_banks = 0;
+    /// Whether the cartridge has RAM. A few headers name the chip, but not the size.
+    bool has_ram = false;
     /// How many cells the RAM of an MBC2 has.
     static constexpr uint16_t HALF_CELLS = 0x200;
     /// How far most of work RAM is from its copy, which starts at `$E000`.
@@ -84,6 +86,9 @@ struct Rom {
     /// Whether the cartridge is large enough to use the high bank register.
     bool has_high_bank() const;
 
+    /// Whether anything answers at an address in RAM. Without RAM in the cartridge there is nothing
+    /// from `$A000` to `$BFFF`: what is read there can be anything, and nothing stays.
+    bool has_cell(uint16_t a) const { return a < 0xA000 || a >= 0xC000 || has_ram; }
     /// Whether RAM at `a` only keeps the lower four bits of a byte: the RAM built into an MBC2.
     /// Nothing drives the other four lines when it is read, so they can be anything.
     bool keeps_half(uint16_t a) const { return mbc == Mbc::Mbc2 && a >= 0xA000 && a < 0xC000; }

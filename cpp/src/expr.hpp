@@ -233,6 +233,8 @@ public:
     static uint32_t index_of(uint32_t when) { return when & ~RUNNING; }
     static bool is_running(uint32_t when) { return when != SOMEWHERE && (when & RUNNING) != 0; }
     bool is_own(uint32_t when) const { return running[when & ~RUNNING].n != 0; }
+    /// Whether a tree has something in it that was read in the run that is going on.
+    bool is_from_run(E e) const;
     /// Another reading by the instruction at `at`. The one with number 0 is the usual one.
     uint32_t repeated(Loc at, uint32_t n) { return n == 0 ? at : moment({at, n, 0}); }
     /// The reading by the instruction at `at` in the inlined copy `ctx` of the code

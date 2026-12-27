@@ -669,6 +669,16 @@ public:
         a = rom->first_address(a);
         return leads.banks.any(mem_key(opt.cgb && a >= 0xD000 && a < 0xE000, a));
     }
+    /// Everything that is listed for cell `k`. What pointers store has no bank, and neither has
+    /// what is stored while it is not known which one is selected.
+    template <class T>
+    std::vector<T> in_any_bank(const FxMap<Key, std::vector<T>>& map, Key k) const {
+        std::vector<T> out;
+        for (const Key x : leads.banks.alike(k)) {
+            if (const auto* list = map.get(x)) out.insert(out.end(), list->begin(), list->end());
+        }
+        return out;
+    }
     /// Whether the cell behind this one is the same at all addresses that it has. Only then are the
     /// two halves of a word there. Behind `$DDFF` there is RAM, but not behind `$FDFF`, and `$C000`
     /// is behind `$BFFF` as well as `$DFFF`. Two cells that keep half a byte are no word either.

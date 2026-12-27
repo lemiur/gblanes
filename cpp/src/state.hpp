@@ -43,7 +43,7 @@ uint8_t unused_bits(uint16_t a, bool cgb);
 /// Whether the hardware puts something in this cell that the program did not store there.
 bool changes_by_itself(uint16_t a, bool cgb);
 /// Whether what is read at `a` is what was written there last.
-bool reads_back(uint16_t a, bool cgb);
+bool reads_back(const Rom& rom, uint16_t a, bool cgb);
 /// The bank of work RAM that a value of `SVBK` selects.
 E selected_work_bank(Arena& ar, E v);
 
@@ -228,6 +228,9 @@ struct Log {
     std::optional<Loc> touched_return;
     /// Another RAM bank was selected, and it is not known which one it was before.
     bool left_bank = false;
+    /// While code is executed: it has stored through an address that it had read in this very
+    /// run. No list says where that leads, so it can have changed any cell.
+    bool astray = false;
 };
 
 /// Everything `exec` needs besides the state.
@@ -274,7 +277,7 @@ E tree_of(Arena& ar, Key k, Content c);
 Content content_of(const Arena& ar, Key k, E v);
 
 /// Whether what is stored at one of these addresses can be something else when it is read.
-bool can_lose(const Ranges& reach, bool cgb);
+bool can_lose(const Rom& rom, const Ranges& reach, bool cgb);
 /// Whether one of these addresses only keeps the lower four bits of what is stored there.
 bool can_halve(const Rom& rom, const Ranges& reach);
 /// What is read where only the lower half of `v` was kept. `open` stands for the upper half.
