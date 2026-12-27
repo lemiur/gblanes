@@ -468,7 +468,7 @@ struct Words {
     /// the other one: the low half, or the high one.
     std::array<FxMap<Key, std::vector<E>>, 2> by_pointer;
     /// The same if the pointer can also hit the other half instead. Not in loops that go on to
-    /// the next cell: they change both.
+    /// the next cell before anything else runs: they change both.
     std::array<FxMap<Key, std::vector<E>>, 2> either;
     /// The same for what interrupt handlers store, with the handlers that do so, one bit for
     /// each. Without one half it stays as it was.

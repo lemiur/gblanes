@@ -607,8 +607,13 @@ Values::Values(Analyzer& analyzer, const Stores& stores) : a(analyzer), ar(analy
         }
     }
     for (size_t n = 0; n < pointers.size(); n++) wake({Atom::Pointer, n});
-    for (const auto& [k, list] : words.together) {
-        // The number as a whole. When only one half is stored, the other stays.
+    // The number as a whole. When only one half is stored, the other stays. Two cells can also be a
+    // word only because one is stored there through a pointer.
+    FxSet<Key> places;
+    for (const auto& [k, _] : words.together) places.insert(k);
+    for (const auto& [k, _] : words.without_next) places.insert(k);
+    for (const auto& [k, _] : words.without_previous) places.insert(k - 1);
+    for (const Key k : places) {
         const E low = ar.sym(Op::Vol, ar.k(0), k, SOMEWHERE);
         const E high = ar.sym(Op::Vol, ar.k(0), k + 1, SOMEWHERE);
         std::vector<Def> word, swapped;
@@ -616,7 +621,9 @@ Values::Values(Analyzer& analyzer, const Stores& stores) : a(analyzer), ar(analy
             word.push_back({ar.bin(Op::Concat, second, first), {}});
             swapped.push_back({ar.bin(Op::Concat, first, second), {}});
         };
-        for (const auto& [first, second] : list) add(first, second);
+        if (const auto* v = words.together.get(k)) {
+            for (const auto& [first, second] : *v) add(first, second);
+        }
         if (const auto* v = words.without_next.get(k)) {
             for (const E e : *v) add(e, high);
         }
@@ -1411,7 +1418,8 @@ void Values::spread() {
         // Sets only grow.
         sum.cut = sum.cut || met_cut;
         sum.merge(*before);
-        if (grown > MAX_GROWTH && !(sum == *before) && sum.size() > 8) {
+        // A pointer only follows what it is made from, and that has a limit of its own.
+        if (grown > MAX_GROWTH && x.tag != Atom::Pointer && !(sum == *before) && sum.size() > 8) {
             if (bits <= 8) {
                 sum = Ranges::all(bits);
             } else {

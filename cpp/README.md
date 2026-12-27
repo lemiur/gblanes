@@ -253,10 +253,18 @@ jump got there stay, but are likely at most.
 Two cells that are stored together are also looked up as one word, so that the halves of
 two addresses are not mixed. A store that hits only one of them still counts:
 `changed_halves` puts its byte together with everything that the other cell can hold
-(`onehalf`, `shifted`, `apart`). It first collects the bytes of all pointers that reach the
+(`onehalf`, `shifted`, `apart`). That also holds if only a pointer stores the whole word
+(`pointedword`). It first collects the bytes of all pointers that reach the
 cell. One product for each pointer gives the same, but it used up `MAX_WORK` in `molemania`,
 and the addresses that were left counted as unknown. If that limit is reached now, the
 summary says so.
+
+A store only counts for the cells if its addresses are few enough (`Ranges::few`). A set that
+grows for too long is taken to go on until the end of the memory it is in (`widened`), but not
+the set of a pointer: that only follows what the address is made from. Otherwise a pointer that
+goes through one page seemed to be anywhere, and a jump did not count what it stores, although the
+listing said where it leads (`stepbystep`). Stores that really are at too many addresses are left
+out, and the listing says at its top that jump targets are based on that, too.
 
 `Analyzer::words` finds out which halves are there at the same time. While a scope is walked,
 `Between` notes what can happen between two stores: which interrupts can arrive
@@ -284,7 +292,8 @@ together with everything there, too (`Words::by_pointer`, `halfbyte`). What is s
 without a pointer is put together with what pointers store as well (`lonehalf`). A pointer that
 can hit either of them (`Words::either`, `eitherhalf`) only gets the jump a note: in an
 interpreter such a pointer can seem to reach the very cells that hold it, and the mixtures then
-hid its real targets. A loop that goes on from cell to cell is taken to change both.
+hid its real targets. A loop that goes on from cell to cell is taken to change both, unless it
+calls something or waits for an interrupt on the way (`lookbetween`).
 
 What a pointer stores has no number of a RAM bank. Whoever looks for the halves of a word that
 is in a known bank has to look under both names (`Analyzer::in_any_bank`, `bankword`).

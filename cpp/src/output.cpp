@@ -693,7 +693,7 @@ void Report::disassembly(std::ostream& to) const {
         "; X_after@loc: result of the call there.  X_now@loc: an interrupt or a pointer may have changed it.\n"
         "; Values assume that a store \"at anywhere\", \"at about ...\" or at more than 8192 addresses does not hit a\n"
         "; cell with a known value, and that one which goes on from work RAM into its copy at $E000 does not get that far.\n"
-        "; Reads that depend on that say \"if loc did not change it\".\n"
+        "; Reads that depend on that say \"if loc did not change it\". The lists of jump targets assume it, too, and do not say so.\n"
         "; They also assume that what was stored through a pointer that could be anywhere, or in ROM as well as in RAM, is read\n"
         "; back unchanged.\n"
         "; [X]@loc#2: another reading (or call) by the instruction at loc.  X@loc'2: in one copy of a routine walked inside its\n"

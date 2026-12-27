@@ -273,14 +273,16 @@ Words Analyzer::words() {
         const auto& wild = sc[s].wild_values;
         if (sc[s].dead || wild.empty()) continue;
         // Whether it is known well enough what a pointer hits, and it is no loop that goes on to
-        // other cells.
+        // other cells before anything else runs.
         const auto one_place = [&](E addr) {
             const Pointer* p = pointers.get({s, addr});
             if (!p || !p->narrow) return false;
             const auto from = ar.symbols(addr);
             return std::none_of(from.begin(), from.end(), [&](E e) {
                 const Node n = ar.node(e);
-                return n.op == Op::Phi && sc[n.a].loop && sc[n.a].loop->body.contains(s);
+                if (n.op != Op::Phi || !sc[n.a].loop) return false;
+                const auto& body = sc[n.a].loop->body;
+                return body.contains(s) && std::all_of(body.begin(), body.end(), [&](ScopeId x) { return sc[x].sites.empty() && sc[x].halts.empty(); });
             });
         };
         FxSet<size_t> paired;
