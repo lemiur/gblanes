@@ -57,7 +57,7 @@ characters is cut off with `…`.
 |---|---|
 | `B@00:015E = $01 \| $02` | `B` is a symbol there: paths meet with these ASTs |
 | `[$C000] = $03 + $05 (= $08)` | the AST, and its value if that is known |
-| `[HL_in] = $00, at $C000-$C0FF` | the addresses a pointer can have; `about` is an estimate, `anywhere` means that they are not known; `in steps of 8`: only every eighth of them |
+| `[HL_in] = $00, at $C000-$C0FF` | the addresses a pointer can have; `about` is an estimate, or depends on where a table seems to end, `anywhere` means that they are not known; `in steps of 8`: only every eighth of them |
 | `(if 00:0A36 did not change it)` | what was read is only right if the store at `00:0A36`, whose address is not known, missed this cell |
 | `(if interrupt handlers restore B)` | the program waits here for a handler that restores `B` on one way out, but on another one that is a guess it does not |
 | `[$C100-$C1FF]@00:015E` | a symbol for each of these cells |
@@ -69,6 +69,7 @@ characters is cut off with `…`.
 | `[LY]@00:0150'2` | the same in one copy of a routine that is walked inside its callers |
 | `(other copies differ)` | the code has several such copies, and the line does not hold in all of them |
 | `B_irq@00:0150` | an interrupt handler that does not restore `B` may have run there |
+| `B_now@00:0150` | a call returns there, but a return with another stack pointer leads there as well, like `longjmp` in C, and then `B` can hold something else; or a task switch returns there, and `B` is that of the other task |
 | `[?:$D000]` | the cell at `$D000` in the RAM bank that is selected, where it is not known which one that is |
 | `[$C000]_powerup` | RAM nobody has written yet |
 | `A_long@00:0150` | what that instruction left in `A`; the AST is too long to repeat it, but `--export` writes it out |
@@ -125,7 +126,9 @@ Decisions worth knowing:
   does not find a contradiction soon, they count as possible.
 - Both sides of a branch are walked even if the condition is always true; the
   comment then says `always` or `never`. Code that would need conditions that cannot
-  all hold is marked `never runs`, and what it does is left out where paths meet.
+  all hold is marked `never runs`, and what it does is left out where paths meet. If a
+  guess leads there, it is only marked as `reached only through a guess`: it can be real
+  code whose callers were not found.
 - After a write through a pointer that can lead to several cells, each of them may
   have changed, also for the routines that are called next. That holds for up to
   8192 addresses, or 256 if they are an estimate. If there are more or none are known,

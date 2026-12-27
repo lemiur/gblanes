@@ -73,15 +73,17 @@ def assemble(tools, stem, source):
     return data
 
 
-def rom_source(code, labels, original):
-    """The source of a whole ROM: the code, and the original wherever there is none."""
-    size = os.path.getsize(original)
+def rom_source(code, labels, original, mirrored=False):
+    """The source of a whole ROM: the code, and the original wherever there is none. If it is
+    `mirrored`, all code is in bank 0, but runs at $4000. RGBDS does not know that, so then
+    this bank is the second one of a ROM that has no other."""
+    size = 0x4000 if mirrored else os.path.getsize(original)
     out = [f"def {name} equ ${at:04X}" for name, at in labels.items()]
     path = os.path.abspath(original).replace("\\", "/")
     at = {(bank, addr): text for bank, addr, text in code}
     for bank in range(size // 0x4000):
-        base = 0x4000 if bank else 0
-        out.append(f'section "bank {bank}", ' + (f"romx[$4000], bank[{bank}]" if bank else "rom0[$0000]"))
+        base = 0x4000 if bank or mirrored else 0
+        out.append(f'section "bank {bank}", ' + (f"romx[$4000], bank[{bank or 1}]" if base else "rom0[$0000]"))
         pos = 0
         for (_, addr), text in sorted((k, v) for k, v in at.items() if k[0] == bank):
             start = addr - base
@@ -126,11 +128,17 @@ def main():
     code, labels = read(listing)
     rom_code = sorted(x for x in code if x[0] is not None)
     ram_code = [x for x in code if x[0] is None]
-    layers = in_layers(rom_code, lambda x: x[:2], lambda x: length(x[2]))
+    place, size_of = lambda x: x[:2], lambda x: length(x[2])
+    mirrored = lambda x: x[0] == 0 and x[1] >= 0x4000
+    layers = in_layers([x for x in rom_code if not mirrored(x)], place, size_of)
+    ordinary = len(layers)
+    layers += in_layers([x for x in rom_code if mirrored(x)], place, size_of)
     want = open(original, "rb").read()
     wrong = 0
     for n, layer in enumerate(layers):
-        got = assemble(tools, f"{target}.{n}", rom_source(layer, labels, original))
+        got = assemble(tools, f"{target}.{n}", rom_source(layer, labels, original, n >= ordinary))
+        if n >= ordinary:
+            got = got[0x4000:] + want[0x4000:]
         if n == 0:
             open(target, "wb").write(got)
         for bank, addr, text in layer:
@@ -151,7 +159,7 @@ def main():
                 row = data[0x4000 + 4 * n:]
                 f.write(f"{addr:04X} {row[1:1 + row[0]].hex()} {'computed' if '<computed>' in text else 'fixed'}\n")
     same = "identical to the cartridge" if open(target, "rb").read() == want else "NOT identical"
-    print(f"{os.path.basename(listing)}: {len(rom_code)} instructions assembled ({sum(map(len, layers[1:]))} of them "
+    print(f"{os.path.basename(listing)}: {len(rom_code)} instructions assembled ({sum(map(len, layers[1:ordinary]))} of them "
           f"overlap), {wrong} differ; the rebuilt ROM is {same}; {len(ram_code)} instructions in RAM")
     sys.exit(wrong > 0)
 

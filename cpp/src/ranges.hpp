@@ -61,6 +61,10 @@ public:
     /// Some of the values are only an upper bound: a buffer was assumed to end
     /// where its kind of memory does.
     bool estimated = false;
+    /// A table of pointers was only read as far as it seems to go, so values can be missing.
+    bool cut = false;
+    /// Whether nothing else is possible.
+    bool certain() const { return !estimated && !cut; }
 
     Ranges() = default;
     explicit Ranges(uint16_t v) { add(v, v); }
@@ -134,14 +138,16 @@ public:
         }
     }
     void merge(const Ranges& o) {
-        const bool guess = estimated || o.estimated;
+        const bool guess = estimated || o.estimated, less = cut || o.cut;
         if (o.empty()) {
             estimated = guess;
+            cut = less;
             return;
         }
         if (empty()) {
             *this = o;
             estimated = guess;
+            cut = less;
             return;
         }
         const Common both = kept.mask != 0 || o.kept.mask != 0 ? common().with(o.common()) : Common{};
@@ -155,6 +161,7 @@ public:
         for (const Run& r : all) add(r.first, r.last);
         restrict_to(both);
         estimated = guess;
+        cut = less;
     }
     /// Add runs in any order; they may reach beyond 16 bits, where they wrap.
     void add_all(std::vector<std::pair<uint32_t, uint32_t>> more) {
@@ -202,7 +209,7 @@ public:
     void clip(uint16_t mask);
     /// Whether these addresses are few enough that a store to one of them counts as a
     /// store that can hit each of them. The listing says that others do not count.
-    bool few() const { return count <= (estimated ? MAX_GUESSED : MAX_REACH); }
+    bool few() const { return count <= (certain() ? MAX_REACH : MAX_GUESSED); }
     /// The areas of memory these addresses are in, one bit for each.
     uint16_t areas() const;
 
@@ -237,6 +244,7 @@ inline void Ranges::clip(uint16_t mask) {
     if ((areas() & ~mask) == 0) return;
     Ranges r;
     r.estimated = estimated;
+    r.cut = cut;
     uint32_t start = 0;
     for (size_t i = 0; i < std::size(AREA_ENDS); i++) {
         const uint32_t end = AREA_ENDS[i];

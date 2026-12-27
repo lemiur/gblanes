@@ -98,6 +98,9 @@ bool Rom::has_high_bank() const {
 }
 
 std::pair<uint8_t, uint8_t> Rom::bank_regs(uint16_t bank) const {
+    // A 0 selects bank 1. But that is decided before the bits that the ROM is too small for are
+    // cut off, so a number with only such bits selects bank 0.
+    if (bank == 0 && mbc != Mbc::Mbc5) bank = banks;
     switch (mbc) {
         case Mbc::Mbc1: return {static_cast<uint8_t>(bank & 0x1F), static_cast<uint8_t>(bank >> 5)};
         case Mbc::Mbc5: return {static_cast<uint8_t>(bank), static_cast<uint8_t>(bank >> 8)};

@@ -15,6 +15,7 @@
 #include "analysis.hpp"
 #include "ranges.hpp"
 
+#include <bitset>
 #include <deque>
 
 namespace gblanes {
@@ -121,6 +122,15 @@ private:
     /// The sets looked up for the current result.
     std::vector<std::pair<Atom, Set>>* inputs = nullptr;
     FxMap<Atom, uint32_t> growth;
+    /// An index into a table of pointers, and the values of it that are behind the end.
+    struct Index {
+        E e;
+        std::bitset<0x100> behind;
+    };
+    /// By the tree that reads from the tables.
+    FxMap<E, std::vector<Index>> tables_in;
+    /// Whether one of the sets looked up since this was last cleared is `cut`.
+    bool met_cut = false;
     /// How many symbols of each cell have a set, and of all that is on the stack of a routine.
     FxMap<Key, uint32_t> symbols_of;
     /// The areas of memory that a pointer started in.
@@ -162,6 +172,8 @@ private:
     Set value_set(Atom user, E e, const Conds& conds);
     Set compute(Atom user, E e, const Conds& conds);
     std::optional<Set> each_value(Atom user, E e);
+    std::optional<Index> table_of(E hi, E lo) const;
+    const std::vector<Index>& tables_of(E e);
     std::optional<Atom> moved_from(E e);
     std::optional<std::vector<Row>> checked(Atom user, std::span<const E> roots, const Conds& conds, bool any = false);
     std::optional<std::vector<Row>> rows(Atom user, std::span<const E> roots, const Conds& conds);

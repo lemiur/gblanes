@@ -330,6 +330,13 @@ struct Solved {
     std::set<uint16_t> bases;
     /// Distance between the entries the index can select, if known.
     uint32_t stride = 0;
+    /// Where the table starts that a row was read from, for rows whose slot was a known high
+    /// byte with an index in the low one. 0 if ways through several tables lead to it.
+    std::map<Row, uint16_t> starts;
+    void read_from(uint16_t start, const Row& row) {
+        const auto [from, fresh] = starts.emplace(row, start);
+        if (!fresh && from->second != start) from->second = 0;
+    }
 };
 
 /// Everything consulted while evaluating an AST.
@@ -362,6 +369,8 @@ struct Jump {
         uint64_t at;
     };
     std::unique_ptr<const Cached> solved;
+    /// If that did not get to its end: the values from `Values::solve`, if each is a target.
+    std::unique_ptr<const Solved> by_sets;
     /// Path-by-path evaluation ran out of steps before; do not spend as much on
     /// it again.
     bool hard = false;
@@ -371,6 +380,19 @@ struct Jump {
     size_t rest_until = 0;
     /// A return with a stack pointer that was itself loaded from somewhere.
     bool switched = false;
+    /// What the registers hold there, if it is.
+    Registers registers{};
+};
+
+/// A place behind a call that control comes to once more, without that call: `longjmp` loads
+/// a stack pointer that was noted there, and returns. The registers are those of that return
+/// then, and memory is not what it was when the call came back.
+struct Reentry {
+    /// The returns that lead there.
+    std::vector<JumpId> from;
+    /// The registers that hold the same number at all of them.
+    std::array<std::optional<uint16_t>, NREG> fixed;
+    bool operator==(const Reentry&) const = default;
 };
 
 enum class LaneKind : uint8_t { Start, Branch, Indirect, Routine, Interrupt };
@@ -407,6 +429,8 @@ struct Found {
     bool complete;
     /// And all of them are targets.
     bool all;
+    /// The same, except that nothing may limit the index.
+    bool fits;
     std::optional<std::string> problem;
 };
 
@@ -449,8 +473,12 @@ public:
     /// Cells that calls and what follows them use as the stack, now and when the
     /// pointers were last looked at.
     PMap call_stack, stack_then;
-    /// Cells that a task switch can change.
+    /// Cells that a task switch can change, and how often it turned out that there is none.
     PMap others_write;
+    uint32_t tasks_forgotten = 0;
+    /// Where control comes back to with another stack pointer, and how often that has changed.
+    FxMap<Loc, Reentry> reentries;
+    uint32_t reentries_changed = 0;
     /// Bytes that code copied into RAM, once known.
     std::map<uint16_t, uint8_t> ram_code;
     /// How often each byte of it turned out to be another one.
@@ -463,13 +491,17 @@ public:
     FxMap<Key, std::vector<uint16_t>> run_words;
     /// Addresses the program stores to RAM as a whole word.
     FxSet<uint16_t> stored_words;
-    /// Everything stored to cells whose bank matters.
-    Stores in_banks;
+    /// Everything stored to cells whose bank matters, and to those a task switch can change.
+    Stores in_banks, in_tasks;
     /// What `words` found at the start of this pass.
     Words neighbors;
     Words words();
     /// Scopes that can be reached without relying on a guess.
     FxSet<ScopeId> certain;
+    /// Scopes that never run, as far as the code was found: every way there comes from code
+    /// that is certain, and contradicts itself. `Scope::dead` is not enough for that. What
+    /// guessed code leads to can be real code whose callers were not found.
+    FxSet<ScopeId> never_run;
     /// How little each scope can be relied on, and the best of that for each place
     /// in ROM where a scope starts.
     FxMap<ScopeId, uint32_t> doubt;
@@ -516,6 +548,7 @@ public:
     bool rescan();
     bool find_tail_calls();
     bool watch_tasks();
+    bool find_reentries(const std::vector<JumpId>& switches);
     /// Like `outcome` with `Apart`, but only for the registers in `keys`. `conds`, which are
     /// about the end of the routine, are put in the same terms.
     std::optional<State> registers_after(SiteId site, FuncId g, const std::vector<Key>& keys, Conds& conds);
@@ -535,6 +568,7 @@ public:
     /// What a cell can hold besides what is known about it: what handlers and pointers store
     /// there. `when` says when it was looked at.
     std::vector<E> also_stored(Key k, uint32_t when) const;
+    std::vector<JumpId> switches_at(Loc at) const;
 
     // ----- Working out which numbers an AST can stand for (eval.cpp) -----
 
@@ -543,6 +577,7 @@ public:
     std::optional<E> table_load(E root) const;
     /// Where a table starts, if its address is a constant plus an index.
     std::optional<uint16_t> table_base(E addr) const;
+    uint16_t table_in_page(E addr) const;
 
     // ----- Text (output.cpp) -----
 
@@ -693,6 +728,7 @@ private:
     void edge(Walk& w, Ctx ctx, Loc to, EdgeKind kind, State st, Cause cond);
     std::pair<bool, Conds> under(const Walk& w, Cause cond) const;
     void read_again(Walk& w) const;
+    void enter_again(State& st, FuncId func, Ctx ctx, Loc at) const;
     Ctx leave_frames(const Walk& w, const State& st) const;
     bool is_ours(const Walk& w, Ctx ctx, Loc to) const;
     void jump(Walk& w, State st, uint16_t addr, EdgeKind kind, Cause cond);
@@ -702,7 +738,9 @@ private:
     std::optional<E> return_address(const Walk& w, const State& st);
     void tail_call(Walk& w, const State& st, const std::vector<Loc>& to, E back, Cause cond);
     void arrive(Walk& w, State st, E v, Cause cond, bool trusted);
+    std::optional<uint8_t> byte_before(Loc at, uint16_t back) const;
     bool follows_call(Loc at) const;
+    bool follows_call_of(Loc at, Loc routine) const;
     bool follows_dispatch(const Walk& w, Loc at) const;
     bool is_routine(const Walk& w, Loc to) const;
     bool by_hand(const Walk& w, const State& st, E back) const;
@@ -799,15 +837,18 @@ private:
     bool use_handlers(Handlers now);
     bool find_wram_bank();
     void find_certain();
+    void find_never_run();
     bool inline_stack_tricks();
     bool find_routine_at_38();
     static constexpr uint32_t GUESS = 0x10000;
-    FxMap<ScopeId, uint32_t> doubts() const;
+    FxMap<ScopeId, uint32_t> doubts(std::optional<Loc> without = std::nullopt) const;
+    bool code_without(Loc from, Loc to, JumpId id) const;
     std::vector<ScopeId> out_of_step(const std::vector<ScopeId>& live) const;
     std::optional<uint32_t> code_starts(Loc from, Loc to, JumpId seen_by) const;
     bool reject_bad_targets();
     void forget_runs();
     void rewalk_readers(const FxSet<Key>& cells);
+    void rewalk_before(Loc at);
     const Jump* jump_at(ScopeId s, Loc at) const;
     Proof proof_of(ScopeId s, Loc from, Loc to) const;
     bool guessed(ScopeId s, Loc from, Loc to) const { return proof_of(s, from, to) == Proof::Guess; }

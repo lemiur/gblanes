@@ -224,6 +224,9 @@ void run(const std::vector<std::string>& args) {
         if (bank_of(e) >= rom.banks) {
             throw Error{std::format("--entry: bank {:02X} does not exist in this ROM", bank_of(e))};
         }
+        if (is_banked(e) && !rom.can_map(bank_of(e))) {
+            throw Error{std::format("--entry: this cartridge cannot have bank {:02X} at $4000", bank_of(e))};
+        }
     }
     if (r.witnesses) r.options.witnesses = read_witnesses(*r.witnesses, rom);
     r.options.cgb = r.cgb.value_or((rom.cgb_flag & 0x80) != 0);

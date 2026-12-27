@@ -181,7 +181,8 @@ Functions that look at the structure of a tree expect an evaluated one, so call 
    `jp`, and `given_targets` takes what callers hand over as plain numbers. `drop_half_cleared`
    takes out what is left of an address while a loop clears it.
 4. If values are missing, `follow_pointers` asks `Values::solve`, and `finish` for the ways that
-   were left over. `add_witnessed` adds what was seen in play.
+   were left over. If that gives all values and each is code, it replaces what was found so far
+   (`by_sets`). `add_witnessed` adds what was seen in play.
 5. `reject_bad_targets` takes out what runs into an illegal opcode or is out of step with better
    code (`out_of_step`).
 
@@ -193,7 +194,9 @@ Functions that look at the structure of a tree expect an evaluated one, so call 
   the marks stay, but the list is not `complete`. `Jump::problem` has the text in parentheses.
 - **Code.** `find_certain` follows the program without guesses; `~` targets are taken. `doubts`
   counts the guesses, then the likely targets, on the best way to each scope. If two pieces of
-  code contradict each other, the one with more doubt goes.
+  code contradict each other, the one with more doubt goes. `Scope::dead` says that all ways to
+  a scope contradict themselves. Only if no guess leads there, `find_never_run` calls that
+  `never runs`.
 - **Values.** A value is certain if no symbol is left in it. So whatever may have changed a cell
   has to turn it into a symbol: interrupts (`State::arriving`, `after_interrupts`), stores through
   pointers (`blurred`, `may_be_hit`, `may_meet`), another RAM bank (`switch_bank`). A store that
@@ -211,10 +214,11 @@ Functions that look at the structure of a tree expect an evaluated one, so call 
 | `depends on …` | the symbol that is named: where does it get its value? |
 | code was found and is gone again | `rejected`, `out_of_step`, `doubts` |
 | wrong register or cell | `merge_register`, `agree`, `apply_one`, `State::load`, `State::store` |
+| a loop is given up although the pointer starts at a few known addresses | one bad start is enough: `table_of`, `lost` in `every_round` |
 | wrong or estimated address | `find_pointers`, `Values::reach`, `around_loop`, `through_loop` |
 | unknown addresses in a large game | `MAX_WORK` and `MANY_SETS` in `values.cpp`. The summary says if one was reached |
 | a list is called complete and is not | the end of `find_targets`, `keep_stored_together` |
-| `never` or `never runs`, but it happens | `under`, `Arena::possible`; is it the same reading, copy or round? |
+| `never` or `never runs`, but it happens | `under`, `Arena::possible`; is it the same reading, copy or round? Is a way there missing? |
 
 ## Build and test
 
@@ -477,17 +481,17 @@ There is no formatter. Go by the code around yours.
 
 ## Settled
 
-Do not reopen these. What is quoted are the owner's words.
+Do not reopen these. The owner has decided them.
 
-- Accuracy comes before speed: "Accuracy is more important than speed. We don't need the 2 minute
-  rule." `gblanes` has no time limit by default, and precision is not traded for speed. Only test
-  runs over many games are cut off.
+- Accuracy comes before speed, and no analysis has to be done within two minutes. `gblanes` has no
+  time limit by default, and precision is not traded for speed. Only test runs over many games
+  are cut off.
 - What a listing calls certain has to be true. If it is not known, the listing says so.
 - Every cell that qualifies gets a symbol, even if nothing reads it. Large data is kept in
   temporary files.
 - `~` targets (likely) count as code that needs no guess.
-- Commercial ROMs may be used for testing, "but keep them out of .git". Use a folder with ROMs
-  outside the repository.
+- Commercial ROMs may be used for testing, but they must never get into git. Use a folder with
+  ROMs outside the repository.
 
 ## Tried and measured
 

@@ -584,10 +584,10 @@ void compare_values(const std::map<Loc, Hit>& hits, Analyzer& a) {
             missed++;
             if (examples.size() < 24) {
                 examples.push_back(std::format("  wrong pointer at {}: was {:04X}; {} addresses from {:04X} to {:04X}{}", show_loc(l),
-                                               *gone, r.size(), r.empty() ? 0 : r.min(), r.empty() ? 0 : r.max(), r.estimated ? " estimated" : ""));
+                                               *gone, r.size(), r.empty() ? 0 : r.min(), r.empty() ? 0 : r.max(), r.certain() ? "" : " estimated"));
             }
         } else {
-            estimated += r.estimated;
+            estimated += !r.certain();
             one += r.size() == 1;
             sizes.push_back(r.size());
         }
@@ -733,8 +733,8 @@ void run(const std::vector<const char*>& args) {
     std::map<Loc, bool> known;
     for (const ScopeId s : a.live_scopes()) {
         for (const Instr& i : a.sc[s].instrs) {
-            bool& dead = known.try_emplace(i.loc, true).first->second;
-            dead = dead && a.sc[s].dead;
+            bool& never = known.try_emplace(i.loc, true).first->second;
+            never = never && a.never_run.contains(s);
         }
     }
     // Instructions that start inside another one: at most one of them is real.

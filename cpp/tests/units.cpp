@@ -547,10 +547,43 @@ void hash_map_order_is_fixed() {
     check(keys(cells) == large, "cells: " + keys(cells));
 }
 
+/// Which banks can be at $4000, going by the rules for each controller.
+void banks_are_those_of_the_controller() {
+    const auto cartridge = [](uint8_t type, size_t banks) {
+        std::vector<uint8_t> image(banks * 0x4000);
+        image[0x147] = type;
+        return Rom(std::move(image));
+    };
+    constexpr uint8_t NONE = 0x00, MBC1 = 0x01, MBC2 = 0x05, MBC3 = 0x11, MBC5 = 0x19;
+    for (const uint8_t type : {NONE, MBC1, MBC2, MBC3, MBC5}) {
+        const size_t most = type == NONE ? 2 : type == MBC2 ? 16 : type == MBC5 ? 512 : 128;
+        for (size_t banks = 2; banks <= most; banks *= 2) {
+            const Rom rom = cartridge(type, banks);
+            std::vector<bool> selected(banks);
+            for (uint32_t regs = 0; regs < 0x10000; regs++) selected[rom.effective_bank(static_cast<uint16_t>(regs))] = true;
+            for (uint16_t b = 0; b < banks; b++) {
+                const std::string which = std::format("{}, bank {} of {}", name_of(rom.mbc), b, banks);
+                check(rom.can_map(b) == selected[b], which + ": can_map is wrong");
+                const auto [lo, hi] = rom.bank_regs(b);
+                check(!selected[b] || rom.effective_bank(lo, hi) == b, which + ": its registers select another one");
+            }
+            // A 0 counts as 1 before the upper bits are cut off.
+            const size_t numbers = type == MBC1 ? 32 : type == MBC2 ? 16 : 128;
+            const bool zero = type == MBC5 || (type != NONE && banks < numbers);
+            check(rom.can_map(0) == zero, std::format("{}, {} banks: bank 0", name_of(rom.mbc), banks));
+        }
+    }
+    const Rom large = cartridge(MBC1, 128);
+    constexpr uint16_t SKIPPED[] = {0x20, 0x40, 0x60};
+    for (const uint16_t b : SKIPPED) check(!large.can_map(b), "MBC1 selects the next bank instead");
+    check(!large.can_map(128), "there is no such bank");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     return run_tests({{"coarse_sets_keep_their_steps", coarse_sets_keep_their_steps},
+                      {"banks_are_those_of_the_controller", banks_are_those_of_the_controller},
                       {"the_solver_agrees_with_trying", the_solver_agrees_with_trying},
                       {"simplification_keeps_values", simplification_keeps_values},
                       {"values_are_tried", values_are_tried},

@@ -771,6 +771,7 @@ bool Analyzer::walk_patched(Walk& w, State& st) {
         case Flow::Call: {
             auto after = call_to(w, std::move(st), operand, next, std::nullopt);
             if (!after) return false;
+            enter_again(*after, w.f, w.ctx, next);
             w.after_call.emplace_back(n, *after);
             st = std::move(*after);
             break;
@@ -817,6 +818,7 @@ bool Analyzer::step(Walk& w, State& st, const Instr& i) {
         case Flow::Call: {
             auto after = call(w, std::move(st), flow.to, next, std::nullopt);
             if (!after) return false;
+            enter_again(*after, w.f, w.ctx, next);
             w.after_call.emplace_back(w.instrs.size() - 1, *after);
             st = std::move(*after);
             w.at = next;
@@ -872,6 +874,7 @@ ScopeId Analyzer::scope_at(Walk& w, Ctx ctx, Loc at, EdgeKind kind, Cause cond) 
 /// Record an edge out of the scope being walked. `cond` is what has to hold for
 /// control to take it.
 void Analyzer::edge(Walk& w, Ctx ctx, Loc to, EdgeKind kind, State st, Cause cond) {
+    enter_again(st, w.f, ctx, to);
     const ScopeId target = to == EXIT ? f[w.f].exit : scope_at(w, ctx, to, kind, cond);
     auto [dead, conds] = under(w, cond);
     w.edges.push_back({target, kind, w.at, std::move(st), std::move(conds), dead});
@@ -887,6 +890,52 @@ void Analyzer::read_again(Walk& w) const {
         const auto needs = ar.symbols(c.first);
         return std::any_of(needs.begin(), needs.end(), [&](E s) { return ar.node(s).op == Op::Long; });
     });
+}
+
+/// If control can come to `at` with another stack pointer as well, forget what does not hold
+/// then. Nothing in this routine leads there, so no edge says so. Only the stack pointer is as
+/// it was, or the routine could not go on.
+void Analyzer::enter_again(State& st, FuncId func, Ctx ctx, Loc at) const {
+    const Reentry* again = reentries.get(at);
+    if (!again) return;
+    const uint32_t when = ar.in_copy(at, ctx);
+    bool other_ram = false;
+    for (Key r = 0; r < NREG; r++) {
+        if (r == reg::SP || (is_banked(at) && (r == reg::BANK_LO || r == reg::BANK_HI))) continue;
+        const E v = ar.eval(st.r[r]);
+        const Node n = ar.node(v);
+        const bool known = n.op == Op::Vol && n.b == r && n.c == when;
+        if (known || (again->fixed[r] && ar.as_const(v) == again->fixed[r])) continue;
+        st.r[r] = ar.eval(ar.sym(Op::Vol, v, r, when));
+        other_ram |= r == reg::RAM_BANK || r == reg::BANK_MODE;
+    }
+    if (other_ram) st.switch_bank(ar, leads, 0xA000, [](Key) {});
+    if (opt.cgb && others_write.contains(mem_key(0, 0xFF70))) st.switch_bank(ar, leads, 0xD000, [](Key) {});
+    st.blur(leads, others_write);
+    // The routine has gone on in the meantime, so what is behind pointers and what it keeps on
+    // the stack can be different, too. Only return addresses are still there.
+    std::vector<Key> loose_cells, own;
+    st.mem.upper().each([&](Key k, int size, Content) {
+        for (Key n = 0; n < Key{1} << size; n++) (is_loose(ar, k + n) ? loose_cells : own).push_back(k + n);
+    });
+    for (const Key k : loose_cells) lose(st, k);
+    const auto returns = [&](Key k) {
+        const auto [base, off] = ar.base_offset(k & ~SYM);
+        for (Ctx c = ctx; c != 0; c = frames[c].parent) {
+            const E* slot = f[func].slots.get(c);
+            if (!slot) continue;
+            const auto [at_base, at_off] = ar.base_offset(*slot);
+            if (base == at_base && static_cast<uint16_t>(off - at_off) < 2) return true;
+        }
+        const auto needs = ar.symbols(ar.eval(tree_of(ar, k, *st.mem.get(k))));
+        return std::any_of(needs.begin(), needs.end(), [&](E e) {
+            const Node n = ar.node(e);
+            return n.op == Op::In && n.b == KEY_RET;
+        });
+    };
+    for (const Key k : own) {
+        if (!returns(k)) st.blurred.insert(k, {1, 0});
+    }
 }
 
 /// Whether a condition is ruled out, and the conditions including it.
@@ -1032,7 +1081,11 @@ std::optional<E> Analyzer::return_address(const Walk& w, const State& st) {
 }
 
 void Analyzer::tail_call(Walk& w, const State& st, const std::vector<Loc>& to, E back, Cause cond) {
-    if (auto after = enter(w, st, to, Back{std::nullopt, back}, cond)) {
+    // It can be a routine and also the place that a call returns to.
+    State in = st;
+    const Ctx ctx = leave_frames(w, st);
+    for (const Loc t : to) enter_again(in, w.f, ctx, t);
+    if (auto after = enter(w, in, to, Back{std::nullopt, back}, cond)) {
         arrive(w, std::move(*after), back, cond, true);
     }
 }
@@ -1076,19 +1129,29 @@ void Analyzer::arrive(Walk& w, State st, E v, Cause cond, bool trusted) {
     }
 }
 
+/// The byte of code `back` bytes before `at`, if it is known.
+std::optional<uint8_t> Analyzer::byte_before(Loc at, uint16_t back) const {
+    if (addr_of(at) < back) return std::nullopt;
+    const uint16_t a = static_cast<uint16_t>(addr_of(at) - back);
+    if (a < 0x8000) return rom->byte(loc(bank_of(at), a));
+    const auto copied = ram_code.find(a);
+    if (copied == ram_code.end()) return std::nullopt;
+    return copied->second;
+}
+
 /// Whether the instruction before `at` is a call, so that `at` is where that
 /// call returns to rather than an address pushed by hand.
 bool Analyzer::follows_call(Loc at) const {
-    const auto byte = [&](uint16_t back) -> std::optional<uint8_t> {
-        if (addr_of(at) < back) return std::nullopt;
-        const uint16_t a = static_cast<uint16_t>(addr_of(at) - back);
-        if (a < 0x8000) return rom->byte(loc(bank_of(at), a));
-        const auto copied = ram_code.find(a);
-        if (copied == ram_code.end()) return std::nullopt;
-        return copied->second;
-    };
-    const uint8_t far = byte(3).value_or(0), near = byte(1).value_or(0);
+    const uint8_t far = byte_before(at, 3).value_or(0), near = byte_before(at, 1).value_or(0);
     return far == 0xCD || far == 0xC4 || far == 0xCC || far == 0xD4 || far == 0xDC || (near & 0xC7) == 0xC7;
+}
+
+/// Whether that is a call of `routine`.
+bool Analyzer::follows_call_of(Loc at, Loc routine) const {
+    if (!follows_call(at) || (is_banked(at) && is_banked(routine) && bank_of(at) != bank_of(routine))) return false;
+    const uint8_t near = byte_before(at, 1).value_or(0);
+    const unsigned to = near << 8 | byte_before(at, 2).value_or(0);
+    return to == addr_of(routine) || ((near & 0xC7) == 0xC7 && (near & 0x38u) == addr_of(routine));
 }
 
 /// Whether the routine has a jump to a computed address right before `at`. Then
@@ -1125,12 +1188,19 @@ void Analyzer::ret(Walk& w, State st, Cause cond) {
             // if by a normal return.
             if (!ar.is_stack_addr(*base)) {
                 for (const Loc to : indirect(w, st, v, JumpKind::Ret, cond)) {
-                    // Where a call returns to is covered by the normal return.
+                    // Where a call returns to is covered by the normal return, or else by
+                    // `find_reentries`.
                     if (!follows_call(to) || planted.contains(to)) go(w, st, to, EdgeKind::Indirect, cond);
                 }
                 w.end = {End::Edges};
-                // What the other tasks do in the meantime.
+                // What the other tasks do in the meantime. What comes back is what the task that
+                // goes on next had in the registers when it came here, not what this one had.
                 st.blur(leads, others_write);
+                for (Key r = 0; r < NREG; r++) {
+                    const E held = ar.eval(st.r[r]);
+                    if (r == reg::SP || ar.as_const(held)) continue;
+                    st.r[r] = ar.eval(ar.sym(Op::Vol, held, r, ar.in_copy(w.at, w.ctx)));
+                }
             }
             const E two = ar.k(2);
             st.r[reg::SP] = ar.bin(Op::Add16, own, two);
@@ -1230,6 +1300,7 @@ std::vector<Loc> Analyzer::indirect(Walk& w, const State& st, E dest, JumpKind k
     j.kind = kind;
     const auto stack = ar.base_offset(st.r[reg::SP]).first;
     j.switched = kind == JumpKind::Ret && stack && !ar.is_stack_addr(*stack);
+    if (j.switched) j.registers = st.r;
     j.dest = dest;
     j.bank = bank;
     j.conds = under(w, cond).second;
@@ -1551,19 +1622,107 @@ std::optional<uint16_t> Analyzer::scan(SiteId site, FuncId g, Key hi) {
 /// Collect the cells that can be different after a task switch: all that anything
 /// writes. Returns whether there are new ones that matter.
 bool Analyzer::watch_tasks() {
-    std::vector<ScopeId> switches;
+    std::vector<JumpId> switches;
     for (const JumpId id : live_jumps()) {
-        if (jumps[id].switched) switches.push_back(jumps[id].scope);
+        if (jumps[id].switched) switches.push_back(id);
     }
-    if (switches.empty()) return false;
+    const bool changed = find_reentries(switches);
+    if (switches.empty()) {
+        // The only one was in code that turned out to be none. Later passes know more, so this
+        // can be taken back, but not forever.
+        if (others_write.empty() || tasks_forgotten >= 4) return changed;
+        tasks_forgotten++;
+        others_write = {};
+        return true;
+    }
     PMap now = others_write;
     for (const auto& [k, _] : stores()) {
         if (is_mem(k) && !is_sym(k) && !call_stack.contains(k)) now.insert(k, {1, 0});
     }
     now.overlay(leads.all);
-    if (now == others_write) return false;
+    if (now == others_write) return changed;
     others_write = std::move(now);
-    for (const ScopeId s : switches) rewalk(s);
+    for (const JumpId id : switches) rewalk(jumps[id].scope);
+    for (const auto& [to, _] : reentries) rewalk_before(to);
+    return true;
+}
+
+/// The returns with another stack pointer whose registers can be there at `at`: those that
+/// lead there, or the one that is there.
+std::vector<JumpId> Analyzer::switches_at(Loc at) const {
+    std::vector<JumpId> out;
+    if (const Reentry* again = reentries.get(at)) out = again->from;
+    if (const auto* here = copies.get(at)) {
+        for (const JumpId id : *here) {
+            if (jumps[id].switched && contains(sc[jumps[id].scope].jumps, id)) out.push_back(id);
+        }
+    }
+    return out;
+}
+
+/// Walk the code that hands over a state at `at` once more.
+void Analyzer::rewalk_before(Loc at) {
+    for (const ScopeId s : live_scopes()) {
+        const auto& code = sc[s].instrs;
+        const bool goes_past = std::any_of(code.begin(), code.end(), [&](const Instr& i) { return i.loc == at; });
+        const bool leads_there = std::any_of(sc[s].succ.begin(), sc[s].succ.end(), [&](const Edge& e) { return sc[e.to].loc == at; });
+        const bool calls = std::any_of(sc[s].sites.begin(), sc[s].sites.end(), [&](SiteId x) {
+            return std::any_of(sites[x].callees.begin(), sites[x].callees.end(), [&](FuncId g) { return f[g].entry == at; });
+        });
+        if (goes_past || leads_there || calls) rewalk(s);
+    }
+}
+
+/// Collect the places that returns with another stack pointer lead to although the routine
+/// that was called there is not the one that returns. Returns whether anything is new.
+bool Analyzer::find_reentries(const std::vector<JumpId>& switches) {
+    FxMap<Loc, Reentry> now;
+    const auto fixed = [&](JumpId id) {
+        std::array<std::optional<uint16_t>, NREG> out;
+        for (Key r = 0; r < NREG; r++) out[r] = ar.number(jumps[id].registers[r]);
+        return out;
+    };
+    const auto add = [&](Loc to, const std::vector<JumpId>& from, const auto& numbers) {
+        const bool first = !now.contains(to);
+        Reentry& x = now[to];
+        for (const JumpId id : from) {
+            if (!contains(x.from, id)) x.from.push_back(id);
+        }
+        for (Key r = 0; r < NREG; r++) {
+            if (first) x.fixed[r] = numbers[r];
+            else if (x.fixed[r] != numbers[r]) x.fixed[r].reset();
+        }
+    };
+    for (const JumpId id : switches) {
+        const Jump& j = jumps[id];
+        for (const auto& [to, _] : j.targets) {
+            if (follows_call(to) && !follows_call_of(to, f[j.func].entry)) add(to, {id}, fixed(id));
+        }
+    }
+    // Later passes know more, so this can shrink, but not forever.
+    if (reentries_changed >= 8) {
+        for (const auto& [to, x] : reentries) add(to, x.from, x.fixed);
+    }
+    for (auto& [_, x] : now) std::sort(x.from.begin(), x.from.end());
+    std::vector<Loc> other;
+    for (const auto& [to, x] : now) {
+        const Reentry* old = reentries.get(to);
+        if (!old || !(*old == x)) other.push_back(to);
+    }
+    for (const auto& [to, _] : reentries) {
+        if (!now.contains(to)) other.push_back(to);
+    }
+    if (other.empty()) return false;
+    reentries = std::move(now);
+    reentries_changed++;
+    for (const Loc to : other) rewalk_before(to);
+    // What was executed can have gone past such a place.
+    forget_runs();
+    for (const ScopeId s : live_scopes()) {
+        if (!sc[s].loop) continue;
+        sc[s].loop->tried.reset();
+        enqueue(s);
+    }
     return true;
 }
 
@@ -2009,6 +2168,7 @@ void Analyzer::use_fixed_loops(Walk& w) {
         if (sc[e.to].loc != best->fixed->to) continue;
         note_pointers(w, sc[w.sid].entry->mem, best->fixed->state.mem);
         e.state = best->fixed->state;
+        enter_again(e.state, w.f, sc[e.to].ctx, sc[e.to].loc);
         e.conds = best->fixed->conds;
         e.dead = false;
     }
@@ -2383,6 +2543,8 @@ std::optional<Analyzer::Ran> Analyzer::run_from(FuncId id, State st, Loc at, con
     uint32_t backs = 0, limit = 1;
     for (size_t steps = 0; steps < opt.run_cap; steps++) {
         if (stop.before && at == *stop.before && stack.empty() && steps != 0) return Ran{at, at, std::move(st), iterations};
+        // What was known before does not have to hold here.
+        if (steps != 0 && reentries.contains(at)) return std::nullopt;
         if (at == start && stack.empty()) iterations++;
         visits.insert({at, static_cast<uint32_t>(stack.size())}, {ar.readings(), trace.stores.size()});
         const auto i = fetch(st, at, &trace);
@@ -2710,6 +2872,7 @@ void Analyzer::run_passes(const std::function<void(const Analyzer&)>& progress) 
     settle();
     sweep();
     find_certain();
+    find_never_run();
 }
 
 /// Results of executing code outright may be out of date.
@@ -2927,11 +3090,16 @@ std::vector<E> Analyzer::also_stored(Key k, uint32_t when) const {
     const auto add = [&](const Volatile& from, Key x) {
         if (const auto* more = from.get(x)) out.insert(out.end(), more->begin(), more->end());
     };
+    for (const JumpId id : k < NREG ? switches_at(ar.at_of(when)) : std::vector<JumpId>{}) {
+        out.push_back(jumps[id].registers[k]);
+    }
     const std::vector<Key> all = is_mem(k) ? leads.banks.alike(k) : std::vector<Key>{k};
     // Interrupts are not always a reason.
     for (const Key x : all) {
         if (!ar.only_pointers(when)) add(vol, x);
         add(loose, x);
+        // Other code can have run since, and not only through a pointer.
+        add(in_tasks, x);
     }
     // Something else was stored in the bank that was selected then.
     if (is_mem(k) && leads.banks.switched(k)) {
@@ -2993,6 +3161,38 @@ void Analyzer::find_certain() {
     certain = std::move(seen);
 }
 
+/// Conditions that contradict each other only say something about the code behind them if
+/// all ways there are real. So leave out what any guess leads to, except through code that
+/// is certain anyway.
+void Analyzer::find_never_run() {
+    FxSet<ScopeId> behind_guess;
+    std::vector<ScopeId> todo;
+    const auto follow = [&](ScopeId s, bool only_guesses) {
+        for (const Edge& e : sc[s].succ) {
+            if (!only_guesses || guessed(s, e.from, sc[e.to].loc)) todo.push_back(e.to);
+        }
+        for (const SiteId site : sc[s].sites) {
+            for (const FuncId g : sites[site].callees) {
+                if (!only_guesses || guessed(s, sites[site].loc, f[g].entry)) todo.push_back(f[g].first());
+            }
+        }
+    };
+    for (const Func& x : f) {
+        if (x.guess) todo.push_back(x.first());
+    }
+    const auto live = live_scopes();
+    for (const ScopeId s : live) follow(s, true);
+    while (!todo.empty()) {
+        const ScopeId s = todo.back();
+        todo.pop_back();
+        if (!certain.contains(s) && behind_guess.insert(s)) follow(s, false);
+    }
+    never_run = {};
+    for (const ScopeId s : live) {
+        if (sc[s].dead && !behind_guess.contains(s)) never_run.insert(s);
+    }
+}
+
 /// Routines that use their own return address only make sense together with their
 /// callers. Do not believe that of code that is only a guess.
 bool Analyzer::inline_stack_tricks() {
@@ -3032,7 +3232,8 @@ bool Analyzer::find_routine_at_38() {
 
 /// How far each scope is from what is certain: the fewest guesses on the way there
 /// count first (from `GUESS` on), then the fewest targets that are only likely.
-FxMap<ScopeId, uint32_t> Analyzer::doubts() const {
+/// If `without` is set, the targets of the jump there do not count.
+FxMap<ScopeId, uint32_t> Analyzer::doubts(std::optional<Loc> without) const {
     FxMap<ScopeId, uint32_t> out;
     std::map<uint32_t, std::vector<ScopeId>> todo;
     // Interrupts that depend on a guess are worth less than any other code.
@@ -3052,6 +3253,7 @@ FxMap<ScopeId, uint32_t> Analyzer::doubts() const {
         if (!x.entry || x.loc == EXIT || out.contains(s)) continue;
         out.insert(s, n);
         const auto follow = [&](Loc from, ScopeId to, Loc at) {
+            if (from == without) return;
             const Proof p = proof_of(s, from, at);
             const uint32_t next = n + (p == Proof::Guess ? GUESS : p == Proof::Likely && n % GUESS + 1 < GUESS ? 1 : 0);
             if (!out.contains(to)) todo[next].push_back(to);
@@ -3220,6 +3422,20 @@ std::optional<uint32_t> Analyzer::code_starts(Loc from, Loc to, JumpId seen_by) 
     return best;
 }
 
+/// Whether code starts somewhere from `from` to `to` that is there without any target of this
+/// jump, and that can be relied on at least as much as the jump.
+bool Analyzer::code_without(Loc from, Loc to, JumpId id) const {
+    const auto known = doubts(jumps[id].loc);
+    const uint32_t* mine = known.get(jumps[id].scope);
+    if (!mine || *mine >= GUESS) return false;
+    const auto live = live_scopes();
+    return std::any_of(live.begin(), live.end(), [&](ScopeId s) {
+        if (sc[s].loc < from || sc[s].loc > to || sc[s].dead) return false;
+        const uint32_t* d = known.get(s);
+        return d && *d <= *mine;
+    });
+}
+
 /// Evaluate every computed address in the scope that uses it. Returns whether the
 /// code around any of them has to be walked again.
 bool Analyzer::find_pointers(Values& v) {
@@ -3262,7 +3478,7 @@ bool Analyzer::find_pointers(Values& v) {
                     }
                 }
                 std::optional<uint16_t> only;
-                if (now.size() == 1 && !now.estimated) only = now.min();
+                if (now.size() == 1 && now.certain()) only = now.min();
                 // A program that overwrote its own return addresses would not get
                 // far, so what only might point to the stack does not.
                 PMap others = cells;
@@ -3370,7 +3586,8 @@ bool Analyzer::follow_pointers() {
     for (const JumpId id : live_jumps()) {
         if (out_of_time()) return true;
         {
-            const Jump& j = jumps[id];
+            Jump& j = jumps[id];
+            j.by_sets.reset();
             if (!j.solved) continue;
             const Solved& r = j.solved->result;
             if (!r.truncated && r.stuck.empty() && !j.targets.empty()) continue;
@@ -3381,6 +3598,8 @@ bool Analyzer::follow_pointers() {
         }
         keep_stored_together(id, solved);
         if (solved.rows.empty()) {
+            // The list can be from an earlier pass that knew less.
+            jumps[id].complete = false;
             // The other stack can be anywhere, but what a program puts on a stack
             // for a new task is no secret.
             if (!jumps[id].switched || !opt.guess || !certain.contains(jumps[id].scope)) continue;
@@ -3395,11 +3614,21 @@ bool Analyzer::follow_pointers() {
         Found found = find_targets(id, solved);
         Jump& j = jumps[id];
         const size_t n = j.targets.size();
+        // A search along the paths that did not get to its end can have found values that the
+        // address never has: a loop that looks for the end of a text could stop anywhere.
+        size_t gone = 0;
+        if (found.fits && j.solved->result.truncated) {
+            j.by_sets = std::make_unique<const Solved>(solved);
+            if (j.revised < 6) {
+                gone = std::erase_if(j.targets, [&](const auto& t) { return !found.targets.contains(t.first); });
+                if (gone > 0) j.revised++;
+            }
+        }
         j.targets.insert(found.targets.begin(), found.targets.end());
         if (!solved.truncated) j.problem = std::move(found.problem);
         j.complete = found.all;
         add_witnessed(j);
-        if (j.targets.size() > n) {
+        if (gone > 0 || j.targets.size() > n) {
             changed = true;
             rewalk(j.scope);
         }
@@ -3718,7 +3947,8 @@ bool Analyzer::resolve_jumps() {
             cached = std::make_unique<const Jump::Cached>(Jump::Cached{
                 dest, bank, jumps[id].conds, std::move(result), std::exchange(deps, {}), walks});
         }
-        Found found = find_targets(id, cached->result);
+        const bool by_sets = cached->result.truncated && jumps[id].by_sets;
+        Found found = find_targets(id, by_sets ? *jumps[id].by_sets : cached->result);
         Jump& j = jumps[id];
         j.solved = std::move(cached);
         j.problem = std::move(found.problem);

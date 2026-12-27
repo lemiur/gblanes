@@ -229,6 +229,7 @@ Set Values::get(Atom x, Atom user) {
     users[x].insert(user);
     if (const Set* s = sets.get(x)) {
         if (inputs) inputs->emplace_back(x, *s);
+        met_cut = met_cut || (*s)->cut;
         return *s;
     }
     const Set none = Set::make({});
@@ -887,6 +888,7 @@ std::optional<Ranges> Values::around_loop(Atom x, E e, const std::vector<Def>& a
         out.restrict_to({mask, static_cast<uint16_t>(from.bits & mask)});
     }
     out.estimated = start.estimated;
+    out.cut = start.cut;
     return out;
 }
 
@@ -916,6 +918,7 @@ std::optional<Ranges> Values::through_loop(Atom x, E e) {
             for (const auto& [y, _] : known->from) users[y].insert(x);
             if (inputs) inputs->insert(inputs->end(), known->from.begin(), known->from.end());
             pending = pending || known->pending;
+            met_cut = met_cut || (known->value && known->value->cut);
             return known->value;
         }
     }
@@ -923,7 +926,10 @@ std::optional<Ranges> Values::through_loop(Atom x, E e) {
     auto* const outer = std::exchange(inputs, &now.from);
     const bool before = std::exchange(pending, false);
     bool too_long = false;
+    const bool met = std::exchange(met_cut, false);
     now.value = every_round(x, e, *h, too_long);
+    if (now.value) now.value->cut = met_cut;
+    met_cut = met_cut || met;
     if (const Rounds* known = gone_through.get(e)) now.too_long = known->too_long;
     now.too_long += too_long;
     now.pending = pending;
@@ -1265,6 +1271,7 @@ void Values::spread() {
             if (x.tag != Atom::Question) set(x, everything(bits));
             continue;
         }
+        met_cut = false;
         std::vector<Def> all;
         switch (x.tag) {
             case Atom::Pointer: all.push_back({pointers[x.v].addr, pointers[x.v].conds}); break;
@@ -1357,6 +1364,7 @@ void Values::spread() {
             sum.clip(mine);
         }
         // Sets only grow.
+        sum.cut = sum.cut || met_cut;
         sum.merge(*before);
         if (grown > MAX_GROWTH && !(sum == *before) && sum.size() > 8) {
             if (bits <= 8) {
@@ -1413,12 +1421,20 @@ Set Values::value_set(Atom user, E e, const Conds& conds) {
             work += known->from.size();
             for (const auto& [x, _] : known->from) users[x].insert(user);
             if (inputs) inputs->insert(inputs->end(), known->from.begin(), known->from.end());
+            met_cut = met_cut || known->value->cut;
             return known->value;
         }
     }
     std::vector<std::pair<Atom, Set>> from;
     auto* const outer = std::exchange(inputs, &from);
+    const bool met = std::exchange(met_cut, false);
     Set value = compute(user, e, conds);
+    if (met_cut && !value->cut) {
+        Ranges now = *value;
+        now.cut = true;
+        value = Set::make(std::move(now));
+    }
+    met_cut = met_cut || met;
     inputs = outer;
     if (from.size() > 8) {
         // The parts of a tree often depend on the same things.
@@ -1452,6 +1468,74 @@ Set Values::compute(Atom user, E e, const Conds& conds) {
     }
     if (const auto all = each_value(user, e)) return *all;
     return combine(user, e, {});
+}
+
+/// The index of the table of pointers that `hi` and `lo` are read from, if they are the two
+/// bytes of an entry and the table starts at a fixed address in ROM. What a table points to
+/// comes behind it, so the table is over at the latest where the first of that starts. Often
+/// nothing in the program limits the index, and what would be read there leads anywhere.
+/// Nothing if the table seems to go on for as long as the index can.
+std::optional<Values::Index> Values::table_of(E hi, E lo) const {
+    const Node h = ar.node(hi), l = ar.node(lo);
+    if (h.op != Op::Load || l.op != Op::Load || h.b != l.b || ar.weight(l.a) > MAX_PIECE || !ar.follows(l.a, h.a)) return std::nullopt;
+    const auto unknowns = atoms(std::span(&l.a, 1));
+    if (unknowns.size() != 1 || unknowns[0].pair || ar.bits(unknowns[0].e) > 8) return std::nullopt;
+    Index out{unknowns[0].e, {}};
+    const auto slot = [&](unsigned v) {
+        const Pin env[] = {{out.e, static_cast<uint16_t>(v)}};
+        return ar.eval_env(l.a, env);
+    };
+    // Each entry is two bytes, and the index counts them.
+    const auto start = slot(0);
+    if (!start || *start >= 0x8000) return std::nullopt;
+    const auto regs = in_switchable(*start) ? ar.as_const(ar.eval(l.b)) : std::optional(uint16_t{0});
+    if (!regs) return std::nullopt;
+    const Loc first = loc(in_switchable(*start) ? a.rom->effective_bank(*regs) : uint16_t{0}, *start);
+    const unsigned count = 1u << ar.bits(out.e);
+    for (unsigned v = 1; v < count; v++) {
+        const auto at = slot(v);
+        if (!at || (*at != *start + 2 * v && *at != *start + (2 * v & 0xFF))) return std::nullopt;
+    }
+    const uint32_t area = in_switchable(*start) ? 0x8000 : 0x4000;
+    uint32_t end = std::min<uint32_t>(*start + 2 * count, area);
+    for (uint32_t at = *start; at + 1 < end; at += 2) {
+        const Loc here = first + (at - *start);
+        const uint16_t to = static_cast<uint16_t>(a.rom->byte(here) | a.rom->byte(here + 1) << 8);
+        // Not in use.
+        if (to == 0 || to == 0xFFFF) continue;
+        // These are other numbers, or what they point to is elsewhere.
+        if (to < at + 2 || to >= area) return std::nullopt;
+        end = std::min<uint32_t>(end, to);
+    }
+    // One entry is no table.
+    if (end < *start + 4u) return std::nullopt;
+    for (unsigned v = 0; v < count; v++) {
+        if (*slot(v) + 1u >= end) out.behind.set(v);
+    }
+    return out.behind.any() ? std::optional(out) : std::nullopt;
+}
+
+/// All of these in a tree.
+const std::vector<Values::Index>& Values::tables_of(E e) {
+    if (const auto* known = tables_in.get(e)) return *known;
+    std::vector<Index> out;
+    FxSet<E> seen;
+    std::vector<E> todo{e};
+    while (!todo.empty()) {
+        const E x = todo.back();
+        todo.pop_back();
+        if (!seen.insert(x)) continue;
+        const Node n = ar.node(x);
+        if (n.op == Op::Concat) {
+            if (const auto index = table_of(n.a, n.b)) out.push_back(*index);
+        }
+        const int count = arity(n.op);
+        if (count >= 1) todo.push_back(n.a);
+        if (count >= 2) todo.push_back(n.b);
+        if (count >= 3) todo.push_back(n.c);
+    }
+    tables_in.insert(e, std::move(out));
+    return *tables_in.get(e);
 }
 
 /// Values of a tree for every combination of what it depends on. Unlike set
@@ -1604,6 +1688,21 @@ std::optional<std::vector<Row>> Values::rows(Atom user, std::span<const E> roots
                                        [&](const Unknown& x) { return pinned(x.e) && (!x.pair || pinned(x.low)); });
         if (known) conds.push_back(c);
     }
+    // What is behind the end of a table is no entry of it.
+    std::vector<std::pair<size_t, std::bitset<0x100>>> behind;
+    for (const E e : roots) {
+        for (const Index& index : tables_of(e)) {
+            // Where its number is in `env`: a pair has two there.
+            size_t at = 0;
+            for (const Unknown& y : unknowns) {
+                if (y.e == index.e && !y.pair) {
+                    behind.emplace_back(at, index.behind);
+                    break;
+                }
+                at += y.pair ? 2 : 1;
+            }
+        }
+    }
     std::vector<Row> out;
     std::vector<Pin> env;
     for (size_t n = 0; n < product; n++) {
@@ -1626,6 +1725,11 @@ std::optional<std::vector<Row>> Values::rows(Atom user, std::span<const E> roots
             return v && (*v == 1) != c.second;
         });
         if (ruled_out) continue;
+        const bool too_far = std::any_of(behind.begin(), behind.end(), [&](const auto& b) { return b.second.test(env[b.first].second); });
+        if (too_far) {
+            met_cut = true;
+            continue;
+        }
         Row row{};
         bool direct = true;
         for (size_t i = 0; i < roots.size(); i++) {
@@ -1902,10 +2006,11 @@ Solved Values::solve(JumpId id, E dest, E bank, const Conds& conds, std::optiona
         spread();
         if (steps == before) break;
     }
+    met_cut = false;
     if (const auto found = rows(user, roots, conds)) {
         std::set<uint16_t> slots;
         for (const Row& r : *found) slots.insert(r[2]);
-        const bool unlimited = slots.size() > 64;
+        const bool unlimited = slots.size() > 64 || met_cut;
         for (const Row& r : *found) out.rows.insert_or_assign(r, unlimited);
         return out;
     }
@@ -1914,7 +2019,7 @@ Solved Values::solve(JumpId id, E dest, E bank, const Conds& conds, std::optiona
     if (const auto found = table ? checked(user, roots, conds, true) : std::nullopt) {
         std::set<uint16_t> slots;
         for (const Row& r : *found) slots.insert(r[2]);
-        for (const Row& r : *found) out.rows.insert_or_assign(r, slots.size() > 64);
+        for (const Row& r : *found) out.rows.insert_or_assign(r, slots.size() > 64 || met_cut);
         if (!out.rows.empty()) return out;
     }
     const Set to = value_set(user, dest, conds);
@@ -1924,7 +2029,7 @@ Solved Values::solve(JumpId id, E dest, E bank, const Conds& conds, std::optiona
         return out;
     }
     for (const uint16_t d : to->list()) {
-        for (const uint16_t b : in->list()) out.rows.insert_or_assign(Row{d, b, 0}, false);
+        for (const uint16_t b : in->list()) out.rows.insert_or_assign(Row{d, b, 0}, to->cut || in->cut);
     }
     return out;
 }

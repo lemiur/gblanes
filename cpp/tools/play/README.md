@@ -4,7 +4,8 @@ This checks a listing in two steps, against things that `gblanes` had no part in
 
 1. `rebuild.py` assembles the text of the listing with
    [RGBDS](https://rgbds.gbdev.io) and compares the ROM with the cartridge. Only
-   bytes that the listing does not show as code come from the original.
+   bytes that the listing does not show as code come from the original. Code of
+   bank 0 that runs at `$4000` is assembled apart from the rest.
 2. `play` runs the rebuilt ROM in [SameBoy](https://github.com/LIJI32/SameBoy) with
    random buttons. For every instruction it compares what the listing says with what
    happens: new values, the addresses a pointer uses, when a branch is taken, where

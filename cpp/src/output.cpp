@@ -248,7 +248,7 @@ std::string Analyzer::symbol_name(const Node& n, const std::string& key, FuncId 
             return key + "_after@" + show_loc(s.loc) + (s.step > 0 ? "#" + std::to_string(s.step + 1) : "");
         }
         case Op::Vol:
-            if (n.b < NREG) return key + "_irq@" + ar.show_when(n.c);
+            if (n.b < NREG && switches_at(ar.at_of(n.c)).empty()) return key + "_irq@" + ar.show_when(n.c);
             return key + (ar.at_of(n.c) == SOMEWHERE ? "_now" : "_now@" + ar.show_when(n.c));
         case Op::Long: return key + "_long@" + show_loc(n.a);
         case Op::Init: return key + "_powerup";
@@ -484,10 +484,17 @@ Report::Report(Analyzer& analyzer) : a(analyzer), live(analyzer.live_scopes()), 
             loops.push_back({id, header, body, iterations});
         }
     }
-    for (const ScopeId s : live) {
-        const auto& instrs = a.sc[s].instrs;
-        if (a.sc[s].dead) continue;
-        for (uint32_t n = 0; n < instrs.size(); n++) places.emplace_back(instrs[n].loc, s, n);
+    // Copies on ways that contradict themselves only count where there are no others.
+    FxSet<Loc> possible;
+    for (const bool dead : {false, true}) {
+        for (const ScopeId s : live) {
+            const auto& instrs = a.sc[s].instrs;
+            if (a.sc[s].dead != dead || a.never_run.contains(s)) continue;
+            for (uint32_t n = 0; n < instrs.size(); n++) {
+                if (!dead) possible.insert(instrs[n].loc);
+                if (!dead || !possible.contains(instrs[n].loc)) places.emplace_back(instrs[n].loc, s, n);
+            }
+        }
     }
     std::sort(places.begin(), places.end());
     find_assumptions();
@@ -615,7 +622,7 @@ Report::Code Report::code() const {
     std::vector<ScopeId> order = live;
     const auto rank = [&](ScopeId s) {
         const Scope& sc = a.sc[s];
-        return std::tuple(sc.dead, sc.ctx != 0, sc.func, s);
+        return std::tuple(a.never_run.contains(s), sc.dead, sc.ctx != 0, sc.func, s);
     };
     std::sort(order.begin(), order.end(), [&](ScopeId x, ScopeId y) { return rank(x) < rank(y); });
     Code code;
@@ -781,15 +788,24 @@ void Report::scope_header(std::string& out, ScopeId s, Loc l, std::optional<Func
         if (!a.sc[p].instrs.empty()) from.insert(show_loc(a.sc[p].instrs.back().loc));
     }
     if (!from.empty()) out += ", from " + join(from, " ", [](const std::string& x) { return x; });
-    if (const size_t all = copies_of(l).size(); all > 1 && !sc.dead) put(out, ", one of {} copies", all);
-    if (!sc.dead && !a.certain.contains(s)) out += ", reached only through a guess";
-    if (sc.dead) out += ", never runs: the conditions on the way here cannot all hold";
+    if (const size_t all = copies_of(l).size(); all > 1 && !a.never_run.contains(s)) put(out, ", one of {} copies", all);
+    if (a.never_run.contains(s)) {
+        out += ", never runs: the conditions on the way here cannot all hold";
+    } else if (!a.certain.contains(s)) {
+        out += ", reached only through a guess";
+    }
     for (const LoopInfo& lp : loops) {
         if (lp.header != s) continue;
         out += lp.iterations ? std::format(", loop: runs {} times", *lp.iterations) : ", loop";
     }
     out += '\n';
     if (!first || l != sc.loc) return;
+    if (const Reentry* again = a.reentries.get(l)) {
+        std::set<std::string> by;
+        for (const JumpId id : again->from) by.insert(show_loc(a.jumps[id].loc));
+        out += "    ; returns with another stack pointer lead here as well: " +
+               join(by, " ", [](const std::string& x) { return x; }) + '\n';
+    }
     std::vector<E> syms;
     if (const auto* known = merged.get(s)) syms = *known;
     for (const E e : first_few(syms, 12)) put(out, "    ; {} = {}\n", a.show(e, sc.func), values(e, sc.func, 5));
@@ -1042,7 +1058,7 @@ static std::string register_names(uint32_t registers, bool flags = false) {
 /// The addresses a pointer can have, at most `max` runs of them.
 std::string Report::lead_text(const Lead& lead, size_t max) const {
     const auto& all = lead.reach.runs();
-    std::string s = lead.reach.estimated ? "about " : "";
+    std::string s = lead.reach.certain() ? "" : "about ";
     s += join(first_few(all, max), " ", [](const auto& r) {
         return r.first == r.last ? std::format("${:04X}", r.first) : std::format("${:04X}-${:04X}", r.first, r.last);
     });
@@ -1070,7 +1086,7 @@ std::vector<std::string> Report::claims(ScopeId s, size_t n) const {
 /// If the listing shows one copy of an instruction, does it hold for the others too?
 bool Report::copies_differ(ScopeId s, size_t n) const {
     const auto all = copies_of(a.sc[s].instrs[n].loc);
-    if (a.sc[s].dead || all.size() < 2) return false;
+    if (a.never_run.contains(s) || all.size() < 2) return false;
     // The same symbol, only in another copy, says the same.
     const auto said = [&](ScopeId x, size_t i) {
         std::vector<std::string> texts = claims(x, i);
@@ -1211,7 +1227,7 @@ void Report::graph(std::ostream& to) const {
     for (const ScopeId s : live) {
         const Scope& sc = a.sc[s];
         next();
-        put(o, "{{\"id\":{},\"start\":{},\"routine\":{},\"possible\":{},\"symbols\":[", s, place(sc.loc), sc.func, !sc.dead);
+        put(o, "{{\"id\":{},\"start\":{},\"routine\":{},\"possible\":{},\"symbols\":[", s, place(sc.loc), sc.func, !a.never_run.contains(s));
         std::vector<std::pair<std::string, const State*>> from;
         for (const ScopeId p : sc.parents) {
             for (const Edge& e : a.sc[p].succ) {
@@ -1384,7 +1400,7 @@ void Report::json(std::ostream& to) const {
             "{{\"id\":{},\"start\":{},\"end\":{},\"routine\":{},\"lane\":{},\"inlined_at\":{},\"possible\":{},"
             "\"guess\":{},\"parents\":{},\"conditions\":{},",
             s, place(sc.loc), sc.instrs.empty() ? "null" : place(sc.instrs.back().loc), sc.func, sc.lane,
-            list(chain, place), !sc.dead, !a.certain.contains(s), list(sc.parents, number),
+            list(chain, place), !a.never_run.contains(s), !a.certain.contains(s), list(sc.parents, number),
             list(sc.conds, [&](const auto& c) { return quote(cond(c, sc.func)); }));
         o += "\"symbols\":{";
         bool any = false;
@@ -1468,7 +1484,7 @@ void Report::json(std::ostream& to) const {
                 return r.first == r.last ? std::format("\"${:04X}\"", r.first)
                                          : std::format("\"${:04X}-${:04X}\"", r.first, r.last);
             }),
-            lead.reach.estimated, lead.unknown);
+            !lead.reach.certain(), lead.unknown);
     });
     o += ",\n";
 
@@ -1596,7 +1612,7 @@ std::string Report::summary() const {
 
     size_t one = 0, several = 0, estimated = 0, unknown = 0;
     for (const auto& [_, lead] : leads) {
-        (lead.unknown ? unknown : lead.reach.estimated ? estimated : lead.reach.size() == 1 ? one : several)++;
+        (lead.unknown ? unknown : !lead.reach.certain() ? estimated : lead.reach.size() == 1 ? one : several)++;
     }
     put(o, "{} instructions use a computed address: {} always the same one, {} one of several, {} estimated, {} unknown\n",
         leads.size(), one, several, estimated, unknown);

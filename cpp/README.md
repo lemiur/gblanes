@@ -52,16 +52,25 @@ then this one has gone its own way. The Rust version
   targets of a jump, keeps what is behind a pointer when the RAM bank changes, and takes a
   cell for unchanged after `di` although a handler may have changed it before;
 - expects hardware registers to give back what was written (`tests/roms/readback.asm`);
+- takes what a call leaves behind for certain although other code returns to the same place
+  with something else (`comeback`), and the registers of one task for those of the other
+  (`twotasks`);
+- goes on in bank 1 after one instruction where a small cartridge has bank 0 at `$4000`
+  (`bankzero`);
 - can miss code without saying so. It takes code that calls a routine with a table behind the
   call for data, if the table is none that could be code (`nested`). It loses the address that
   a routine pushed by hand before it jumped to another one that was only found later
   (`pushedback`). Of several routines that one `ret` runs in a row, only the last one stays
   (`chain`). It takes code that starts with `rst $38` for unused space (`filler`). It forgets
-  the first checks on a path with more than 24 (`manychecks`). If a table is in another bank
+  the first checks on a path with more than 24 (`manychecks`). It does not find routines whose
+  addresses are behind texts of different length (`scenes`). If a table is in another bank
   than its targets, it looks for its end in the wrong place, and then takes nonsense behind it
   for more targets (`otherbank`). It does not use rows of `jp` instructions as a table
   (`jumprow`), or read the entries that are missing between others if they are wider than an
-  address (`gaps`);
+  address (`gaps`). It does not see that a cell can be different when a call returns a second
+  time (`between`);
+- says that code never runs if all ways there contradict themselves, even if they start in
+  code that is only a guess (`guessedway`);
 - does not have the rules in the next section. It never finished `molemania`.
 
 ## Trying every value
@@ -123,6 +132,46 @@ If a single byte decides where a jump goes, the search ends once there is a targ
 of its values (`rows_of_a_byte`). If there are too many ways to follow, `Solved::rest` has those that are left. If the sets
 in `values` know nothing about the jump as a whole, `finish` asks them about each of
 these instead.
+
+A search that did not get to its end can have found values that the address never has. When it
+goes back around a loop that looks for the end of a text, it drops the test, because the byte
+that is tested is not part of the address, and then the text could end anywhere. If the sets
+know all values and each of them is code (`Found::fits`), they replace what was found on the
+paths (`Jump::by_sets`, `scenes`).
+
+A jump can take its address from a record, such as a scene with a text and a routine. The
+program finds the record through another address, so these slots are no table: there is no end
+to look for, and nothing between them to read. If all values are known and each of them is
+code, `find_targets` takes them as they are.
+
+If the program works out only the low byte of a slot, next to a known high byte, it is a table
+after all, and `Solved::starts` says where it starts. What lies behind its end is left out, and
+then the list is not certain (`behind`). After a carry the slot is in the next page.
+If the index is not known, each table that the paths bring is read to its end (`twopages`).
+The sets can lose which slot a value was read from, for example if the bank is not known. If such
+a table ends where code starts, only the values of its entries count (`secondpage`). That code
+must be there without any target of this jump (`code_without`).
+
+## Returns with another stack pointer
+
+A `ret` normally goes back to the call that came here, and what the routine leaves behind is
+its summary. If the stack pointer was loaded from memory before, it goes to wherever that
+other stack says, with the registers that it has now. `Jump::switched` marks such a return.
+Other code has run in the meantime, so every cell that anything stores to (`others_write`)
+can be different. `in_tasks` has all that is ever stored there. That holds for the whole
+program, so it is forgotten again if no such return is left, because the code around it turned
+out to be none (`notask`).
+
+`longjmp` in C returns to the place behind a call of `setjmp`, a second time. No edge leads
+there, because the place belongs to another routine, and what `setjmp` returned with is not
+true any more. `find_reentries` collects these places. `enter_again` turns what does not have
+to be the same there into symbols (`_now@`), wherever the walk gets to one of them after a
+call. `also_stored` gives them the values from both sides. The stack pointer and the return
+addresses are certain: with others the routine could not go on.
+
+A task switch returns to the task that is next. Its registers are those that the other task
+had when it switched, unless the routine restores them from the stack. So what the routine
+did not set to a number becomes a symbol at its return, and callers get what any caller had.
 
 ## Which stores count
 
@@ -205,6 +254,14 @@ the analysis needs. Only if a loop is given up the addresses are an estimate
 (`widened`). An example is the search at `00:0486` in `kirby`: the end of the table is
 only recognized if `[$D03B]` is not `$FF`, and nothing in the program rules that out.
 
+One bad start is enough for that. Programs often find a script or a text through a table of
+addresses, and nothing says how large the index can be. What would be read behind the table
+leads anywhere, also into RAM, where the end of a text is never found. So a table of pointers
+that starts at a fixed address ends where the first of the things that it points to starts, if
+all entries before that lead behind it (`Values::table_of`). This is no proof. A set that
+depends on it is marked (`Ranges::cut`): the listing says `at about`, and targets are likely at
+most. Loops and jumps can still work with it, because its values are not just a range.
+
 ## How the analysis comes to an end
 
 Each pass can find new code, and new code can change what is known. The analysis is
@@ -229,7 +286,8 @@ going: they lead to more false code, with more jumps in it. These rules prevent 
   change; then an address that was unknown for just one pass could stay unknown
   (49 of them in `X`).
 - What handlers change, and what they reach through pointers, can shrink as well, but only
-  a few times (`use_handlers`).
+  a few times (`use_handlers`). So can the places that returns with another stack pointer
+  lead to (`find_reentries`), and whether there are any such returns (`watch_tasks`).
 - What code in RAM is decides which stores there are, and those what the code is. A byte of
   it that has changed 12 times stays as it is, and the summary says so (`settle_ram_code`).
 - Symbols that only pass on one value among themselves are replaced by that value

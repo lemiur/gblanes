@@ -63,6 +63,8 @@ struct Analyzer::Alternative {
         }
     }
     std::vector<Frame> frames{Frame{}};
+    /// The table that the slot is in, or 0: see `Solved::starts`.
+    uint16_t start = 0;
 
     std::span<E> trees() { return std::span(slots).first(count); }
     std::span<const E> trees() const { return std::span(slots).first(count); }
@@ -78,8 +80,10 @@ Stores Analyzer::stores() {
     }
     for (auto& [_, vals] : out) sort_unique(vals);
     in_banks.clear();
+    in_tasks.clear();
     for (const auto& [k, vals] : out) {
         if (leads.banks.switched(k)) in_banks.insert(k, vals);
+        if (others_write.contains(k)) in_tasks.insert(k, vals);
     }
     return out;
 }
@@ -127,10 +131,11 @@ Words Analyzer::words() {
 size_t Analyzer::uses_of(Key k, const Stores& all) const {
     size_t n = 0;
     for (const Key x : is_mem(k) ? leads.banks.alike(k) : std::vector<Key>{k}) {
-        for (const auto* m : {&all, &std::as_const(vol), &std::as_const(loose)}) {
+        for (const auto* m : {&all, &std::as_const(vol), &std::as_const(loose), &std::as_const(in_tasks)}) {
             if (const auto* v = m->get(x)) n += v->size();
         }
     }
+    for (const auto& [_, again] : reentries) n += k < NREG ? again.from.size() : 0;
     return n;
 }
 
@@ -585,6 +590,9 @@ std::optional<std::vector<Analyzer::Alternative>> Analyzer::expand(const Alterna
         }
         case Op::Vol: {
             used_cell(n.b, all);
+            if (n.b < NREG) {
+                for (const JumpId id : switches_at(ar.at_of(n.c))) deps.scopes.insert(jumps[id].scope);
+            }
             is(n.a);
             std::vector<E> vals;
             for (const E v : also_stored(n.b, n.c)) vals.push_back(ar.eval(v));
@@ -670,6 +678,19 @@ std::optional<uint16_t> Analyzer::table_base(E addr) const {
     return fine ? std::optional(off) : std::nullopt;
 }
 
+/// Where a table starts if the program works out only the low byte of the slot: `x * 2 + c`
+/// next to a known high byte. A carry out of that sum is a way of its own.
+uint16_t Analyzer::table_in_page(E addr) const {
+    const Node slot = ar.node(addr);
+    if (slot.op != Op::Concat) return 0;
+    const auto page = ar.as_const(slot.a);
+    if (!page || ar.as_const(slot.b)) return 0;
+    const Node low = ar.node(slot.b);
+    const auto offset = low.op == Op::Add ? ar.as_const(low.b) : std::nullopt;
+    if (ar.scale(offset ? low.a : slot.b) < 2) return 0;
+    return static_cast<uint16_t>(*page << 8 | offset.value_or(0));
+}
+
 /// Find every value of `roots` together. If `table` is set, the last root is
 /// replaced by the address the first one is read from, once known.
 Solved Analyzer::solve(const std::vector<E>& roots, const Conds& conds, const Stores& all, bool table, FuncId func) {
@@ -727,6 +748,7 @@ Solved Analyzer::solve(const std::vector<E>& roots, const Conds& conds, const St
                 note_table(*a);
             }
         }
+        if (table && alt.start == 0) alt.start = table_in_page(trees.back());
         if (steps == 0) most = rows_of_a_byte(trees);
         if (std::any_of(trees.begin(), trees.end(), [&](E e) { return ar.weight(e) > MAX_TREE; })) {
             out.truncated = true;
@@ -757,6 +779,7 @@ Solved Analyzer::solve(const std::vector<E>& roots, const Conds& conds, const St
             Row row{};
             for (size_t i = 0; i < trees.size(); i++) row[i] = *ar.as_const(trees[i]);
             out.rows.emplace(row, false);
+            out.read_from(alt.start, row);
             continue;
         }
         saw_checks = saw_checks || checks_a_byte(kept);
@@ -764,7 +787,10 @@ Solved Analyzer::solve(const std::vector<E>& roots, const Conds& conds, const St
             if (const auto rows = rows_of_checks(trees, kept, true)) {
                 // Another way to this jump can lead to another table.
                 if (table) note_table(trees.back());
-                for (const Row& r : *rows) out.rows.emplace(r, false);
+                for (const Row& r : *rows) {
+                    out.rows.emplace(r, false);
+                    out.read_from(alt.start, r);
+                }
                 continue;
             }
         }
@@ -936,6 +962,7 @@ bool Analyzer::try_all(const Alternative& alt, const std::vector<E>& syms, Solve
     for (const Row& r : rows) {
         const auto [at, fresh] = out.rows.emplace(r, unlimited);
         if (!fresh) at->second = at->second && unlimited;
+        out.read_from(alt.start, r);
     }
     return all_known;
 }
@@ -1027,7 +1054,7 @@ bool Analyzer::holds_addresses(Loc at, int depth) const {
 
 bool Analyzer::starts_well(Loc at, int depth) const {
     const uint16_t a = addr_of(at);
-    // Only the largest controllers can map bank 0 here, and nobody does.
+    // Only the largest controllers and small ROMs can have bank 0 here, and nobody does that.
     if (a < 0x61 || (is_banked(at) && bank_of(at) == 0) || (a >= 0x104 && a < 0x150)) return false;
     int nops = 0;
     // What follows a call can be a table for the routine called there.
@@ -1514,14 +1541,65 @@ Found Analyzer::find_targets(JumpId id, const Solved& s) {
     const bool same_bank = !read || ar.eval(ar.node(*read).b) == ar.eval(jumps[id].bank);
     const auto table_bank = same_bank ? std::nullopt : ar.as_const(ar.eval(ar.node(*read).b));
     const auto slot = [&](const Row& r) { return loc(rom->effective_bank(table_bank.value_or(r[1])), r[2]); };
+    const bool high = high_first(jumps[id].dest, s, table_bank);
+    // If the jump itself names the page, all rows are from one table, however they were found.
+    const auto own_slot = table_read(ar.eval(jumps[id].dest));
+    const uint16_t own_start = own_slot ? table_in_page(*own_slot) : 0;
+    // The sets can know all values of an address, but not from which slot each of them is. If
+    // the table ends where code starts that is there without this jump, then what is not in
+    // front of that is no target.
+    std::map<Loc, std::map<uint16_t, Loc>> own_tables;
+    const auto own_table = [&](uint16_t bank) -> const std::map<uint16_t, Loc>& {
+        const Loc start = loc(rom->effective_bank(table_bank.value_or(bank)), own_start);
+        const auto [at, fresh] = own_tables.try_emplace(start);
+        if (fresh) {
+            const Loc end = table_end(start, high, id, !table_bank);
+            if (code_without(end + 1 + !high, end + 2 + !high, id)) {
+                for (Loc x = start; x <= end; x += 2) at->second.emplace(entry(x, high), x);
+            }
+        }
+        return at->second;
+    };
+    bool behind = false;
     for (const auto& [r, unlimited] : s.rows) {
         const Loc to = loc(rom->effective_bank(r[1]), r[0]);
+        if (r[2] == 0 && own_start >= 0x100 && own_start < 0x8000) {
+            if (const auto& entries = own_table(r[1]); !entries.empty()) {
+                const auto at = entries.find(r[0]);
+                if (at == entries.end()) {
+                    behind = true;
+                } else {
+                    table[at->second].emplace_back(to, unlimited);
+                }
+                continue;
+            }
+        }
         if (r[2] != 0 && r[2] < 0x8000) {
             table[slot(r)].emplace_back(to, unlimited);
         } else if (plausible(to)) {
             out.insert_or_assign(to, Proof::Proven);
         } else {
             nonsense.insert(to);
+        }
+    }
+    // A slot behind the end of the table that it was read from is no entry: the index only
+    // looked as if it could get there. With a carry the table starts a page before the slot.
+    std::set<Loc> begins;
+    for (const auto& [r, _] : s.rows) {
+        if (r[2] == 0 || r[2] >= 0x8000) continue;
+        const auto noted = s.starts.find(r);
+        const uint16_t from = own_start != 0 || noted == s.starts.end() ? own_start : noted->second;
+        if (from == 0) continue;
+        const Loc at = slot(r);
+        Loc start = loc(bank_of(at), from);
+        const bool carried = at < start;
+        if (carried) start -= 0x100;
+        if (addr_of(start) < 0x100 || is_banked(start) != is_banked(at)) continue;
+        if (at > table_end(start, high, id, !table_bank)) {
+            behind = true;
+            table.erase(at);
+        } else if (!carried) {
+            begins.insert(start);
         }
     }
     const size_t bad = nonsense.size();
@@ -1534,6 +1612,19 @@ Found Analyzer::find_targets(JumpId id, const Solved& s) {
     bool unlimited = false;
     for (const auto& [_, tos] : table) {
         for (const auto& t : tos) unlimited = unlimited || t.second;
+    }
+    // The address can also be a field of a record that the program finds by another address:
+    // the routine that belongs to a scene or an enemy. Then the slots are no table that ends
+    // somewhere, and nothing can be read between them. If all values are known and each of
+    // them is code, there is nothing to sort out.
+    const bool records = !incomplete && !s.base && std::all_of(table.begin(), table.end(), [&](const auto& row) {
+        return std::all_of(row.second.begin(), row.second.end(), [&](const auto& t) { return plausible(t.first); });
+    });
+    if (records) {
+        for (const auto& [_, tos] : table) {
+            for (const auto& t : tos) out.insert_or_assign(t.first, Proof::Proven);
+        }
+        table.clear();
     }
     std::set<Loc> direct_targets;
     std::set<uint16_t> addresses;
@@ -1596,7 +1687,6 @@ Found Analyzer::find_targets(JumpId id, const Solved& s) {
         }
         if (stride < 3 || stride > 8) stride = 2;
     }
-    const bool high = high_first(jumps[id].dest, s, table_bank);
     // Whether the jump goes to what is in the table. It can also be only a part of
     // the address.
     size_t same = 0, different = 0;
@@ -1617,10 +1707,9 @@ Found Analyzer::find_targets(JumpId id, const Solved& s) {
         } else if (s.base && in_switchable(*s.base) && (table_bank || regs)) {
             start = loc(rom->effective_bank(table_bank ? *table_bank : *regs), *s.base);
         }
-        if (start) {
-            tables.insert_or_assign(id, TableStart{*start, s.base == addr_of(*start)});
-            const Loc end = table_end(*start, high, id, !table_bank);
-            for (Loc at = *start; at <= end; at += 2) {
+        const auto read_table = [&](Loc first) {
+            const Loc end = table_end(first, high, id, !table_bank);
+            for (Loc at = first; at <= end; at += 2) {
                 const uint16_t addr = entry(at, high);
                 Loc to;
                 if (is_banked(at) && !table_bank) {
@@ -1638,8 +1727,16 @@ Found Analyzer::find_targets(JumpId id, const Solved& s) {
                     read_on = true;
                 }
             }
-            std::erase_if(table, [](const auto& row) { return row.second.empty(); });
+        };
+        if (start) {
+            tables.insert_or_assign(id, TableStart{*start, s.base == addr_of(*start)});
+            read_table(*start);
         }
+        // Where paths meet before the jump, it can have several tables.
+        for (const Loc first : begins) {
+            if (first != start) read_table(first);
+        }
+        std::erase_if(table, [](const auto& row) { return row.second.empty(); });
     }
     if (stride > 2 && incomplete && same > different && fill_gaps(table, s, slot, stride, high)) read_on = true;
     // The same for a table that was copied to RAM.
@@ -1657,12 +1754,12 @@ Found Analyzer::find_targets(JumpId id, const Solved& s) {
         }
     }
     unlimited = unlimited || read_on;
-    bool cut = false;
+    bool cut = behind;
     std::optional<std::pair<Loc, Loc>> limit;  // first and last usable slot
     for (const auto& [at, tos] : table) {
-        if (!limit || at > limit->first + 0x200 || (at > limit->first && s.bases.contains(addr_of(at)))) {
+        if (!limit || at > limit->first + 0x200 || (at > limit->first && (s.bases.contains(addr_of(at)) || begins.contains(at)))) {
             const Loc known = tables.at(id).at;
-            const Loc start = !limit && at < known + 0x200 ? known : at;
+            const Loc start = begins.contains(at) ? at : !limit && at < known + 0x200 ? known : at;
             limit = {start, stride == 2 ? table_end(start, high, id, !table_bank) : wide_table_end(start, stride, high, table, id)};
         }
         const auto [start, end] = *limit;
@@ -1735,7 +1832,8 @@ Found Analyzer::find_targets(JumpId id, const Solved& s) {
     if (out.empty() && why.empty()) note("no value reaches it yet");
     const bool all = !incomplete && bad == 0 && !cut && !unlimited && !dropped && !jumble && !baseless && !unsure && jump_row.empty() &&
                      !s.half_guessed && !s.assumed;
-    return {std::move(out), !incomplete, all, why.empty() ? std::nullopt : std::optional(std::move(why))};
+    const bool fits = !incomplete && bad == 0 && !cut && !dropped && !jumble && !baseless && !unsure && !out.empty();
+    return {std::move(out), !incomplete, all, fits, why.empty() ? std::nullopt : std::optional(std::move(why))};
 }
 
 }  // namespace gblanes

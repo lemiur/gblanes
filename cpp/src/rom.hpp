@@ -85,6 +85,13 @@ struct Rom {
 
     /// Register values that map `bank`; the inverse of `effective_bank`.
     std::pair<uint8_t, uint8_t> bank_regs(uint16_t bank) const;
+
+    /// Whether the controller can have `bank` at `$4000`. For bank 0 that depends on its kind
+    /// and on how large the ROM is.
+    bool can_map(uint16_t bank) const {
+        const auto [lo, hi] = bank_regs(bank);
+        return bank < banks && effective_bank(lo, hi) == bank;
+    }
 };
 
 }  // namespace gblanes
