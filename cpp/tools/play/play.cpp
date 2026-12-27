@@ -730,9 +730,11 @@ private:
         return (l >> 16) % banks * 0x4000u + (a & 0x3FFF);
     }
 
-    /// Whether there is a call right before `to`.
+    /// Whether there is a call right before `to`. It must have run, because any byte can look
+    /// like one.
     bool comes_back(Loc to) const {
         const auto is_call = [&](Loc l, bool rst) {
+            if (!seen.contains(l) && !unlisted.contains(l)) return false;
             const uint8_t x = opcode_at(l);
             return rst ? (x & 0xC7) == 0xC7 : x == 0xCD || (x & 0xE7) == 0xC4;
         };
