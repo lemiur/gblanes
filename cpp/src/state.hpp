@@ -131,6 +131,8 @@ struct Leads {
     FxSet<E> wide;
     /// All cells in `to`.
     PMap all;
+    /// Addresses where something else can be read than what was stored: see `can_lose`.
+    FxSet<E> fleeting;
 
     /// All cells an address can lead to. Null if that is not known.
     const PMap* of(E addr) const { return wide.contains(addr) ? nullptr : to.get(addr); }
@@ -172,10 +174,39 @@ struct Settled {
     bool writes;
 };
 
+/// What can happen between the stores of a straight piece of code. A word is stored and read
+/// in two halves, and this tells who can see or change it in between.
+struct Between {
+    /// For each of `Log::writes`, the interrupts that can arrive before the next one: see
+    /// `State::exposure`. The same for `Log::wild_values`, as far as the code itself did that.
+    std::vector<uint16_t> exposed, wild_exposed;
+    /// The instruction that stored last. Nothing comes between two stores by the same one.
+    Loc stored_at = SOMEWHERE;
+    /// What the code read itself, after how many stores: a cell, or that at a computed address.
+    std::vector<std::pair<uint32_t, Key>> looks;
+    /// Where it called something or waited for an interrupt: after how many of both.
+    struct Cut {
+        uint32_t writes, wild;
+    };
+    std::vector<Cut> cuts;
+    /// Halves of a word that were both there at one moment: the first cell, when the low one
+    /// was read, and when the high one.
+    struct Whole {
+        Key at;
+        std::pair<uint32_t, uint32_t> when;
+    };
+    std::vector<Whole> whole;
+    /// The last read through a pointer, with its name, as long as no interrupt can have changed
+    /// anything there since.
+    std::optional<std::pair<E, uint32_t>> last_read;
+};
+
 /// Side effects of execution that are not part of the state.
 struct Log {
     std::vector<Key> reads;
     std::vector<std::pair<Key, E>> writes;
+    /// Only for code that is walked.
+    Between between;
     std::vector<Loaded> loads;
     /// Writes through pointers that can lead to several places.
     std::vector<std::pair<Loc, E>> wild;
@@ -186,6 +217,11 @@ struct Log {
     std::vector<Settled> settled;
     /// Registers at each `halt`, which is where interrupts usually arrive.
     std::vector<Registers> halts;
+    /// Other code runs here.
+    void cut() {
+        between.last_read.reset();
+        between.cuts.push_back({static_cast<uint32_t>(writes.size()), static_cast<uint32_t>(wild_values.size())});
+    }
     /// Where the code looked at its own return address or above it.
     std::optional<Loc> touched_return;
     /// Another RAM bank was selected, and it is not known which one it was before.
@@ -235,8 +271,8 @@ E tree_of(Arena& ar, Key k, Content c);
 /// runs of them as one.
 Content content_of(const Arena& ar, Key k, E v);
 
-/// Whether any of these addresses is in video memory.
-bool in_video_memory(const Ranges& reach);
+/// Whether what is stored at one of these addresses can be something else when it is read.
+bool can_lose(const Ranges& reach, bool cgb);
 
 /// ASTs for every register, plus the memory cells written so far. A cell that is
 /// absent still holds whatever it held when the routine was entered; this is the
@@ -302,6 +338,10 @@ struct State {
     /// Which interrupts can arrive now, one bit for each: none if they are off, and only those
     /// in `IE` if that is known.
     uint8_t arriving(Env& env) const;
+    /// The same for `Between::exposed`. If that depends on whether they are on when the routine
+    /// is entered, it is in the upper byte. The bit `ON` says that they can be on at all.
+    uint16_t exposure(Env& env) const;
+    static constexpr uint8_t ON = 0x20;
     /// These interrupts can no longer arrive. What they may have changed until now is not
     /// known any more.
     void stop_expecting(Env& env, uint8_t gone);
@@ -342,6 +382,10 @@ private:
     }
     /// Note that the content of `k` is about to be used, or replaced.
     void look(Env& env, Key k) const;
+    /// Which interrupts `IE` lets through, as far as that is known.
+    uint8_t enabled(Env& env) const;
+    /// Whether a cell can hold something else than `mem` says.
+    bool unsure(Env& env, Key k) const;
     static void touch(Env& env, Key k) {
         if (!env.trace) return;
         env.trace->written.insert(k);

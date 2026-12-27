@@ -93,6 +93,8 @@ private:
         /// A byte that is stored together with the one above it, or the one below it. The two
         /// are also there as a word.
         bool lower = false, upper = false;
+        /// For a word: the interrupts that can arrive between its halves.
+        uint8_t exposed = 0;
         bool operator==(const Pointer&) const = default;
     };
     /// Least and most that something moves.
@@ -102,6 +104,9 @@ private:
     Arena& ar;
     FxMap<Atom, Set> sets;
     FxMap<Atom, FxSet<Atom>> users;
+    /// What depends on a word whose halves do not always belong together, because an interrupt
+    /// can come in between. What that makes is not in the sets.
+    mutable FxSet<Atom> mixed;
     FxMap<Atom, std::vector<Def>> defs;
     std::deque<Atom> queue;
     FxSet<Atom> queued;
@@ -157,12 +162,15 @@ private:
     size_t loop_work = 0;
 
     void wake(Atom x);
+    void mix(Atom x) const;
+    void uses(Atom user, Atom x);
     Set get(Atom x, Atom user);
     Ranges changed_halves(Atom word);
     bool set(Atom x, const Set& s);
 
     bool are_halves(E hi, E lo) const;
     std::optional<Atom> atom(E e) const;
+    std::optional<Atom> word_of(const Node& hi, const Node& lo) const;
     std::vector<Unknown> atoms(std::span<const E> roots) const;
     bool are_words(Key k) const { return words.together.contains(a.leads.banks.any(k)) || word_landing[k >> 8 & 0xFF]; }
     std::optional<std::vector<Def>> sources(E e);
@@ -178,7 +186,9 @@ private:
     std::optional<std::vector<Row>> checked(Atom user, std::span<const E> roots, const Conds& conds, bool any = false);
     std::optional<std::vector<Row>> rows(Atom user, std::span<const E> roots, const Conds& conds);
     Set combine(Atom user, E e, std::span<const Pin> env);
-    Set fetch_all(Atom user, const Ranges& at, E bank, std::span<const Pin> env, bool word);
+    /// The size of what is read: a byte, or a word whose halves an interrupt can come between.
+    enum class Size : uint8_t { Byte, Word, Halves };
+    Set fetch_all(Atom user, const Ranges& at, E bank, std::span<const Pin> env, Size size);
 
     std::optional<ScopeId> loop_of(E e) const;
     std::optional<uint32_t> rounds(ScopeId h, Atom user);

@@ -32,6 +32,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -219,6 +220,8 @@ struct Scope {
     std::vector<std::pair<size_t, E>> computed;
     FxSet<Key> reads;
     std::vector<std::pair<Key, E>> writes;
+    /// What can happen between these.
+    Between between;
     /// Stores and reads through pointers: the instruction and the address.
     std::vector<std::pair<Loc, E>> wild, wild_reads;
     /// Addresses that were taken to be the one they have as far as is known. That
@@ -323,6 +326,9 @@ struct Solved {
     /// Code that is only a guess also stores half of the address. What that makes was
     /// left out.
     bool half_guessed = false;
+    /// One half of a word that this was read from can change without the other. What that makes
+    /// was left out. Who can do it: bits of `HalfBy`.
+    uint8_t half_changed = 0;
     size_t halts = 0;
     /// Constant part of the table address, if there is one.
     std::optional<uint16_t> base;
@@ -345,6 +351,9 @@ struct Deps {
     FxSet<FuncId> funcs;
     /// Cells whose stored values were used, with how many there were.
     FxMap<Key, size_t> cells;
+    /// Words whose values were used, by the address of the first cell, with a number for them:
+    /// see `Words::version`.
+    FxMap<Key, uint64_t> words;
 };
 
 struct Jump {
@@ -360,6 +369,8 @@ struct Jump {
     /// Every value the address can have was found, and all of them are targets.
     bool complete = false;
     uint8_t revised = 0;
+    /// Targets that `weigh_targets` left out.
+    Targets withheld;
     /// The values it was found to take, and what that was derived from.
     struct Cached {
         E dest, bank;
@@ -409,18 +420,63 @@ struct Lane {
 using Stores = FxMap<Key, std::vector<E>>;
 
 /// Values stored to a cell together with one to the next cell, and those that were
-/// stored without one to the next cell or to the one before.
+/// stored without one to the next cell or to the one before. What nothing can see before it
+/// is stored over is in none of them.
 struct Words {
     FxMap<Key, std::vector<std::pair<E, E>>> together;
     FxMap<Key, std::vector<E>> without_next, without_previous;
+    /// Values stored through pointers that can change one half of the word at a cell, and never
+    /// the other one: the low half, or the high one.
+    std::array<FxMap<Key, std::vector<E>>, 2> by_pointer;
+    /// The same if the pointer can also hit the other half instead. Not in loops that go on to
+    /// the next cell: they change both.
+    std::array<FxMap<Key, std::vector<E>>, 2> either;
+    /// The same for what interrupt handlers store, with the handlers that do so, one bit for
+    /// each. Without one half it stays as it was.
+    struct Stored {
+        std::optional<E> low, high;
+        uint8_t who;
+        bool operator==(const Stored&) const = default;
+    };
+    FxMap<Key, std::vector<Stored>> by_handlers;
+    /// How a word can turn out to be made of halves that were never stored together, because
+    /// an interrupt comes in between. Only if that gives something that is in none of the
+    /// lists above.
+    struct Mixed {
+        /// These handlers can find a word of which only one half has been stored.
+        uint8_t seen_by = 0;
+        /// A handler can store the word while only one half has been stored. The other one
+        /// then stays in what the handler has left.
+        bool stays = false;
+        /// A handler can store the word while only one half has been read.
+        bool in_reading = false;
+        /// A handler stores the word through a pointer, so that it is not in `by_handlers`.
+        bool unlisted = false;
+        bool operator==(const Mixed&) const = default;
+    };
+    FxMap<Key, Mixed> mixed;
+    /// All words that can stay like that, new or not.
+    FxMap<Key, std::vector<std::pair<E, E>>> torn;
+    /// See `Between::whole`.
+    FxMap<Key, std::vector<std::pair<uint32_t, uint32_t>>> whole;
+    /// Which handlers run a routine, and the cells that each of them reads.
+    FxMap<FuncId, uint8_t> run_by;
+    std::array<PMap, 5> read;
+
+    /// A number that changes if anything about the word at `k` does.
+    uint64_t version(Key k) const;
+    mutable FxMap<Key, uint64_t> versions;
 };
 
-/// The elements within two places of index `i`.
-template <class T>
-std::span<const T> near(const std::vector<T>& v, size_t i) {
-    const size_t from = i < 2 ? 0 : i - 2, to = std::min(i + 3, v.size());
-    return std::span(v).subspan(from, to - from);
-}
+/// See `Solved::half_changed`.
+enum HalfBy : uint8_t {
+    BY_INTERRUPT = 1,
+    BY_POINTER = 2,
+    /// Both halves: see `Analyzer::solve_target`.
+    BY_MANY_WAYS = 4,
+    /// The whole word or a single cell: see `Analyzer::handler_came_before`.
+    BEFORE_CALL = 8,
+};
 
 /// Where an indirect jump can go.
 struct Found {
@@ -496,6 +552,28 @@ public:
     /// What `words` found at the start of this pass.
     Words neighbors;
     Words words();
+    /// Two stores through pointers right after each other that make a word, by their places in
+    /// `Scope::wild_values`.
+    struct WildPair {
+        size_t low, high;
+        /// One of them is stored over at once. That is seen by nobody but a handler.
+        bool over;
+        /// The interrupts that can arrive in between.
+        uint8_t exposed;
+    };
+    std::vector<WildPair> wild_pairs(ScopeId s) const;
+    /// Whether an interrupt or another task can come between the two halves of a word, given the
+    /// symbols for them, so that they do not belong together.
+    bool can_be_mixed(const Words& words, const Node& low, const Node& high) const;
+    /// Whether the two halves of a word can have been read before and after an interrupt, or
+    /// before and after other tasks had their turn.
+    bool read_apart(const Words& words, const Node& low, const Node& high) const;
+    Words::Mixed how_mixed(const Words& words, Key k) const;
+    /// The interrupts that can arrive in a part of scope `s`, going by `State::exposure`.
+    uint8_t arriving(ScopeId s, std::span<const uint16_t> exposed) const;
+    /// The handlers that read both halves of the word at `k`, and those that store both.
+    uint8_t read_by(const Words& words, Key k) const;
+    uint8_t stored_by(Key k) const;
     /// Scopes that can be reached without relying on a guess.
     FxSet<ScopeId> certain;
     /// Scopes that never run, as far as the code was found: every way there comes from code
@@ -523,6 +601,9 @@ public:
     /// What a register or cell holds when a call hands it over. Stores through pointers
     /// can have changed a cell since the caller put something there.
     E handed_over(const Site& s, Key k);
+    /// Whether a handler can have changed a cell between that and the call. If interrupts are
+    /// off at the call, `handed_over` does not say so.
+    bool handler_came_before(const Site& s, Key k);
     std::vector<ScopeId> live_scopes() const;
     std::vector<JumpId> live_jumps() const;
     /// Whether a scope is where its routine starts, so that control can also
@@ -689,10 +770,14 @@ private:
     /// Whether the solver takes a byte that was checked for anything that passes the check,
     /// and whether it has seen such a check.
     bool by_checks = false, saw_checks = false;
+    /// Whether it follows the words that a handler stores on different ways through it, and
+    /// whether it has come across any.
+    bool follow_ways = false, saw_ways = false;
     /// When it was last looked whether the drive has room.
     uint64_t checked_drive = UINT64_MAX;
     Deps deps;
     bool assumed = false;
+    uint8_t half_changed = 0;
     size_t max_steps = 1500;
     std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
 
@@ -846,11 +931,26 @@ private:
     bool inline_stack_tricks();
     bool find_routine_at_38();
     static constexpr uint32_t GUESS = 0x10000;
-    FxMap<ScopeId, uint32_t> doubts(std::optional<Loc> without = std::nullopt) const;
+    FxMap<ScopeId, uint32_t> doubts() const;
+    /// What `by_doubt` finds.
+    struct Weighed {
+        /// The doubt about the start of a scope, and about its end.
+        FxMap<ScopeId, uint32_t> start, end;
+        /// `Likely` targets of jumps that point into code with less doubt.
+        std::set<std::pair<JumpId, Loc>> wrong;
+    };
+    Weighed by_doubt(std::optional<Loc> without = std::nullopt) const;
     bool code_without(Loc from, Loc to, JumpId id) const;
     std::vector<ScopeId> out_of_step(const std::vector<ScopeId>& live) const;
     std::optional<uint32_t> code_starts(Loc from, Loc to, JumpId seen_by) const;
     bool reject_bad_targets();
+    bool weigh_targets();
+    /// How often the targets of a jump were left out. They came back in between.
+    std::map<std::pair<Loc, Loc>, uint8_t> left_out;
+    static constexpr uint8_t MAX_LEFT_OUT = 3;
+    bool stays(Loc jump, Loc target) const;
+    static void keep_out(Jump& j, Found& found);
+    void say_withheld(Jump& j) const;
     void forget_runs();
     void rewalk_readers(const FxSet<Key>& cells);
     void rewalk_before(Loc at);
@@ -871,6 +971,21 @@ private:
     Stores stores();
     std::optional<E> other_half(const Alternative& from, E sym) const;
     std::optional<std::vector<std::pair<E, E>>> both_halves(E sym, E other, const Stores& stores, uint32_t then);
+    FxMap<ScopeId, uint8_t> run_by_handlers() const;
+    /// The second half of a word, or one that is stored over, where interrupts can arrive.
+    struct Half {
+        /// The word when it is stored, without a half that is from before.
+        std::optional<E> low, high;
+        bool low_is_new;
+        /// The interrupts that can arrive between the other half and this one, if that is known,
+        /// and those that can arrive before the next store to the word.
+        uint8_t before, after;
+        /// Whether anything else than a handler can see it.
+        bool visible;
+    };
+    void find_mixed(Words& out, const FxMap<Key, std::vector<Half>>& halves) const;
+    /// Whether another task can store to the word at `k`, or to half of it.
+    bool in_a_task(Key k) const;
     size_t uses_of(Key k, const Stores& stores) const;
     void used_cell(Key k, const Stores& stores);
     std::vector<E> seen_at(uint32_t when, uint16_t addr, FuncId func);
@@ -907,6 +1022,7 @@ private:
     void copy_targets(JumpId id);
     bool checks_a_byte(const Conds& conds) const;
     Solved solve_target(E dest, E bank, const Conds& conds, const Stores& stores, bool hard, FuncId func);
+    Solved search_target(E dest, E bank, const Conds& conds, const Stores& stores, bool hard, FuncId func);
     bool overlap(const Targets& targets) const;
     std::optional<std::vector<Row>> rows_of_checks(std::span<const E> trees, const Conds& conds, bool checked) const;
     std::optional<std::vector<Row>> limited_values(E dest, E bank, const Conds& conds, bool checked) const;

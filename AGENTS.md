@@ -186,7 +186,8 @@ Functions that look at the structure of a tree expect an evaluated one, so call 
    were left over. If that gives all values and each is code, it replaces what was found so far
    (`by_sets`). `add_witnessed` adds what was seen in play.
 5. `reject_bad_targets` takes out what runs into an illegal opcode or is out of step with better
-   code (`out_of_step`).
+   code (`out_of_step`). `weigh_targets` leaves out what points into an instruction of code with
+   less doubt, and takes it back if that changes.
 
 ### How certainty is decided
 
@@ -219,7 +220,7 @@ Functions that look at the structure of a tree expect an evaluated one, so call 
 | a loop is given up although the pointer starts at a few known addresses | one bad start is enough: `table_of`, `lost` in `every_round` |
 | wrong or estimated address | `find_pointers`, `Values::reach`, `around_loop`, `through_loop` |
 | unknown addresses in a large game | `MAX_WORK` and `MANY_SETS` in `values.cpp`. The summary says if one was reached |
-| a list is called complete and is not | the end of `find_targets`, `keep_stored_together` |
+| a list is called complete and is not | the end of `find_targets`, `keep_stored_together`; for an address in two cells `words`, `find_mixed` and `both_halves` |
 | `never` or `never runs`, but it happens | `under`, `Arena::possible`; is it the same reading, copy or round? Is a way there missing? |
 
 ## Build and test

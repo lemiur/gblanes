@@ -655,9 +655,17 @@ void Report::disassembly(std::ostream& to) const {
         "; X_after@loc: result of the call there.  X_now@loc: an interrupt or a pointer may have changed it.\n"
         "; Values assume that a store \"at anywhere\", \"at about ...\" or at more than 8192 addresses does not hit a\n"
         "; cell with a known value; reads that depend on that say \"if loc did not change it\".\n"
+        "; They also assume that what was stored through a pointer that could be anywhere, or in ROM as well as in RAM, is read\n"
+        "; back unchanged.\n"
         "; [X]@loc#2: another reading (or call) by the instruction at loc.  X@loc'2: in one copy of a routine walked inside its\n"
         "; callers.  X_irq@loc: an interrupt handler that does not restore X may have run there.\n"
         "; Of code with several copies the first is shown; \"other copies differ\" marks what does not hold in all.\n";
+    if (a.rom->ram_banks > 0) {
+        out += "; Values assume that RAM of the cartridge is switched on when a pointer leads there.\n";
+    }
+    if (a.rom->mbc == Mbc::Mbc2) {
+        out += "; Values assume that a byte in RAM of the cartridge is read back whole. It only has 4 bits, the others can be anything.\n";
+    }
     const std::string about = summary();
     for (size_t at = 0; at < about.size();) {
         const size_t end = about.find('\n', at);

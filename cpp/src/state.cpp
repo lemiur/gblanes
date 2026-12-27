@@ -493,7 +493,17 @@ void State::switch_bank(const Arena& ar, const Leads& leads, uint16_t a, const s
 
 uint8_t State::arriving(Env& env) const {
     const Node on = env.ar.node(r[reg::IME]);
-    if (on.op == Op::Const ? on.a == 0 : on.op == Op::In && !env.ime_on_entry) return 0;
+    return (on.op == Op::Const ? on.a == 0 : on.op == Op::In && !env.ime_on_entry) ? uint8_t{0} : enabled(env);
+}
+
+uint16_t State::exposure(Env& env) const {
+    const Node on = env.ar.node(r[reg::IME]);
+    if (on.op == Op::Const && on.a == 0) return 0;
+    const uint8_t who = enabled(env) | ON;
+    return static_cast<uint16_t>(on.op == Op::In ? who << 8 : who);
+}
+
+uint8_t State::enabled(Env& env) const {
     constexpr Key IE = mem_key(0, 0xFFFF);
     constexpr uint8_t ALL = 0x1F;
     if (env.handlers.writers.contains(IE) || is_blurred(env.leads, IE) || may_be_hit(env.ar, env.leads, IE)) return ALL;
@@ -527,13 +537,35 @@ void State::after_interrupts(Env& env, uint8_t mask) {
     }
 }
 
-/// Whether any of these addresses is in video memory.
-bool in_video_memory(const Ranges& reach) {
-    return std::any_of(reach.runs().begin(), reach.runs().end(), [](const auto& r) { return r.first < 0xA000 && r.last >= 0x8000; });
+/// Whether what is stored at one of these addresses can be something else when it is read:
+/// in ROM, in a register that does not give it back, or in video memory, which the screen can
+/// block. If the address could be anywhere, that says nothing about it. Pointers to objects can
+/// often be zero as well, but then a program does not use them. So ROM only counts if there is
+/// nothing else.
+bool can_lose(const Ranges& reach, bool cgb) {
+    if (reach.empty() || reach.size() == 0x10000) return false;
+    if (reach.max() < 0x8000) return true;
+    const auto& runs = reach.runs();
+    if (std::any_of(runs.begin(), runs.end(), [](const auto& r) { return r.first < 0xA000 && r.last >= 0x8000; })) return true;
+    // Between video memory and the sprite table there is only RAM.
+    for (uint32_t a = 0xFE00; a <= 0xFFFF; a++) {
+        if (reach.contains(static_cast<uint16_t>(a)) && !reads_back(static_cast<uint16_t>(a), cgb)) return true;
+    }
+    return false;
+}
+
+bool State::unsure(Env& env, Key k) const {
+    const uint8_t who = env.handlers.write(env.leads.banks, k);
+    return is_blurred(env.leads, k) || (who != 0 && (who & arriving(env)) != 0) || may_be_hit(env.ar, env.leads, k);
 }
 
 E State::read8(Env& env, E addr) const {
     Arena& ar = env.ar;
+    // What the code sees of the words that it is storing.
+    const auto looks = [&](Key k) {
+        if (!env.executing && !env.log.writes.empty())
+            env.log.between.looks.emplace_back(static_cast<uint32_t>(env.log.writes.size()), k);
+    };
     auto known = ar.as_const(addr);
     if (!known) {
         if (const Pointer* p = env.pointers.get({env.scope, addr})) known = p->only;
@@ -541,14 +573,12 @@ E State::read8(Env& env, E addr) const {
     }
     if (!known) {
         look(env, SYM | addr);
-        // The screen can block a store to video memory, so that is not certain to
-        // be there.
-        const Pointer* p = env.pointers.get({env.scope, addr});
-        const bool video = p && p->reach.size() < 0x10000 && in_video_memory(p->reach);
-        // So can a store through another pointer, and an interrupt handler.
+        looks(SYM | addr);
+        // What was stored there may not be what is read there. A store through another
+        // pointer can change it, and so can an interrupt handler.
         const uint8_t* who = env.handlers.behind.get(addr);
         const bool lost =
-            video || (!blurred.empty() && blurred.contains(SYM | addr)) || (who && (*who & arriving(env)) != 0);
+            env.leads.fleeting.contains(addr) || (!blurred.empty() && blurred.contains(SYM | addr)) || (who && (*who & arriving(env)) != 0);
         if (const auto c = mem.get(SYM | addr); c && !lost) return tree_of(ar, SYM | addr, *c);
         const auto [base, off] = ar.base_offset(addr);
         if (base && env.origin.routine) {
@@ -559,6 +589,17 @@ E State::read8(Env& env, E addr) const {
                 if (off == 0) return ar.make(Op::Lo, ret);
                 if (off == 1) return ar.make(Op::Hi, ret);
             }
+        }
+        if (!env.executing) {
+            auto& last = env.log.between.last_read;
+            const bool quiet = !who || (*who & arriving(env)) == 0;
+            const uint32_t now = env.now();
+            if (quiet && last && ar.follows(last->first, addr)) {
+                env.log.between.whole.push_back({SYM | last->first, {last->second, now}});
+            } else if (quiet && last && ar.follows(addr, last->first)) {
+                env.log.between.whole.push_back({SYM | addr, {now, last->second}});
+            }
+            last = quiet ? std::optional(std::pair(addr, now)) : std::nullopt;
         }
         const E bank = bank_expr(ar);
         const E tree = ar.make_load(addr, bank, env.now());
@@ -586,11 +627,19 @@ E State::read8(Env& env, E addr) const {
         return ar.make_load(addr, bank_expr(ar), env.now());
     }
     env.log.reads.push_back(k);
-    const uint8_t who = env.handlers.write(env.leads.banks, k);
-    const bool unsure = is_blurred(env.leads, k) || (who != 0 && (who & arriving(env)) != 0) || may_be_hit(ar, env.leads, k);
+    looks(k);
+    const bool changed = unsure(env, k);
     const E v = cell(env, k);
     // A cell that was stored through a pointer can be this one.
-    const E now = unsure ? ar.sym(Op::Vol, v, k, env.now()) : v;
+    const E now = changed ? ar.sym(Op::Vol, v, k, env.now()) : v;
+    // What was read from the cell next to it can still be there. Then both are one word.
+    for (const Key other : {k - 1, k + 1}) {
+        const auto c = changed && !env.executing ? mem.get(other) : std::nullopt;
+        const Node n = c && c->kind == 0 ? ar.node(c->id) : Node{};
+        if (n.op != Op::Vol || n.b != other || unsure(env, other)) continue;
+        if (other < k) env.log.between.whole.push_back({other, {n.c, env.now()}});
+        else env.log.between.whole.push_back({k, {env.now(), n.c}});
+    }
     const uint8_t ones = unused_bits(a, env.cgb);
     return ones == 0 ? now : ar.bin(Op::Or, now, ar.k(ones));
 }
@@ -619,6 +668,10 @@ void State::store(Env& env, E addr, E v) {
         if (!env.ar.is_stack_addr(addr)) {
             env.log.wild.emplace_back(env.at, addr);
             env.log.wild_values.emplace_back(addr, v);
+            if (!env.executing) {
+                env.log.between.wild_exposed.resize(env.log.wild_values.size());
+                env.log.between.wild_exposed.back() = exposure(env);
+            }
         }
         if (!env.ar.is_stack_addr(addr)) blur_others(env.ar, env.leads, addr, mem);
         touch(env, SYM | addr);
@@ -632,6 +685,10 @@ void State::store(Env& env, E addr, E v) {
     }
     const Key k = cell_at(env, a), any = env.leads.banks.any(k);
     env.log.writes.emplace_back(k, v);
+    if (!env.executing) {
+        if (std::exchange(env.log.between.stored_at, env.at) == env.at) env.log.between.exposed.back() = 0;
+        env.log.between.exposed.push_back(0);
+    }
     if (env.leads.all.contains(any)) {
         for (const Key x : separate(env.ar, env.leads, [any](const PMap& cells) { return cells.contains(any); }))
             touch(env, x);
@@ -654,6 +711,7 @@ void State::store(Env& env, E addr, E v) {
     set(env.ar, env.origin, k, v);
     if (k == IE) stop_expecting(env, before & ~arriving(env));
     if (switches) switch_bank(env.ar, env.leads, 0xD000, changes);
+    if (!env.executing) env.log.between.exposed.back() = exposure(env);
 }
 
 void State::write_mbc(Env& env, uint16_t a, E v) {
@@ -871,6 +929,7 @@ void State::exec_plain(Env& env, const Instr& i) {
         case 0x00: case 0x10: return;
         case 0x76:
             env.log.halts.push_back(r);
+            if (arriving(env) != 0) env.log.cut();
             after_interrupts(env, arriving(env));
             return;
         case 0x01: case 0x11: case 0x21: case 0x31: set_pair(ar, p, imm); return;
@@ -981,7 +1040,13 @@ void State::exec_plain(Env& env, const Instr& i) {
             stop_expecting(env, before);
             return;
         }
-        case 0xFB: r[IME] = ar.k(1); return;
+        case 0xFB:
+            r[IME] = ar.k(1);
+            for (auto* exposed : {&env.log.between.exposed, &env.log.between.wild_exposed}) {
+                if (!exposed->empty()) exposed->back() |= exposure(env);
+            }
+            env.log.between.last_read.reset();
+            return;
         default: break;
     }
     if (i.op < 0x40 && (z == 4 || z == 5)) {

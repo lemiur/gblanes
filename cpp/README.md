@@ -50,11 +50,15 @@ then this one has gone its own way. The Rust version
   what a cell holds at a call after a pointer may have hit it;
 - mixes up what a loop read in this round and in the one before when it works out the
   targets of a jump, keeps what is behind a pointer when the RAM bank changes, and takes a
-  cell for unchanged after `di` although a handler may have changed it before;
+  cell for unchanged after `di`, or after a call in which an interrupt could come
+  (`aftercall`), although a handler may have changed it;
+- puts the wrong halves together if two addresses are stored one right after the other
+  (`inorder`), and does not notice that an interrupt can come between two halves
+  (`interrupted`);
 - expects hardware registers to give back what was written (`tests/roms/readback.asm`);
 - takes what a call leaves behind for certain although other code returns to the same place
   with something else (`comeback`), and the registers of one task for those of the other
-  (`twotasks`);
+  (`twotasks`), and does not know that another task can have stored an address (`taskword`);
 - goes on in bank 1 after one instruction where a small cartridge has bank 0 at `$4000`
   (`bankzero`);
 - can miss code without saying so. It takes code that calls a routine with a table behind the
@@ -160,7 +164,10 @@ other stack says, with the registers that it has now. `Jump::switched` marks suc
 Other code has run in the meantime, so every cell that anything stores to (`others_write`)
 can be different. `in_tasks` has all that is ever stored there. That holds for the whole
 program, so it is forgotten again if no such return is left, because the code around it turned
-out to be none (`notask`).
+out to be none (`notask`). An address in two cells is then one of all that are stored there, or
+half of one if a task switches before it has stored the other half (`both_halves`, `taskword`).
+A switch between two reads, or by a handler, can mix two addresses. As with interrupts, a jump
+gets a note (`find_mixed`, `preempt`).
 
 `longjmp` in C returns to the place behind a call of `setjmp`, a second time. No edge leads
 there, because the place belongs to another routine, and what `setjmp` returned with is not
@@ -194,6 +201,9 @@ is certain can say that another one does not (`Analyzer::loses`). A wrong target
 would otherwise make everything unknown wherever the program waits. The listing names such
 registers at the top.
 
+What a routine stores counts as known where it was called (`apply_one`), but not if a handler or
+another task can have changed the cell before the routine came back (`aftercall`, `taskturns`).
+
 Cells in switched RAM (`Banks`) have the number of their bank in the key. `ANY` is the bank
 that is selected at the moment if that is not known. A store to it marks the cells of all
 known banks (`KNOWN`, only in `blurred`), and a store to a known bank forgets the selected
@@ -220,6 +230,41 @@ two addresses are not mixed. A store that hits only one of them still counts:
 cell. One product for each pointer gives the same, but it used up `MAX_WORK` in `molemania`,
 and the addresses that were left counted as unknown. If that limit is reached now, the
 summary says so.
+
+`Analyzer::words` finds out which halves are there at the same time. While a scope is walked,
+`Between` notes what can happen between two stores: which interrupts can arrive
+(`State::exposure`), what the code reads itself, and where it calls something or waits. So
+the words are known after each store, in order. One that is stored over at once counts only
+if the code itself can see it in between (`inorder`, `slots`). If only a handler can, or if a
+handler that stores the whole word can come between its halves, `find_mixed` notes that. The
+same goes for two reads (`Between::whole`): they belong together if at the second one the
+first cell still holds what was read there. It does no harm if a handler changes only one of
+the two cells, because then the word really was there at one of the two moments. A jump that
+depends on a word that can be mixed gets a note (`Solved::half_changed`, in the sets
+`Values::mix`), but only if the mixture is not among the values anyway (`interrupted`,
+`anybyte`).
+
+What a handler leaves in both cells is one word (`both_halves`). If there are several ways
+through the handler, the words that are stored on these ways count (`otherway`), but only in a
+second search that has to get to the end (`solve_target`). In large games it does not, and it
+found less than the first one, for example in Kid Dracula. A routine
+that is called after `di` can also find what a handler left before. `handed_over` does not
+count that, and a jump only gets a note (`handler_came_before`, `afterdi`, `passedon`): in
+`harvestmoon`
+these values took away the limit of a table, and what was found that way was mostly no code. A
+byte that goes through a pointer to one of the two cells, and never to the other, is put
+together with everything there, too (`Words::by_pointer`, `halfbyte`). A pointer that can hit
+either of them (`Words::either`, `eitherhalf`) only gets the jump a note: in an interpreter
+such a pointer can seem to reach the very cells that hold it, and the mixtures then hid its
+real targets. A loop that goes on from cell to cell is taken to change both.
+
+What was stored through a pointer is reused when the same address is read again. That is
+wrong if the pointer can lead to a register that does not give back what was written, to
+video memory or to ROM (`can_lose`, `regptr`). `Leads::fleeting` lists such addresses for
+all code, because the scope that reads need not be the one that stores. If more addresses
+turn up in a later pass, that code is walked again. A pointer that can lead to ROM as well as
+to RAM does not count (`maybenull`): in World Cup Striker the pointers to objects can seem to be
+zero, and without the values behind them code was missing.
 
 A loop that clears such an address leaves half of it for a moment. A jump does not count these
 halves, and the zero itself, as evidence that its values are no addresses
@@ -273,6 +318,12 @@ going: they lead to more false code, with more jumps in it. These rules prevent 
   the code that is wrong.
 - Code that overlaps other code is dropped if it depends on more guesses, or if the
   other code is proven (`doubts`, `out_of_step`).
+- A `Likely` target that points into the middle of an instruction of code that needs fewer of
+  them on the way is left out (`weigh_targets`, `instep`), once nothing else changes any more.
+  After each change that is judged anew, so it comes back if what spoke against it goes away
+  (`instep5`). If it was left out three times and is there again, it stays (`instep6`).
+  Equally certain ways in both stay (`instep2`).
+  Code after a call needs all that is needed to come back from there (`by_doubt`, `instep4`).
 - If only the bank of a jump is unknown and more than four banks fit, only those stay
   that the routine selects or that are known to be code without a guess. If it selects
   none, it is the bank from before the last call, as most routines restore it (`oldbank`).

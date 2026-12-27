@@ -13,6 +13,7 @@
 #include <deque>
 #include <format>
 #include <numeric>
+#include <unordered_map>
 #include <utility>
 
 namespace gblanes {
@@ -88,8 +89,70 @@ Stores Analyzer::stores() {
     return out;
 }
 
-/// Pointers and addresses are written in halves. Find out which halves were
-/// written together.
+/// Which interrupt handlers run each scope, themselves or in what they call.
+FxMap<ScopeId, uint8_t> Analyzer::run_by_handlers() const {
+    FxMap<ScopeId, uint8_t> out;
+    for (const Func& x : f) {
+        if (x.kind.tag != Kind::Interrupt) continue;
+        const uint8_t bit = static_cast<uint8_t>(1u << x.kind.n);
+        std::vector<ScopeId> todo{x.first()};
+        while (!todo.empty()) {
+            const ScopeId s = todo.back();
+            todo.pop_back();
+            if (!sc[s].entry) continue;
+            uint8_t& who = out[s];
+            if ((who & bit) != 0) continue;
+            who |= bit;
+            for (const Edge& e : sc[s].succ) {
+                if (!e.dead) todo.push_back(e.to);
+            }
+            for (const SiteId site : sc[s].sites) {
+                for (const FuncId g : sites[site].callees) todo.push_back(f[g].first());
+            }
+        }
+    }
+    return out;
+}
+
+uint8_t Analyzer::arriving(ScopeId s, std::span<const uint16_t> exposed) const {
+    unsigned all = 0;
+    for (const uint16_t x : exposed) all |= x;
+    const unsigned who = (all & 0xFF) | (f[sc[s].func].ime_on ? all >> 8 : 0);
+    // What the program has stored in `IE` says nothing if a handler changes it.
+    return who != 0 && handlers.writers.contains(mem_key(0, 0xFFFF)) ? uint8_t{0x1F} : static_cast<uint8_t>(who & 0x1F);
+}
+
+std::vector<Analyzer::WildPair> Analyzer::wild_pairs(ScopeId s) const {
+    std::vector<WildPair> out;
+    const auto& wild = sc[s].wild_values;
+    const auto& exposed = sc[s].between.wild_exposed;
+    for (size_t i = 0; i < wild.size(); i++) {
+        size_t first = 0, end = std::min(wild.size(), i + 3);
+        for (const auto& cut : sc[s].between.cuts) {
+            if (cut.wild <= i) first = cut.wild;
+            else end = std::min<size_t>(end, cut.wild);
+        }
+        for (const bool low : {true, false}) {
+            const auto is_other = [&](size_t n) {
+                return low ? ar.follows(wild[i].first, wild[n].first) : ar.follows(wild[n].first, wild[i].first);
+            };
+            std::optional<size_t> with;
+            for (size_t n = i; n-- > first && n + 2 >= i && !with;) {
+                if (is_other(n)) with = n;
+            }
+            if (!with) continue;
+            bool over = false;
+            for (size_t n = i + 1; n < end; n++) over = over || wild[n].first == wild[i].first || is_other(n);
+            const size_t from = std::min(*with, exposed.size()), to = std::min(i, exposed.size());
+            out.push_back({low ? i : *with, low ? *with : i, over, arriving(s, std::span(exposed).subspan(from, to - from))});
+        }
+    }
+    return out;
+}
+
+/// Pointers and addresses are written in halves. Find out which halves are there at the
+/// same time when something looks: the code itself, what it calls, what comes after it, or
+/// an interrupt handler.
 Words Analyzer::words() {
     Words out;
     for (const auto& [k, all] : run_words) {
@@ -100,31 +163,329 @@ Words Analyzer::words() {
             out.together[k].emplace_back(lo, hi);
         }
     }
+    const auto by_handlers = run_by_handlers();
+    for (const auto& [s, who] : by_handlers) {
+        out.run_by[sc[s].func] |= who;
+        for (size_t n = 0; n < out.read.size(); n++) {
+            if ((who >> n & 1) == 0) continue;
+            for (const Key k : sc[s].reads) out.read[n].insert(leads.banks.any(k), {1, 0});
+            for (const auto& [_, addr] : sc[s].wild_reads) {
+                if (const PMap* cells = leads.of(addr)) out.read[n].overlay(*cells);
+            }
+        }
+    }
+    FxMap<Key, std::vector<Half>> halves;
     for (const ScopeId s : live_scopes()) {
         if (sc[s].dead) continue;
         const auto& writes = sc[s].writes;
+        const Between& between = sc[s].between;
+        for (const auto& x : between.whole) {
+            auto& list = out.whole[x.at];
+            if (!contains(list, x.when)) list.push_back(x.when);
+        }
+        const uint8_t* handler = by_handlers.get(s);
+        // Where a cell or one next to it is stored to again.
+        std::vector<std::array<size_t, 2>> later(writes.size());
+        FxMap<Key, size_t> where;
+        for (size_t i = writes.size(); i-- > 0;) {
+            const Key k = writes[i].first;
+            const auto at = [&](Key x) {
+                const size_t* n = where.get(x);
+                return n ? *n : writes.size();
+            };
+            later[i] = {std::min(at(k), at(k + 1)), std::min(at(k), at(k - 1))};
+            where.insert(k, i);
+        }
         for (size_t i = 0; i < writes.size(); i++) {
             const auto [k, e] = writes[i];
             const E mine = ar.eval(e);
-            bool next = false, previous = false;
-            for (const auto& [other, x] : near(writes, i)) {
-                previous = previous || other + 1 == k;
-                if (next || other != k + 1) continue;
-                next = true;
-                const E theirs = ar.eval(x);
-                const E w = ar.bin(Op::Concat, theirs, mine);
-                if (const auto v = ar.as_const(w)) stored_words.insert(*v);
-                auto& list = out.together[k];
-                if (!contains(list, std::pair(mine, theirs))) list.emplace_back(mine, theirs);
+            // No other code of the program runs in this part of the scope.
+            size_t first = 0, end = writes.size();
+            for (const auto& cut : between.cuts) {
+                if (cut.writes <= i) first = cut.writes;
+                else end = std::min<size_t>(end, cut.writes);
             }
-            const auto add_to = [&](std::vector<E>& list) {
-                if (!contains(list, mine)) list.push_back(mine);
-            };
-            if (!next) add_to(out.without_next[k]);
-            if (!previous) add_to(out.without_previous[k]);
+            for (const bool low : {true, false}) {
+                const Key at = low ? k : k - 1, other = low ? k + 1 : k - 1;
+                // The other half, if it was stored right before this one.
+                std::optional<size_t> with;
+                for (size_t n = i; n-- > first && n + 2 >= i && !with;) {
+                    if (writes[n].first == other) with = n;
+                }
+                const size_t next = std::min(later[i][low ? 0 : 1], end);
+                const bool looks = std::any_of(between.looks.begin(), between.looks.end(), [&](const auto& x) {
+                    if (x.first <= i || x.first > next) return false;
+                    const PMap* cells = is_sym(x.second) ? leads.of(x.second & ~SYM) : nullptr;
+                    return x.second == k || (cells && cells->contains(leads.banks.any(k)));
+                });
+                const bool alone = !with && (next == end || next > i + 2);
+                const E theirs = with ? ar.eval(writes[*with].second) : 0;
+                Words::Stored now{std::nullopt, std::nullopt, 0};
+                (low ? now.low : now.high) = mine;
+                if (with) (low ? now.high : now.low) = theirs;
+                // If the next store follows at once, only a handler can see what there is until then.
+                const bool visible = alone || next == end || looks;
+                const auto exposed = std::span(between.exposed);
+                const uint8_t before = with ? arriving(s, exposed.subspan(*with, i - *with)) : uint8_t{0};
+                const uint8_t after = arriving(s, exposed.subspan(i, next - i));
+                if (before != 0 || (!visible && after != 0)) halves[at].push_back({now.low, now.high, low, before, after, visible});
+                if (!visible) continue;
+                if (with) {
+                    const E w = ar.bin(Op::Concat, *now.high, *now.low);
+                    if (const auto v = ar.as_const(w)) stored_words.insert(*v);
+                    auto& list = out.together[at];
+                    if (!contains(list, std::pair(*now.low, *now.high))) list.emplace_back(*now.low, *now.high);
+                } else {
+                    auto& list = (low ? out.without_next : out.without_previous)[k];
+                    if (!contains(list, mine)) list.push_back(mine);
+                }
+                if (handler) {
+                    auto& list = out.by_handlers[at];
+                    now.who = *handler;
+                    if (!contains(list, now)) list.push_back(now);
+                }
+            }
         }
     }
+    // Single bytes that are stored through pointers. For each address: the words that it can hit,
+    // and where. The cell before a word counts, too.
+    enum Where : uint8_t { BEFORE = 1, LOW = 2, HIGH = 4 };
+    std::unordered_map<E, std::vector<std::pair<Key, uint8_t>>> hits;
+    const auto hit_by = [&](E addr) -> const std::vector<std::pair<Key, uint8_t>>& {
+        const auto [at, fresh] = hits.try_emplace(addr);
+        const PMap* cells = fresh ? leads.of(addr) : nullptr;
+        if (!cells) return at->second;
+        for (const auto& [k, _] : out.together) {
+            unsigned where = 0;
+            for (unsigned n = 0; n < 3; n++) where |= cells->contains(k - 1 + n) ? 1u << n : 0u;
+            if (where != 0) at->second.emplace_back(k, static_cast<uint8_t>(where));
+        }
+        return at->second;
+    };
+    const auto add = [&](FxMap<Key, std::vector<E>>& to, Key k, E v) {
+        auto& list = to[k];
+        const E e = ar.eval(v);
+        if (!contains(list, e)) list.push_back(e);
+    };
+    for (const ScopeId s : live_scopes()) {
+        const auto& wild = sc[s].wild_values;
+        if (sc[s].dead || wild.empty()) continue;
+        // Whether it is known well enough what a pointer hits, and it is no loop that goes on to
+        // other cells.
+        const auto one_place = [&](E addr) {
+            const Pointer* p = pointers.get({s, addr});
+            if (!p || !p->narrow) return false;
+            const auto from = ar.symbols(addr);
+            return std::none_of(from.begin(), from.end(), [&](E e) {
+                const Node n = ar.node(e);
+                return n.op == Op::Phi && sc[n.a].loop && sc[n.a].loop->body.contains(s);
+            });
+        };
+        FxSet<size_t> paired;
+        for (const WildPair& p : wild_pairs(s)) {
+            paired.insert(p.low);
+            paired.insert(p.high);
+            // Two bytes can also hit one half, and the cell before the word or after it.
+            const auto& words = hit_by(wild[p.low].first);
+            if (p.over || words.empty() || !one_place(wild[p.low].first)) continue;
+            for (const auto& [k, where] : words) {
+                if ((where & BEFORE) != 0) add(out.either[0], k, wild[p.high].second);
+                if ((where & HIGH) != 0) add(out.either[1], k, wild[p.low].second);
+            }
+        }
+        for (size_t i = 0; i < wild.size(); i++) {
+            if (paired.contains(i)) continue;
+            const auto& words = hit_by(wild[i].first);
+            if (words.empty()) continue;
+            const bool one = one_place(wild[i].first);
+            // One right beside it can be for the other half, as in `ld [de], a` with `inc e`.
+            const auto either_hits = [&](Key k) {
+                for (size_t n = i < 2 ? 0 : i - 2; n < std::min(i + 3, wild.size()); n++) {
+                    const PMap* theirs = leads.of(wild[n].first);
+                    if (theirs && theirs->contains(k)) return true;
+                }
+                return false;
+            };
+            for (const auto& [k, where] : words) {
+                for (const Key n : {0, 1}) {
+                    if ((where & (n == 0 ? LOW : HIGH)) == 0) continue;
+                    if (!either_hits(n == 0 ? k + 1 : k)) add(out.by_pointer[n], k, wild[i].second);
+                    else if (one) add(out.either[n], k, wild[i].second);
+                }
+            }
+        }
+    }
+    find_mixed(out, halves);
     return out;
+}
+
+uint8_t Analyzer::read_by(const Words& words, Key k) const {
+    unsigned who = 0;
+    for (size_t n = 0; n < words.read.size(); n++) {
+        const auto reads = [&](Key x) { return words.read[n].contains(leads.banks.any(x)); };
+        if (reads(k) && reads(k + 1)) who |= 1u << n;
+    }
+    return static_cast<uint8_t>(who);
+}
+
+uint8_t Analyzer::stored_by(Key k) const {
+    return handlers.write(leads.banks, k) & handlers.write(leads.banks, k + 1);
+}
+
+bool Analyzer::in_a_task(Key k) const {
+    if (in_tasks.empty()) return false;
+    const auto either = {k, k + 1};
+    return std::any_of(either.begin(), either.end(), [&](Key x) {
+        const auto all = leads.banks.alike(x);
+        return std::any_of(all.begin(), all.end(), [&](Key y) { return in_tasks.contains(y); });
+    });
+}
+
+/// Where a word can be made of halves that do not belong together, because an interrupt or
+/// another task comes between two stores or two reads. If a handler stores only one half, what
+/// that makes really is there, and is among the other words.
+void Analyzer::find_mixed(Words& out, const FxMap<Key, std::vector<Half>>& halves) const {
+    static const std::vector<Half> none;
+    for (const auto& [k, pairs] : out.together) {
+        const auto* list_of_halves = halves.get(k);
+        const std::vector<Half>& mine = list_of_halves ? *list_of_halves : none;
+        const uint8_t storing = stored_by(k), reading = mine.empty() ? uint8_t{0} : read_by(out, k);
+        const bool tasks = in_a_task(k);
+        if (mine.empty() && storing == 0 && !tasks) continue;
+        // Everything that one half can be.
+        std::array<std::vector<E>, 2> all, by_pointer;
+        std::array<FxSet<E>, 2> alone;
+        for (Key n = 0; n < 2; n++) {
+            if (const auto* list = loose.get(k + n)) {
+                for (const E e : *list) by_pointer[n].push_back(ar.eval(e));
+            }
+            all[n] = by_pointer[n];
+            if (const auto* list = run_writes.get(k + n)) {
+                for (const uint8_t v : *list) all[n].push_back(ar.k(v));
+            }
+            if (const auto* list = (n == 0 ? out.without_next : out.without_previous).get(k + n)) alone[n].insert_all(*list);
+            if (const auto* list = out.by_pointer[n].get(k)) alone[n].insert_all(*list);
+        }
+        FxSet<std::pair<E, E>> known;
+        for (const auto& x : pairs) {
+            known.insert(x);
+            all[0].push_back(x.first);
+            all[1].push_back(x.second);
+        }
+        for (auto& list : all) sort_unique(list);
+        // Whether a word is not among those that are counted anyway: see `both_halves`.
+        const auto is_new = [&](E lo, E hi) {
+            return !known.contains({lo, hi}) && !alone[0].contains(lo) && !alone[1].contains(hi) &&
+                   !(contains(by_pointer[0], lo) && contains(by_pointer[1], hi));
+        };
+        // The same for one half with whatever was there before.
+        const auto mixes = [&](const std::optional<E>& lo, const std::optional<E>& hi) {
+            if (lo && hi) return is_new(*lo, *hi);
+            const auto& others = all[lo ? 1 : 0];
+            return std::any_of(others.begin(), others.end(), [&](E x) { return lo ? is_new(*lo, x) : is_new(x, *hi); });
+        };
+        Words::Mixed now;
+        // Between two stores another task only finds a half that counts as stored alone.
+        for (size_t n = 0; tasks && !now.in_reading && n < pairs.size(); n++) {
+            now.in_reading = mixes(pairs[n].first, std::nullopt) || mixes(std::nullopt, pairs[n].second);
+        }
+        for (const Half& x : mine) {
+            const uint8_t who = x.visible ? uint8_t{0} : x.after & reading;
+            if ((who & ~now.seen_by) != 0 && mixes(x.low, x.high)) now.seen_by |= who;
+        }
+        // The handler that stores such a word before the second half comes, or whoever sees it.
+        const auto comes_between = [&](const Half& x) {
+            now.stays = now.stays || x.visible;
+            if (!x.visible) now.seen_by |= x.after & reading;
+        };
+        uint8_t listed = 0;
+        const auto* stored = out.by_handlers.get(k);
+        for (size_t n = 0; stored && n < stored->size(); n++) {
+            const Words::Stored& x = (*stored)[n];
+            listed |= x.who;
+            // What is stored alone has been put together with everything.
+            if ((x.who & storing) == 0 || !x.low || !x.high) continue;
+            now.in_reading = now.in_reading || mixes(x.low, std::nullopt) || mixes(std::nullopt, x.high);
+            for (const Half& y : mine) {
+                if ((y.before & x.who & storing) == 0) continue;
+                const std::pair w{y.low_is_new ? *y.low : *x.low, y.low_is_new ? *x.high : *y.high};
+                if (is_new(w.first, w.second)) comes_between(y);
+                if (!y.visible) continue;
+                auto& torn = out.torn[k];
+                if (!contains(torn, w)) torn.push_back(w);
+            }
+        }
+        // Stores through pointers are not listed.
+        if ((storing & ~listed) != 0) {
+            now.in_reading = now.unlisted = true;
+            for (const Half& y : mine) {
+                if ((y.before & storing & ~listed) != 0) comes_between(y);
+            }
+        }
+        if (now == Words::Mixed{}) continue;
+        Words::Mixed& known_so_far = out.mixed[leads.banks.any(k)];
+        known_so_far.seen_by |= now.seen_by;
+        known_so_far.stays |= now.stays;
+        known_so_far.in_reading |= now.in_reading;
+        known_so_far.unlisted |= now.unlisted;
+    }
+}
+
+Words::Mixed Analyzer::how_mixed(const Words& words, Key k) const {
+    const Words::Mixed* known = words.mixed.get(leads.banks.any(k));
+    if (known || words.together.contains(leads.banks.any(k))) return known ? *known : Words::Mixed{};
+    // It is only stored through pointers. For what comes between two stores see `Values`.
+    Words::Mixed out;
+    out.in_reading = stored_by(k) != 0 || in_a_task(k);
+    return out;
+}
+
+bool Analyzer::can_be_mixed(const Words& words, const Node& low, const Node& high) const {
+    const Words::Mixed now = how_mixed(words, low.b);
+    if (now.stays) return true;
+    for (const Node& n : {low, high}) {
+        const FuncId func = n.op == Op::In    ? n.a
+                            : n.op == Op::Phi ? sc[n.a].func
+                            : n.op == Op::Out ? sites[n.a].func
+                                              : NOBODY;
+        const uint8_t* who = words.run_by.get(func);
+        if (who && (*who & now.seen_by) != 0) return true;
+    }
+    return now.in_reading && read_apart(words, low, high);
+}
+
+bool Analyzer::read_apart(const Words& words, const Node& low, const Node& high) const {
+    if (low.op != Op::Vol && high.op != Op::Vol) return false;
+    if (low.op != high.op) return true;
+    if (low.c == high.c || (ar.only_pointers(low.c) && ar.only_pointers(high.c) && !in_a_task(low.b))) return false;
+    const auto* whole = words.whole.get(low.b);
+    const std::pair when{ar.in_frame(low.c, 0), ar.in_frame(high.c, 0)};
+    return !whole || !contains(*whole, when);
+}
+
+uint64_t Words::version(Key k) const {
+    if (const uint64_t* known = versions.get(k)) return *known;
+    Fx fx;
+    const auto add = [&](const auto* list, const auto& each) {
+        fx.add(list ? list->size() : 0);
+        if (!list) return;
+        for (const auto& x : *list) each(x);
+    };
+    add(together.get(k), [&](const auto& x) { hash_into(fx, x); });
+    add(without_next.get(k), [&](E e) { fx.add(e); });
+    add(without_previous.get(k + 1), [&](E e) { fx.add(e); });
+    for (const auto* maps : {&by_pointer, &either}) {
+        for (const auto& map : *maps) add(map.get(k), [&](E e) { fx.add(e); });
+    }
+    add(by_handlers.get(k), [&](const Stored& x) {
+        fx.add(x.low.value_or(UINT32_MAX));
+        fx.add(x.high.value_or(UINT32_MAX));
+        fx.add(x.who);
+    });
+    add(whole.get(k), [&](const auto& x) { hash_into(fx, x); });
+    add(torn.get(k), [&](const auto& x) { hash_into(fx, x); });
+    if (const Mixed* m = mixed.get(k)) fx.add(m->seen_by | (m->stays ? 0x100u : 0u) | (m->in_reading ? 0x200u : 0u) | (m->unlisted ? 0x400u : 0u));
+    return versions[k] = fx.finish();
 }
 
 /// How many values a cell can get from anywhere.
@@ -359,35 +720,80 @@ std::optional<std::vector<std::pair<E, E>>> Analyzer::both_halves(E sym, E other
     for (const E lo : moved_low) {
         for (const E hi : moved_high) apart(lo, hi);
     }
+    deps.words.insert(low.b, neighbors.version(low.b));
     const bool shared = n.op == Op::Vol;
+    // Another task can have run since, and may have stored anything, as in `also_stored`.
+    const bool tasks = shared && in_a_task(low.b);
+    const bool interrupts = shared && (!ar.only_pointers(low.c) || !ar.only_pointers(high.c));
     if (shared) {
         // What this routine knows, unless an interrupt got there first.
         add(low.a, high.a);
-        const auto interrupts = [&](const Node& x) {
-            std::vector<E> vals;
-            if (!ar.only_pointers(x.c)) {
-                for (const E v : of(vol, x.b)) vals.push_back(ar.eval(v));
-            }
-            sort_unique(vals);
-            return vals;
+        lows.clear(), highs.clear(), any_low.clear(), any_high.clear();
+        const auto left = [&](const std::optional<E>& lo, const std::optional<E>& hi) {
+            if (lo) any_low.push_back(*lo);
+            if (hi) any_high.push_back(*hi);
+            if (lo && hi) together(*lo, *hi);
+            else if (lo) lows.push_back(*lo);
+            else if (hi) highs.push_back(*hi);
         };
-        any_low = interrupts(low), any_high = interrupts(high);
-        for (const auto& [lo, hi] : of(neighbors.together, low.b)) {
-            if (contains(any_low, lo) && contains(any_high, hi)) together(lo, hi);
+        for (const Func& x : f) {
+            if (!interrupts || x.kind.tag != Kind::Interrupt || !x.summary) continue;
+            // Where ways through the handler meet, the cell has a symbol of its own there.
+            bool met = false;
+            const auto at_end = [&](Key k) -> std::optional<E> {
+                const auto c = x.summary->mem.get(k);
+                if (!c) return std::nullopt;
+                const E v = ar.eval(tree_of(ar, k, *c));
+                const Node s = ar.node(v);
+                met = met || ((s.op == Op::Phi || s.op == Op::Out) && s.b == k);
+                return v;
+            };
+            const auto lo = at_end(low.b), hi = at_end(high.b);
+            if (!met) {
+                left(lo, hi);
+                continue;
+            }
+            // Then take what the handler stores on these ways. If it stores nothing on one of
+            // them, that adds nothing. See `solve_target`.
+            saw_ways = true;
+            if (!follow_ways) continue;
+            for (const auto& w : of(neighbors.by_handlers, low.b)) {
+                if ((w.who >> x.kind.n & 1) != 0) left(w.low, w.high);
+            }
         }
-        std::erase_if(lows, [&](E v) { return !contains(any_low, v); });
-        std::erase_if(highs, [&](E v) { return !contains(any_high, v); });
-    } else {
+        if (tasks) {
+            const auto more = [](std::vector<E>& to, const std::vector<E>& from) { to.insert(to.end(), from.begin(), from.end()); };
+            more(lows, of(neighbors.without_next, low.b));
+            more(highs, of(neighbors.without_previous, high.b));
+            more(any_low, of(all, low.b));
+            more(any_high, of(all, high.b));
+        }
+        sort_unique(any_low);
+        sort_unique(any_high);
+    }
+    if (!shared || tasks) {
         for (const auto& [lo, hi] : of(neighbors.together, low.b)) together(lo, hi);
         // Loops that were executed store numbers.
         for (const uint8_t v : of(run_writes, low.b)) {
             if (contains(of(run_writes, high.b), v)) add(ar.k(v), ar.k(v));
         }
     }
+    for (const E e : of(neighbors.by_pointer[0], low.b)) lows.push_back(e);
+    for (const E e : of(neighbors.by_pointer[1], low.b)) highs.push_back(e);
     sort_unique(lows);
     sort_unique(highs);
-    if (out.size() + lows.size() * (any_high.size() + 1) + highs.size() * (any_low.size() + 1) > MAX_PAIRS)
+    // If anything else stores one half alone, the other one can still be from a handler.
+    const std::vector<E> lone_lows = shared && !tasks ? of(neighbors.without_next, low.b) : std::vector<E>{};
+    const std::vector<E> lone_highs = shared && !tasks ? of(neighbors.without_previous, high.b) : std::vector<E>{};
+    if (out.size() + lows.size() * (any_high.size() + 1) + highs.size() * (any_low.size() + 1) +
+            lone_lows.size() * any_high.size() + lone_highs.size() * any_low.size() > MAX_PAIRS)
         return std::nullopt;
+    for (const E lo : lone_lows) {
+        for (const E hi : any_high) apart(lo, hi);
+    }
+    for (const E hi : lone_highs) {
+        for (const E lo : any_low) apart(lo, hi);
+    }
     for (const E lo : lows) {
         for (const E hi : any_high) apart(lo, hi);
         if (shared) add(ar.in_frame_only(lo, then), high.a);
@@ -396,6 +802,56 @@ std::optional<std::vector<std::pair<E, E>>> Analyzer::both_halves(E sym, E other
         for (const E lo : any_low) apart(lo, hi);
         if (shared) add(low.a, ar.in_frame_only(hi, then));
     }
+    FxSet<std::pair<E, E>> known;
+    const auto is_new = [&](E lo, E hi) {
+        if (known.empty()) known.insert_all(out);
+        const E later = ar.in_frame_only(hi, then + 1);
+        return !known.contains(is_low ? std::pair(lo, hi) : std::pair(hi, lo)) &&
+               !known.contains(is_low ? std::pair(lo, later) : std::pair(later, lo));
+    };
+    // A pointer that can hit either half changes one of them. What that makes is left out: often
+    // the pointer reaches much less than is known, and nearly nothing of it would be true.
+    const auto framed = [&](E v) { return ar.in_frame_only(ar.eval(v), then); };
+    const auto one_changes = [&](std::vector<E> from, bool is_lo) {
+        if (from.empty() || (half_changed & BY_POINTER) != 0) return;
+        for (E& v : from) v = framed(v);
+        std::vector<E> others = of(all, is_lo ? high.b : low.b);
+        for (E& v : others) v = framed(v);
+        if (shared) others.push_back(is_lo ? high.a : low.a);
+        for (const E v : from) {
+            for (const E x : others) {
+                if (is_lo ? is_new(v, x) : is_new(x, v)) {
+                    half_changed |= BY_POINTER;
+                    return;
+                }
+            }
+        }
+    };
+    one_changes(of(neighbors.either[0], low.b), true);
+    one_changes(of(neighbors.either[1], low.b), false);
+    if (!shared) {
+        if (can_be_mixed(neighbors, low, high)) half_changed |= BY_INTERRUPT;
+        return out;
+    }
+    if ((!interrupts && !tasks) || (half_changed & BY_INTERRUPT) != 0) return out;
+    // The halves of a word that an interrupt or task came between, unless that is among these anyway.
+    const bool apart_in_time = read_apart(neighbors, low, high);
+    const Words::Mixed how = how_mixed(neighbors, low.b);
+    bool mixed = how.unlisted && (how.stays || apart_in_time);
+    for (const auto& [lo, hi] : of(neighbors.torn, low.b)) {
+        mixed = mixed || is_new(framed(lo), framed(hi));
+    }
+    if (apart_in_time) {
+        for (auto* list : {&any_low, &any_high}) {
+            for (E& v : *list) v = framed(v);
+        }
+        for (const E lo : any_low) mixed = mixed || is_new(lo, high.a);
+        for (const E hi : any_high) mixed = mixed || is_new(low.a, hi);
+        for (const E lo : any_low) {
+            for (const E hi : any_high) mixed = mixed || is_new(lo, hi);
+        }
+    }
+    if (mixed) half_changed |= BY_INTERRUPT;
     return out;
 }
 
@@ -432,6 +888,10 @@ std::optional<std::vector<Analyzer::Alternative>> Analyzer::expand(const Alterna
     const uint32_t mine = ar.frame_of(n), fresh = static_cast<uint32_t>(from.frames.size());
     const Alternative::Frame home = from.frames[mine];
     std::vector<Alternative> out;
+    // A pointer that turns out to hit a cell only later changes what `State::get` says of it.
+    const auto depends_on = [&](Key k) {
+        if (is_mem(k)) used_cell(k, all);
+    };
     // Everything that was `op` of `n.a` becomes what the state at the end of an edge or call
     // makes of it. That is one step back in time: only what is older, going by `older`, was
     // the same then. `extra` holds there, too.
@@ -445,6 +905,7 @@ std::optional<std::vector<Analyzer::Alternative>> Analyzer::expand(const Alterna
             from,
             [&](E, const Node& x) -> std::optional<E> {
                 if (x.op != op || x.a != n.a || x.b == KEY_RET || ar.frame_of(x) != mine) return std::nullopt;
+                depends_on(x.b);
                 return ar.reframe(ar.eval(st.get(ar, place, opt.cgb, leads, x.b)), memo, stays, then);
             },
             [&](const Node& x) {
@@ -548,6 +1009,8 @@ std::optional<std::vector<Analyzer::Alternative>> Analyzer::expand(const Alterna
                     from,
                     [&](E, const Node& y) -> std::optional<E> {
                         if (y.op != Op::In || y.a != n.a || y.b == KEY_RET || ar.frame_of(y) != mine) return std::nullopt;
+                        depends_on(y.b);
+                        if (handler_came_before(site, y.b)) half_changed |= BEFORE_CALL;
                         return ar.in_frame_only(ar.eval(handed_over(site, y.b)), fresh);
                     },
                     [&](const Node& y) { return ar.frame_of(y); });
@@ -563,6 +1026,8 @@ std::optional<std::vector<Analyzer::Alternative>> Analyzer::expand(const Alterna
                         [&](E, const Node& y) -> std::optional<E> {
                             if (y.op != Op::In || y.a != n.a || y.b == KEY_RET || ar.frame_of(y) != mine)
                                 return std::nullopt;
+                            depends_on(y.b);
+                            if (handler_came_before(site, y.b)) half_changed |= BEFORE_CALL;
                             return ar.in_frame_only(ar.eval(handed_over(site, y.b)), mine);
                         },
                         [&](const Node& y) {
@@ -735,6 +1200,7 @@ Solved Analyzer::solve(const std::vector<E>& roots, const Conds& conds, const St
         }
     };
     assumed = false;
+    half_changed = 0;
     // If all depends on one byte, this is how many different rows there can be.
     std::optional<size_t> most;
     while (!todo.empty()) {
@@ -828,11 +1294,13 @@ Solved Analyzer::solve(const std::vector<E>& roots, const Conds& conds, const St
             out.stuck.clear();
             out.rest.clear();
             out.truncated = out.rest_lost = false;
+            half_changed = 0;
             break;
         }
     }
     if (!one_base) out.base.reset();
     out.assumed = assumed;
+    out.half_changed = half_changed;
     out.halts = waiting().size();
     return out;
 }
@@ -1233,6 +1701,20 @@ bool Analyzer::checks_a_byte(const Conds& conds) const {
 /// Values of (destination, bank registers, table address) for a jump. `hard` ones
 /// have run out of steps before.
 Solved Analyzer::solve_target(E dest, E bank, const Conds& conds, const Stores& all, bool hard, FuncId func) {
+    // What a handler can store on several ways through it can be so much that the search finds
+    // less than without it. So this comes second, and counts only if it gets to the end.
+    follow_ways = saw_ways = false;
+    Solved s = search_target(dest, bank, conds, all, hard, func);
+    if (!saw_ways || s.truncated || !s.stuck.empty()) return s;
+    follow_ways = true;
+    Solved more = search_target(dest, bank, conds, all, hard, func);
+    follow_ways = false;
+    if (!more.truncated && more.stuck.empty()) return more;
+    s.half_changed |= BY_MANY_WAYS;
+    return s;
+}
+
+Solved Analyzer::search_target(E dest, E bank, const Conds& conds, const Stores& all, bool hard, FuncId func) {
     const E zero = ar.k(0);
     // The bank only matters for destinations in switchable ROM, and for reads
     // from it, which already refer to the bank themselves.
@@ -1269,6 +1751,7 @@ Solved Analyzer::solve_target(E dest, E bank, const Conds& conds, const Stores& 
         Solved t = solve({dest, zero, zero}, conds, all, true, func);
         std::erase_if(t.rows, [](const auto& r) { return in_switchable(r.first[0]); });
         s.rows = std::move(t.rows);
+        s.half_changed |= t.half_changed;
     }
     in_scope = true;
     if (s.truncated || !s.stuck.empty()) {
@@ -1278,6 +1761,7 @@ Solved Analyzer::solve_target(E dest, E bank, const Conds& conds, const Stores& 
             s.stuck.clear();
             s.rest.clear();
             s.truncated = s.assumed = s.rest_lost = false;
+            s.half_changed = 0;
         } else if (saw_checks) {
             // The check may only be of use after a step back, where paths have met since.
             in_scope = false;
@@ -1843,6 +2327,24 @@ Found Analyzer::find_targets(JumpId id, const Solved& s) {
     };
     if (s.assumed) note("assumes the interrupt arrives during a halt");
     if (s.half_guessed) note("code that is only a guess stores half an address here");
+    uint8_t half_changed_by = s.half_changed;
+    if (half_changed_by != 0) {
+        // If everything that a single byte can make is there, no other value of it adds anything.
+        // Which bank is selected only matters for addresses in one.
+        const bool banked = std::any_of(s.rows.begin(), s.rows.end(), [](const auto& r) { return in_switchable(r.first[0]); });
+        std::set<std::pair<uint16_t, uint16_t>> found;
+        for (const auto& [r, _] : s.rows) found.emplace(r[0], banked ? r[1] : uint16_t{0});
+        const std::array trees{jumps[id].dest, jumps[id].bank};
+        const auto most = rows_of_a_byte(std::span(trees).first(banked ? 2 : 1));
+        if (most && found.size() >= *most) half_changed_by = 0;
+    }
+    if ((half_changed_by & BY_INTERRUPT) != 0) {
+        note(std::string(others_write.empty() ? "an interrupt" : "an interrupt or another task") +
+             " can come between the two halves of this address, and what that mixes was left out");
+    }
+    if ((half_changed_by & BY_MANY_WAYS) != 0) note("what a handler stores there on different ways is too much to try, and was left out");
+    if ((half_changed_by & BY_POINTER) != 0) note("a store through a pointer can change only one half of this address, and what that makes was left out");
+    if ((half_changed_by & BEFORE_CALL) != 0) note("a handler can have stored something else before a call with interrupts off, and that was left out");
     if (unsure) note("several banks are possible");
     if (!s.stuck.empty()) {
         std::string names;
@@ -1864,7 +2366,7 @@ Found Analyzer::find_targets(JumpId id, const Solved& s) {
     if (baseless) note("the code here was only reached through a guess");
     if (out.empty() && why.empty()) note("no value reaches it yet");
     const bool all = !incomplete && bad == 0 && !cut && !unlimited && !dropped && !jumble && !baseless && !unsure && jump_row.empty() &&
-                     !s.half_guessed && !s.assumed;
+                     !s.half_guessed && half_changed_by == 0 && !s.assumed;
     const bool fits = !incomplete && bad == 0 && !cut && !dropped && !jumble && !baseless && !unsure && !out.empty();
     return {std::move(out), !incomplete, all, fits, why.empty() ? std::nullopt : std::optional(std::move(why))};
 }

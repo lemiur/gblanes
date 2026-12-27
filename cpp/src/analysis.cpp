@@ -397,6 +397,7 @@ void Analyzer::unwalk(ScopeId s) {
     x.computed.clear();
     x.reads.clear();
     x.writes.clear();
+    x.between = {};
     x.wild.clear();
     x.wild_values.clear();
     x.wild_reads.clear();
@@ -715,6 +716,7 @@ bool Analyzer::walk(ScopeId sid) {
     x.reads = {};
     x.reads.insert_all(w.log.reads);
     x.writes = std::move(w.log.writes);
+    x.between = std::move(w.log.between);
     x.wild = std::move(w.log.wild);
     x.wild_values = std::move(w.log.wild_values);
     x.settled = std::move(w.log.settled);
@@ -786,6 +788,7 @@ bool Analyzer::walk_patched(Walk& w, State& st) {
         case Flow::Call: {
             auto after = call_to(w, std::move(st), operand, next, std::nullopt);
             if (!after) return false;
+            w.log.cut();
             enter_again(*after, w.f, w.ctx, next);
             w.after_call.emplace_back(n, *after);
             st = std::move(*after);
@@ -833,6 +836,7 @@ bool Analyzer::step(Walk& w, State& st, const Instr& i) {
         case Flow::Call: {
             auto after = call(w, std::move(st), flow.to, next, std::nullopt);
             if (!after) return false;
+            w.log.cut();
             enter_again(*after, w.f, w.ctx, next);
             w.after_call.emplace_back(w.instrs.size() - 1, *after);
             st = std::move(*after);
@@ -1323,6 +1327,7 @@ std::vector<Loc> Analyzer::indirect(Walk& w, const State& st, E dest, JumpKind k
     j.conds = under(w, cond).second;
     if (now) {
         j.targets.clear();
+        j.withheld.clear();
         j.problem.reset();
         if (fine) {
             j.targets.emplace(*now, Proof::Proven);
@@ -1871,6 +1876,14 @@ std::optional<State> Analyzer::apply_one(SiteId site, FuncId g, Results how) {
     st.blurred.overlay(blurred);
     st.mem.overlay(callee.constant);
     const Origin from = origin(caller);
+    // To `set` a cell means that its content is known. What a handler or another task can have
+    // done in the callee after the last store there still counts.
+    const auto set = [&](Key k, int size, Content c) {
+        st.set(ar, from, k, size, c);
+        blurred.within(k, size, [&](Key x, int n, PMap::Maybe changed) {
+            if (changed) st.blurred.put(x, n, *changed);
+        });
+    };
     if (name) {
         auto* known = named_cells.get({site, g});
         if (!known || known->first != callee.changed_at) {
@@ -1886,7 +1899,7 @@ std::optional<State> Analyzer::apply_one(SiteId site, FuncId g, Results how) {
             Content c = b.content;
             if (c.kind == 0) c.id = filled(b.key, c.id);
             else if (how == Results::Apart) c.kind |= CALLEE << 8;
-            st.set(ar, from, b.key, b.size, c);
+            set(b.key, b.size, c);
         }
     }
     size_t place = 0;
@@ -1896,7 +1909,7 @@ std::optional<State> Analyzer::apply_one(SiteId site, FuncId g, Results how) {
             // The tree is the same for all cells of the block. Named after the
             // site, each has its own symbol.
             const Content c = content_of(ar, b.key, v), named{static_cast<uint32_t>(Op::Out), site};
-            st.set(ar, from, b.key, b.size, b.size == 0 || c == named ? c : Content{0, v});
+            set(b.key, b.size, b.size == 0 || c == named ? c : Content{0, v});
             continue;
         }
         const auto to = places[place++];
@@ -1975,6 +1988,19 @@ E Analyzer::handed_over(const Site& s, Key k) {
     // The caller can know which bank is selected.
     if (leads.banks.selected(k)) k = cell_in(s.state, static_cast<uint16_t>(k));
     return s.state.get(ar, origin(s.func), opt.cgb, leads, k, ar.handing_over(s.loc, sc[s.scope].ctx));
+}
+
+bool Analyzer::handler_came_before(const Site& s, Key k) {
+    if (!is_mem(k)) return false;
+    if (leads.banks.selected(k)) k = cell_in(s.state, static_cast<uint16_t>(k));
+    if (handlers.write(leads.banks, k) == 0 || !s.state.is_blurred(leads, k)) return false;
+    // If this routine stored nothing there, it only passes on what it got itself.
+    const E own = ar.eval(s.state.stored(ar, origin(s.func), opt.cgb, k));
+    const auto others = leads.banks.alike(k);
+    return std::any_of(others.begin(), others.end(), [&](Key x) {
+        const auto* stored = vol.get(x);
+        return stored && std::any_of(stored->begin(), stored->end(), [&](E v) { return ar.eval(v) != own; });
+    });
 }
 
 /// One result of routine `g`, in the terms of the caller at `site`. With `namer`, a
@@ -2876,6 +2902,8 @@ void Analyzer::run_passes(const std::function<void(const Analyzer&)>& progress) 
             no_rest = false;
         }
         if (!changed && queue.empty()) changed = follow_pointers();
+        // Before that, lists are not finished, and what speaks against a target can still go away.
+        if (!changed && queue.empty() && !stopped) changed = weigh_targets();
         if (!changed && queue.empty() && !rejected.empty() && chances > 0) {
             // What was held against these targets may have been wrong itself.
             chances--;
@@ -3146,6 +3174,7 @@ bool Analyzer::find_wram_bank() {
     loose.clear();
     leads.to.clear();
     leads.wide.clear();
+    leads.fleeting.clear();
     leads.all = {};
     handlers = {};
     pointers.clear();
@@ -3249,8 +3278,7 @@ bool Analyzer::find_routine_at_38() {
 
 /// How far each scope is from what is certain: the fewest guesses on the way there
 /// count first (from `GUESS` on), then the fewest targets that are only likely.
-/// If `without` is set, the targets of the jump there do not count.
-FxMap<ScopeId, uint32_t> Analyzer::doubts(std::optional<Loc> without) const {
+FxMap<ScopeId, uint32_t> Analyzer::doubts() const {
     FxMap<ScopeId, uint32_t> out;
     std::map<uint32_t, std::vector<ScopeId>> todo;
     // Interrupts that depend on a guess are worth less than any other code.
@@ -3270,7 +3298,6 @@ FxMap<ScopeId, uint32_t> Analyzer::doubts(std::optional<Loc> without) const {
         if (!x.entry || x.loc == EXIT || out.contains(s)) continue;
         out.insert(s, n);
         const auto follow = [&](Loc from, ScopeId to, Loc at) {
-            if (from == without) return;
             const Proof p = proof_of(s, from, at);
             const uint32_t next = n + (p == Proof::Guess ? GUESS : p == Proof::Likely && n % GUESS + 1 < GUESS ? 1 : 0);
             if (!out.contains(to)) todo[next].push_back(to);
@@ -3402,6 +3429,201 @@ bool Analyzer::reject_bad_targets() {
     return changed;
 }
 
+/// Walk the code in order of doubt, counted as in `doubts`. But code after a call is only reached
+/// if the routine that is called comes to its end, and needs everything that is needed for that.
+/// If `without` is set, the targets of the jump there do not count.
+///
+/// A `Likely` target is only compared with code that needs less than the target itself. No way to
+/// that code leads through the target, so leaving it out does not change what speaks against it,
+/// and the order in which code was found does not matter.
+Analyzer::Weighed Analyzer::by_doubt(std::optional<Loc> without) const {
+    Weighed out;
+    // A scope from one of its instructions on, or an edge out of it.
+    struct Part {
+        ScopeId scope;
+        size_t at = 0;
+        const Edge* edge = nullptr;
+    };
+    struct Way {
+        ScopeId to;
+        JumpId by;
+        Loc at;
+    };
+    struct Level {
+        std::vector<Part> sure;
+        std::vector<Way> weigh;
+    };
+    std::map<uint32_t, Level> todo;
+    for (const Func& x : f) {
+        if (x.kind.tag != Kind::Routine) todo[x.guess ? GUESS << 12 : 0].sure.push_back({x.first()});
+    }
+    // The least doubt about an instruction that starts at an address, or that goes on there.
+    FxMap<Loc, uint32_t> starts, inside;
+    FxSet<FuncId> ended;
+    std::map<FuncId, std::vector<Part>> waiting;
+    // Whether the calls at an instruction have come back. If not, the part has to wait.
+    const auto is_back = [&](Loc from, const Part& part) {
+        bool all = true;
+        for (const SiteId id : sc[part.scope].sites) {
+            const Site& x = sites[id];
+            const auto any = [&](const auto& test) { return std::any_of(x.callees.begin(), x.callees.end(), test); };
+            // A call that was carried out at once has a result without that.
+            if (x.loc != from || !any([&](FuncId g) { return sc[f[g].exit].entry.has_value(); })) continue;
+            if (any([&](FuncId g) { return ended.contains(g); })) continue;
+            for (const FuncId g : x.callees) waiting[g].push_back(part);
+            all = false;
+        }
+        return all;
+    };
+    while (!todo.empty()) {
+        const uint32_t n = todo.begin()->first;
+        const uint32_t more = n % GUESS + 1 < GUESS ? n + 1 : n;
+        Level level = std::move(todo.begin()->second);
+        todo.erase(todo.begin());
+        for (const Way& w : level.weigh) {
+            const uint32_t* in = inside.get(w.at);
+            const uint32_t* own = starts.get(w.at);
+            const bool bad = in && (!own || *in < *own);
+            if (bad) out.wrong.emplace(w.by, w.at);
+            if ((!bad || stays(jumps[w.by].loc, w.at)) && w.to != NOBODY) level.sure.push_back({w.to});
+        }
+        while (!level.sure.empty()) {
+            const Part part = level.sure.back();
+            level.sure.pop_back();
+            const ScopeId s = part.scope;
+            const Scope& x = sc[s];
+            const auto follow = [&](Loc from, ScopeId to, Loc at) {
+                if (from == without) return;
+                const Proof p = proof_of(s, from, at);
+                if (p == Proof::Likely && more > n && addr_of(at) < 0x8000) {
+                    for (const JumpId id : x.jumps) {
+                        if (jumps[id].loc == from && jumps[id].targets.contains(at)) todo[more].weigh.push_back({to, id, at});
+                    }
+                } else if (p == Proof::Guess) {
+                    todo[n + GUESS].sure.push_back({to});
+                } else if (p == Proof::Likely && more > n) {
+                    todo[more].sure.push_back({to});
+                } else {
+                    level.sure.push_back({to});
+                }
+            };
+            const auto leave = [&](const Edge& e) {
+                const bool after = e.kind == EdgeKind::AfterCall || e.kind == EdgeKind::Return;
+                if (!after || is_back(e.from, {s, 0, &e})) follow(e.from, e.to, sc[e.to].loc);
+            };
+            if (part.edge) {
+                leave(*part.edge);
+                continue;
+            }
+            if (x.loc == EXIT) {
+                if (!ended.insert(x.func)) continue;
+                const auto held = waiting.extract(x.func);
+                if (!held.empty()) level.sure.insert(level.sure.end(), held.mapped().begin(), held.mapped().end());
+                continue;
+            }
+            if (!x.entry || out.end.contains(s) || (part.at == 0 && out.start.contains(s))) continue;
+            if (part.at == 0) out.start.insert(s, n);
+            // A part that waited for the call before it only goes on if all of its calls are back.
+            bool stopped_at_call = part.at > 0 && !is_back(x.instrs[part.at - 1].loc, part);
+            for (size_t k = part.at; k < x.instrs.size() && !stopped_at_call; k++) {
+                const Instr& i = x.instrs[k];
+                if (!x.dead && i.addr() < 0x8000) {
+                    starts.get_or(i.loc, [&] { return n; });
+                    for (uint8_t b = 1; b < i.len; b++) inside.get_or(i.loc + b, [&] { return n; });
+                }
+                for (const SiteId site : x.sites) {
+                    if (sites[site].loc != i.loc) continue;
+                    for (const FuncId g : sites[site].callees) follow(i.loc, f[g].first(), f[g].entry);
+                }
+                stopped_at_call = k + 1 < x.instrs.size() && !is_back(i.loc, {s, k + 1});
+            }
+            if (stopped_at_call) continue;
+            out.end.insert(s, n);
+            for (const Edge& e : x.succ) leave(e);
+            for (const JumpId id : x.jumps) {
+                for (const auto& [at, _] : jumps[id].withheld) todo[more].weigh.push_back({NOBODY, id, at});
+            }
+        }
+    }
+    return out;
+}
+
+/// Leave out `Likely` targets that point into the middle of an instruction of code that needs
+/// fewer of them on the way there. Whenever nothing else changes any more, all of them are judged
+/// anew, also those that were left out before.
+bool Analyzer::weigh_targets() {
+    const Weighed all = by_doubt();
+    bool changed = false;
+    std::set<std::pair<Loc, Loc>> now;
+    for (const auto& [id, at] : all.wrong) {
+        Jump& j = jumps[id];
+        const auto t = j.targets.find(at);
+        if (t == j.targets.end() || stays(j.loc, at)) continue;
+        j.withheld.insert_or_assign(at, t->second);
+        j.targets.erase(t);
+        now.emplace(j.loc, at);
+        say_withheld(j);
+        rewalk(j.scope);
+        changed = true;
+    }
+    // All others come back, also if the way to their jump is not known at the moment.
+    for (const JumpId id : live_jumps()) {
+        Jump& j = jumps[id];
+        std::erase_if(j.withheld, [&](const auto& t) {
+            if (all.wrong.contains({id, t.first})) return false;
+            j.targets.insert(t);
+            rewalk(j.scope);
+            changed = true;
+            return true;
+        });
+    }
+    for (const auto& x : now) left_out[x]++;
+    return changed;
+}
+
+/// A target can decide itself about what speaks against it, for example by what the code there
+/// stores. Then it would come and go forever, and there is no telling, so it stays.
+bool Analyzer::stays(Loc jump, Loc target) const {
+    const auto x = left_out.find({jump, target});
+    return x != left_out.end() && x->second >= MAX_LEFT_OUT;
+}
+
+/// What `weigh_targets` left out stays out until it says otherwise, or until the jump no longer
+/// leads there or certainly does.
+void Analyzer::keep_out(Jump& j, Found& found) {
+    std::erase_if(j.withheld, [&](auto& t) {
+        const auto now = found.targets.find(t.first);
+        if (now == found.targets.end()) return found.complete;
+        if (now->second == Proof::Proven) return true;
+        t.second = now->second;
+        found.targets.erase(now);
+        return false;
+    });
+}
+
+/// Without these targets the list is not complete, and the listing says so.
+void Analyzer::say_withheld(Jump& j) const {
+    std::erase_if(j.withheld, [&](const auto& t) { return j.targets.contains(t.first); });
+    const auto kept = std::count_if(j.targets.begin(), j.targets.end(), [&](const auto& t) {
+        return t.second == Proof::Likely && stays(j.loc, t.first);
+    });
+    const auto say = [&](size_t n, const std::string& what) {
+        // The number can have changed since it was said last.
+        if (const size_t end = j.problem ? j.problem->find(what) : std::string::npos; end != std::string::npos) {
+            const size_t before = j.problem->rfind("; ", end);
+            const size_t from = before == std::string::npos ? 0 : before;
+            j.problem->erase(from, end + what.size() - from);
+            if (from == 0 && j.problem->starts_with("; ")) j.problem->erase(0, 2);
+            if (j.problem->empty()) j.problem.reset();
+        }
+        if (n == 0) return;
+        j.complete = false;
+        j.problem = (j.problem ? *j.problem + "; " : "") + std::format("{} {}", n, what);
+    };
+    say(j.withheld.size(), "left out that would start inside instructions of better code");
+    say(static_cast<size_t>(kept), "may start inside instructions of better code");
+}
+
 std::vector<JumpId> Analyzer::live_jumps() const {
     std::vector<JumpId> out;
     for (const ScopeId s : live_scopes()) {
@@ -3442,13 +3664,13 @@ std::optional<uint32_t> Analyzer::code_starts(Loc from, Loc to, JumpId seen_by) 
 /// Whether code starts somewhere from `from` to `to` that is there without any target of this
 /// jump, and that can be relied on at least as much as the jump.
 bool Analyzer::code_without(Loc from, Loc to, JumpId id) const {
-    const auto known = doubts(jumps[id].loc);
-    const uint32_t* mine = known.get(jumps[id].scope);
+    const Weighed known = by_doubt(jumps[id].loc);
+    const uint32_t* mine = known.end.get(jumps[id].scope);
     if (!mine || *mine >= GUESS) return false;
     const auto live = live_scopes();
     return std::any_of(live.begin(), live.end(), [&](ScopeId s) {
         if (sc[s].loc < from || sc[s].loc > to || sc[s].dead) return false;
-        const uint32_t* d = known.get(s);
+        const uint32_t* d = known.start.get(s);
         return d && *d <= *mine;
     });
 }
@@ -3460,7 +3682,7 @@ bool Analyzer::find_pointers(Values& v) {
     const bool grown = !(call_stack == stack_then);
     stack_then = call_stack;
     FxMap<E, PMap> by_address;
-    FxSet<E> wide;
+    FxSet<E> wide, fleeting;
     FxMap<Key, FxSet<E>> stored;
     FxMap<FuncId, FxSet<E>> led_elsewhere;
     for (const ScopeId s : live_scopes()) {
@@ -3501,7 +3723,7 @@ bool Analyzer::find_pointers(Values& v) {
                 PMap others = cells;
                 call_stack.each([&](Key k, int size, Content) { others.erase(k, size); });
                 if (!only && !others.empty()) cells = std::move(others);
-                if (only != p.only || narrow != p.narrow || !(cells == p.cells) || in_video_memory(now) != in_video_memory(p.reach)) {
+                if (only != p.only || narrow != p.narrow || !(cells == p.cells) || can_lose(now, opt.cgb) != can_lose(p.reach, opt.cgb)) {
                     changed = true;
                     rewalk(s);
                     led_elsewhere[sc[s].func].insert(addr);
@@ -3510,6 +3732,7 @@ bool Analyzer::find_pointers(Values& v) {
             }
             by_address[addr].overlay(p.cells);
             if (!p.narrow) wide.insert(addr);
+            if (can_lose(p.reach, opt.cgb)) fleeting.insert(addr);
         }
         for (const auto& [addr, val] : sc[s].wild_values) {
             const Pointer* p = pointers.get({s, addr});
@@ -3520,7 +3743,7 @@ bool Analyzer::find_pointers(Values& v) {
             });
         }
     }
-    leads = {leads.banks, std::move(by_address), std::move(wide), {}};
+    leads = {leads.banks, std::move(by_address), std::move(wide), {}, std::move(fleeting)};
     for (const auto& [_, cells] : leads.to) leads.all.overlay(cells);
     for (const auto& [k, vals] : stored) {
         auto& old = loose[k];
@@ -3576,6 +3799,7 @@ std::optional<Solved> Analyzer::finish(Values& v, JumpId id) {
         if (out_of_time()) return std::nullopt;
         const Solved s = v.solve(id, slots[0], slots[1], conds, ar.is(slots[2], 0) ? std::nullopt : std::optional(slots[2]));
         out.truncated = out.truncated || s.truncated || s.rows.empty();
+        out.half_changed |= s.half_changed;
         if (out.rows.size() + s.rows.size() > 4096) return std::nullopt;
         for (const auto& [row, unlimited] : s.rows) {
             const auto [at, fresh] = out.rows.emplace(row, unlimited);
@@ -3630,6 +3854,7 @@ bool Analyzer::follow_pointers() {
         }
         Found found = find_targets(id, solved);
         Jump& j = jumps[id];
+        keep_out(j, found);
         const size_t n = j.targets.size();
         // A search along the paths that did not get to its end can have found values that the
         // address never has: a loop that looks for the end of a text could stop anywhere.
@@ -3645,6 +3870,7 @@ bool Analyzer::follow_pointers() {
         if (!solved.truncated) j.problem = std::move(found.problem);
         j.complete = found.all;
         add_witnessed(j);
+        say_withheld(j);
         if (gone > 0 || j.targets.size() > n) {
             changed = true;
             rewalk(j.scope);
@@ -3834,6 +4060,9 @@ bool Analyzer::still_valid(const Jump::Cached& c, const Stores& all) const {
     for (const auto& [k, n] : c.deps.cells) {
         if (uses_of(k, all) != n) return false;
     }
+    for (const auto& [k, version] : c.deps.words) {
+        if (neighbors.version(k) != version) return false;
+    }
     return true;
 }
 
@@ -3968,6 +4197,7 @@ bool Analyzer::resolve_jumps() {
         Found found = find_targets(id, by_sets ? *jumps[id].by_sets : cached->result);
         Jump& j = jumps[id];
         j.solved = std::move(cached);
+        keep_out(j, found);
         j.problem = std::move(found.problem);
         j.complete = found.all;
         const auto same_keys = [](const Targets& a, const Targets& b) {
@@ -3985,6 +4215,7 @@ bool Analyzer::resolve_jumps() {
         }
         for (const auto& [to, proof] : found.targets) j.targets.insert_or_assign(to, proof);
         add_witnessed(j);
+        say_withheld(j);
         const bool fresh = !same_keys(old, j.targets);
         if (fresh) {
             changed = true;

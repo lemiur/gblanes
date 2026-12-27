@@ -138,7 +138,21 @@ Decisions worth knowing:
 - An address in two cells can also change by half: if one byte is stored through a pointer
   that can hit either of them, or two bytes one cell before or after it. While a loop clears
   such an address, half of it is left for a moment. If nothing else speaks against the values
-  of a jump, it is assumed not to use that.
+  of a jump, it is assumed not to use that. If a pointer can hit
+  either half, a jump does not always list what that gives. Then it says so, and its list is
+  not `complete`.
+- If a routine is called with interrupts off, its cells are taken to hold what the caller stored
+  in them. A handler can have come in between, before interrupts were turned off. A jump that
+  depends on such a cell says so, and its list is not `complete`. For other instructions that is
+  not mentioned.
+- An interrupt can come between the two stores of such an address, or between the two reads.
+  If its handler reads or stores the address as well, halves can end up together that belong
+  to different ones. That is possible, but usually a mistake: a program that is written with
+  care turns interrupts off, or the handler first looks whether the address is ready, and the
+  analysis does not know that. So these mixtures are no targets. A jump that could use one says
+  so, and its list is not `complete`. The same goes for another task that gets its turn between
+  the two halves. For addresses of data that is not mentioned. What is
+  stored over again before anything can read it does not count at all.
 - RAM that the program never writes adds nothing to what is known, also not the RAM of a
   cartridge with a battery. A jump that depends on such a cell can be called `complete`.
 - What is behind one pointer may have changed after a write through another one,
@@ -146,8 +160,13 @@ Decisions worth knowing:
   addresses of both are known and have nothing in common.
 - Each time an instruction reads the hardware it can get something else, also when the
   loop or call around it is executed.
-- The screen can block a store to video memory, so what is read back from there is
-  never taken to be what was stored.
+- The screen can block a store to video memory, and many hardware registers do not give
+  back what was written. So what is read back from there is never taken to be what was
+  stored, also if the address is computed. Only a pointer that could be anywhere is
+  assumed not to lead there, and one that can lead to RAM is assumed not to lead to ROM.
+  Of the RAM of the cartridge it is assumed that it is switched on if a pointer leads
+  there, and that the 4-bit RAM of an MBC2 gives back whole bytes. The top of the listing
+  says so.
 - If the number of rounds of a loop cannot be calculated, the loop is gone through
   with every number that its pointer and counters can have. That is exact, too. Only
   if it depends on something unknown how far a pointer goes, its addresses are an

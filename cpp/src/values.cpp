@@ -224,9 +224,29 @@ void Values::wake(Atom x) {
     if (queued.insert(x)) queue.push_back(x);
 }
 
+/// Note that `x` depends on a word whose halves an interrupt can come between, and with it
+/// everything that depends on `x`.
+void Values::mix(Atom x) const {
+    std::vector<Atom> todo{x};
+    while (!todo.empty()) {
+        const Atom now = todo.back();
+        todo.pop_back();
+        if (!mixed.insert(now)) continue;
+        if (const auto* who = users.get(now)) {
+            for (const Atom& u : *who) todo.push_back(u);
+        }
+    }
+}
+
+/// `user` depends on `x`.
+void Values::uses(Atom user, Atom x) {
+    users[x].insert(user);
+    if (mixed.contains(x)) mix(user);
+}
+
 /// The current set of an atom, noting who has to know when it grows.
 Set Values::get(Atom x, Atom user) {
-    users[x].insert(user);
+    uses(user, x);
     if (const Set* s = sets.get(x)) {
         if (inputs) inputs->emplace_back(x, *s);
         met_cut = met_cut || (*s)->cut;
@@ -320,13 +340,29 @@ std::optional<Values::Atom> Values::atom(E e) const {
         case Op::Concat: {
             const Node hi = ar.node(n.a), lo = ar.node(n.b);
             if (are_halves(n.a, n.b)) return Atom{Atom::Sym, ar.frame_of(hi) == 0 ? e : ar.in_frame_only(e, 0)};
-            if (!is_cell(hi) || !is_cell(lo)) return std::nullopt;
-            if (hi.b == lo.b + 1 && are_words(lo.b)) return Atom{Atom::Word, a.leads.banks.any(lo.b)};
-            if (lo.b == hi.b + 1 && are_words(hi.b)) return Atom{Atom::Swapped, a.leads.banks.any(hi.b)};
-            return std::nullopt;
+            return word_of(hi, lo);
         }
         default: return std::nullopt;
     }
+}
+
+/// The word that two symbols are the halves of, if they are two cells with one number.
+std::optional<Values::Atom> Values::word_of(const Node& hi, const Node& lo) const {
+    if (!is_cell(hi) || !is_cell(lo)) return std::nullopt;
+    const bool up = hi.b == lo.b + 1, down = lo.b == hi.b + 1;
+    const Node& first = up ? lo : hi;
+    if ((!up && !down) || !are_words(first.b)) return std::nullopt;
+    const Atom word{up ? Atom::Word : Atom::Swapped, a.leads.banks.any(first.b)};
+    // What the symbols of a handler or pointer hide is a word as well.
+    Node one = first, two = up ? hi : lo;
+    while (true) {
+        if (a.can_be_mixed(words, one, two)) mix(word);
+        if (one.op != Op::Vol || two.op != Op::Vol) break;
+        const Node below = ar.node(one.a), above = ar.node(two.a);
+        if (!is_cell(below) || !is_cell(above) || below.b != one.b || above.b != two.b) break;
+        one = below, two = above;
+    }
+    return word;
 }
 
 std::vector<Values::Unknown> Values::atoms(std::span<const E> roots) const {
@@ -340,15 +376,9 @@ std::vector<Values::Unknown> Values::atoms(std::span<const E> roots) const {
         const auto lows = ar.symbols(low);
         for (const E h : ar.symbols(high)) {
             for (const E l : lows) {
-                const Node x = ar.node(h), y = ar.node(l);
-                std::optional<Atom> both;
-                if (are_halves(h, l)) {
-                    both = Atom{Atom::Sym, ar.in_frame_only(ar.bin(Op::Concat, h, l), 0)};
-                } else if (is_cell(x) && is_cell(y) && x.b == y.b + 1 && are_words(y.b)) {
-                    both = Atom{Atom::Word, a.leads.banks.any(y.b)};
-                } else if (is_cell(x) && is_cell(y) && y.b == x.b + 1 && are_words(x.b)) {
-                    both = Atom{Atom::Swapped, a.leads.banks.any(x.b)};
-                }
+                const auto both = are_halves(h, l)
+                                      ? std::optional(Atom{Atom::Sym, ar.in_frame_only(ar.bin(Op::Concat, h, l), 0)})
+                                      : word_of(ar.node(h), ar.node(l));
                 if (both) pairs.push_back({*both, h, l, true});
             }
         }
@@ -558,25 +588,22 @@ Values::Values(Analyzer& analyzer, const Stores& stores) : a(analyzer), ar(analy
         const Scope& sc = a.sc[s];
         if (sc.dead) continue;
         if (ran.contains(s)) continue;
-        const auto add = [&](E addr, E val, bool lower, bool upper) {
-            Pointer p{addr, val, sc.conds, lower, upper};
+        const auto add = [&](E addr, E val, bool lower, bool upper, uint8_t exposed) {
+            Pointer p{addr, val, sc.conds, lower, upper, exposed};
             if (!contains(pointers, p)) pointers.push_back(std::move(p));
         };
-        std::vector<std::optional<E>> word(sc.wild_values.size());
-        FxSet<E> upper;
-        for (size_t i = 0; i < sc.wild_values.size(); i++) {
-            const auto [addr, lo] = sc.wild_values[i];
-            for (const auto& [above, hi] : near(sc.wild_values, i)) {
-                if (!ar.follows(addr, above)) continue;
-                word[i] = ar.eval(ar.make(Op::Concat, hi, lo));
-                upper.insert(above);
-                break;
-            }
+        const auto& wild = sc.wild_values;
+        const auto pairs = a.wild_pairs(s);
+        FxSet<E> lower, upper;
+        for (const auto& p : pairs) {
+            lower.insert(wild[p.low].first);
+            upper.insert(wild[p.high].first);
         }
-        for (size_t i = 0; i < sc.wild_values.size(); i++) {
-            const auto [addr, lo] = sc.wild_values[i];
-            add(addr, ar.eval(lo), word[i].has_value(), upper.contains(addr));
-            if (word[i]) add(addr, *word[i], false, false);
+        for (const auto& [addr, val] : wild) add(addr, ar.eval(val), lower.contains(addr), upper.contains(addr), 0);
+        for (const auto& p : pairs) {
+            if (p.over) continue;
+            const E w = ar.make(Op::Concat, wild[p.high].second, wild[p.low].second);
+            add(wild[p.low].first, ar.eval(w), false, false, p.exposed);
         }
     }
     for (size_t n = 0; n < pointers.size(); n++) wake({Atom::Pointer, n});
@@ -1298,6 +1325,8 @@ void Values::spread() {
                     const E val = pointers[p].val;
                     const Set& to = *sets.get({Atom::Pointer, p});
                     if (!to->contains(addr) || (ar.bits(val) > 8) != (x.tag != Atom::Cell)) continue;
+                    const Key k = a.plain_cell(addr);
+                    if (const uint8_t who = pointers[p].exposed; who != 0 && (who & (a.read_by(words, k) | a.stored_by(k))) != 0) mix(x);
                     if (x.tag != Atom::Swapped) {
                         all.push_back({val, {}});
                     } else {
@@ -1419,7 +1448,7 @@ Set Values::value_set(Atom user, E e, const Conds& conds) {
         });
         if (same) {
             work += known->from.size();
-            for (const auto& [x, _] : known->from) users[x].insert(user);
+            for (const auto& [x, _] : known->from) uses(user, x);
             if (inputs) inputs->insert(inputs->end(), known->from.begin(), known->from.end());
             met_cut = met_cut || known->value->cut;
             return known->value;
@@ -1780,10 +1809,12 @@ Set Values::combine(Atom user, E e, std::span<const Pin> env) {
     if (n.op == Op::Concat) {
         const Node h = ar.node(n.a), l = ar.node(n.b);
         if (h.op == Op::Load && l.op == Op::Load && ar.follows(l.a, h.a)) {
-            return fetch_all(user, *combine(user, l.a, env), l.b, env, true);
+            const auto* whole = words.whole.get(SYM | l.a);
+            const bool halves = !whole || !contains(*whole, std::pair{ar.in_frame(l.c, 0), ar.in_frame(h.c, 0)});
+            return fetch_all(user, *combine(user, l.a, env), l.b, env, halves ? Size::Halves : Size::Word);
         }
     }
-    if (n.op == Op::Load) return fetch_all(user, *combine(user, n.a, env), n.b, env, false);
+    if (n.op == Op::Load) return fetch_all(user, *combine(user, n.a, env), n.b, env, Size::Byte);
     const E kids[] = {n.a, n.b, n.c};
     const int count = arity(n.op);
     std::array<Set, 3> choices;
@@ -1879,7 +1910,8 @@ Set Values::combine(Atom user, E e, std::span<const Pin> env) {
 }
 
 /// Everything that can be read at any of these addresses.
-Set Values::fetch_all(Atom user, const Ranges& at, E bank, std::span<const Pin> env, bool word) {
+Set Values::fetch_all(Atom user, const Ranges& at, E bank, std::span<const Pin> env, Size size) {
+    const bool word = size != Size::Byte;
     const uint32_t bits = word ? 16 : 8;
     Ranges out;
     // ROM first: all of it can be looked up.
@@ -1937,6 +1969,9 @@ Set Values::fetch_all(Atom user, const Ranges& at, E bank, std::span<const Pin> 
     for (const uint16_t x : ram.list()) {
         const Key k = a.plain_cell(x);
         if (word && are_words(k)) {
+            // It is not known which code reads it.
+            const Words::Mixed how = a.how_mixed(words, k);
+            if (how.stays || how.seen_by != 0 || (how.in_reading && size == Size::Halves)) mix({Atom::Word, k});
             out.merge(*get({Atom::Word, k}, user));
             continue;
         }
@@ -2006,6 +2041,7 @@ Solved Values::solve(JumpId id, E dest, E bank, const Conds& conds, std::optiona
         spread();
         if (steps == before) break;
     }
+    out.half_changed = mixed.contains(user) ? BY_INTERRUPT : 0;
     met_cut = false;
     if (const auto found = rows(user, roots, conds)) {
         std::set<uint16_t> slots;

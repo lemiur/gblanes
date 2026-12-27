@@ -384,6 +384,31 @@ void registers_do_not_read_back_what_was_written() {
              {{"WorkBank", 0}, {"WorkBankMasked", 0}, {"VideoBank", 0},
               {"TimerControl", 0}, {"TransferSource", 0}, {"TimerModulo", 0}});
 }
+/// The same if the address is computed, also if that is only found out later.
+void registers_behind_pointers_do_not_read_back() {
+    const Result r = analyze("regptr");
+    const auto reads = [&](const std::string& label, const std::string& wanted) {
+        for (const std::string& l : lines(r.text)) {
+            if (l.starts_with("    ") && l.find("; " + r.at(label) + " ") != std::string::npos) {
+                check(l.find(wanted) != std::string::npos, label + ": '" + wanted + "' not found in " + l);
+                return;
+            }
+        }
+        check(false, label + " was not found:\n" + r.text);
+    };
+    for (const char* label : {"Sound.back", "Timer.back", "Row.back", "Grows.back"}) reads(label, "A = [HL");
+    reads("Stack.back", "DE = word[HL_in");
+    // Memory does.
+    reads("Ram.back", "A = B_in");
+}
+/// A pointer to an object can seem to be zero, too. Then nothing would be stored, but it is
+/// assumed that this does not happen, and the listing says so.
+void pointers_to_ram_are_not_zero() {
+    const Result r = analyze("maybenull");
+    check(line_at(r, "Object").find("A = B_in") != std::string::npos, "not read back: " + line_at(r, "Object"));
+    check(line_at(r, "Rom").find("A = [HL") != std::string::npos, "nothing is stored there: " + line_at(r, "Rom"));
+    r.has("or in ROM as well as in RAM");
+}
 /// Interrupts can arrive until they are switched off, and only those that are enabled.
 void interrupts_have_been_there_before() {
     branches(analyze("quiet"), {"Changed", "ByCall", "ByMask"}, {{"NotYet", 0}, {"Twice", 0}, {"Stored", 0}, {"Masked", 0}});
@@ -531,6 +556,147 @@ void tables_end_where_another_jump_leads() {
     r.only_reached({"First", "Second", "Third", "Command"}, {"Never"});
     r.has("= 00:0177~ 00:017B~ 00:017F~, (some computed table entries are not code)");
 }
+/// Whether the list of the jump at a label is called complete.
+bool has_full_list(const Result& r, const std::string& label) {
+    const size_t jumps = r.json.find("\"indirect_jumps\":");
+    const size_t at = r.json.find("\"at\":\"" + r.at(label) + "\"", jumps);
+    const std::string key = "\"complete\":";
+    const size_t found = at == std::string::npos ? at : r.json.find(key, at);
+    check(jumps != std::string::npos && found != std::string::npos, "no list for " + label);
+    return r.json.compare(found + key.size(), 4, "true") == 0;
+}
+/// Of two addresses that are stored one after the other only the second one counts, if nobody
+/// can look in between.
+void halves_are_put_together_in_order() {
+    const Result r = analyze("inorder");
+    r.only_reached({"Before", "Second"}, {"First", "Mixed"});
+    check(has_full_list(r, "Jump"), "the list is not complete");
+    // The same through a pointer.
+    const Result slots = analyze("slots");
+    slots.has("@" + slots.at("Use") + ", at $0340 $0517\n");
+}
+/// If an interrupt can come between the halves of an address, a jump does not claim to know
+/// all of them.
+void interrupts_come_between_two_halves() {
+    const Result r = analyze("interrupted");
+    r.only_reached({"First", "Second", "OwnB", "HandlerB", "OwnC", "HandlerC", "OwnD", "HandlerD"}, {});
+    const std::string why = "an interrupt can come between the two halves of this address";
+    for (const std::string label : {"JumpA", "JumpB", "JumpC"}) {
+        check(!has_full_list(r, label), label + " is called complete");
+        check(line_at(r, label).find(why) != std::string::npos, "no reason: " + line_at(r, label));
+    }
+    check(has_full_list(r, "JumpD"), "JumpD is not complete");
+    check(line_at(r, "JumpD").find(why) == std::string::npos, "no interrupt comes here: " + line_at(r, "JumpD"));
+}
+/// If the targets for all values of a byte are known, it does not matter where that byte is from.
+void every_byte_is_listed_anyway() {
+    const Result r = analyze("anybyte");
+    r.only_reached({"R0", "R1", "R2", "R3"}, {});
+    check(line_at(r, "Jump").find("an interrupt can come between") == std::string::npos, "it matters: " + line_at(r, "Jump"));
+}
+/// One half can also change alone, by a byte that is stored through a pointer.
+void a_byte_can_change_half_an_address() {
+    const Result r = analyze("halfbyte");
+    r.only_reached({"Whole", "Changed"}, {});
+    check(has_full_list(r, "Jump"), "the list is not complete");
+    // If the pointer can hit either half, the jump says that something is missing.
+    const Result either = analyze("eitherhalf");
+    either.only_reached({"Whole"}, {});
+    check(!has_full_list(either, "Jump"), "the list is called complete");
+    const std::string line = line_at(either, "Jump");
+    check(line.find("can change only one half of this address") != std::string::npos, "no reason: " + line);
+}
+/// A jump is worked out again if a pointer turns out to hit what its caller hands over.
+void pointers_can_be_found_out_late() {
+    const Result r = analyze("latehit");
+    r.only_reached({"Whole", "Both"}, {});
+    check(!has_full_list(r, "Jump"), "the list is called complete");
+}
+/// What a handler leaves can depend on the way through it.
+void handlers_can_leave_one_of_two_addresses() {
+    const Result r = analyze("otherway");
+    r.only_reached({"Before", "One", "Other"}, {"Mixed"});
+    check(has_full_list(r, "Jump"), "the list is not complete");
+}
+/// A handler can store something before interrupts are turned off for a call. That is not
+/// followed, but the jump says so.
+void handlers_were_there_before_a_call() {
+    const Result r = analyze("afterdi");
+    r.only_reached({"Mine", "Fresh"}, {"TooLate"});
+    check(!has_full_list(r, "Jump"), "the list is called complete");
+    const std::string line = line_at(r, "Jump");
+    check(line.find("before a call with interrupts off") != std::string::npos, "no reason: " + line);
+    check(has_full_list(r, "JumpFresh"), "the list of the fresh one is not complete");
+    // The same if the caller only passes on what it got itself.
+    const Result passed = analyze("passedon");
+    passed.only_reached({"Mine"}, {});
+    check(!has_full_list(passed, "Jump"), "the list is called complete");
+}
+/// After a task switch an address can be the one that another task has stored, or half of it if
+/// that task was not done.
+void other_tasks_store_addresses() {
+    const Result r = analyze("taskword");
+    r.only_reached({"First", "Second", "Third", "LowOfFourth", "HighOfFourth", "Fourth"}, {"NewLow", "NewHigh"});
+    check(has_full_list(r, "Jump") && has_full_list(r, "HalfJump"), "a list is not complete");
+    // A handler that switches can come between any two instructions.
+    const Result any = analyze("preempt");
+    any.only_reached({"First", "Second"}, {});
+    check(!has_full_list(any, "Jump"), "the list is called complete");
+    const std::string line = line_at(any, "Jump");
+    check(line.find("an interrupt or another task can come between the two halves") != std::string::npos, "no reason: " + line);
+}
+/// A target from a table without a limit that points into the middle of an instruction is wrong
+/// if that instruction is better known. The list says that something was left out.
+void targets_do_not_start_inside_better_code() {
+    const Result r = analyze("instep");
+    r.only_reached({"Known", "Deeper", "Fine"}, {});
+    r.has("= 00:017B~, (nothing limits the table index; 1 left out that would start inside instructions of better code)");
+}
+/// Two ways into the same bytes are right if both are equally certain.
+void hidden_entries_stay() {
+    const Result r = analyze("instep2");
+    r.only_reached({"WithOne", "WithTwo", "WithThree", "WithFour", "Other"}, {});
+    r.has("00:017D~ 00:0180~ 00:0186~, (nothing limits the table index)");
+}
+/// What speaks against a target can itself rest on one that is left out. Then it comes back.
+void targets_come_back() {
+    const Result r = analyze("instep5");
+    r.only_reached({"Store", "DeepA", "DeepB", "Pick", "Fine"}, {});
+    r.has("= 00:019E~, (nothing limits the table index; 1 left out that would start inside instructions of better code)");
+    r.has("= 00:019E~ 00:01A2~, (nothing limits the table index)");
+    // The code that hides it needs more tables than the target itself.
+    analyze("instep3").has("= 00:0174~ 00:0191~, (nothing limits the table index)");
+}
+/// A target can store what makes the code that speaks against it. It must not come and go forever.
+void contradictions_come_to_an_end() {
+    const Result r = analyze("instep6");
+    r.only_reached({"Store", "DeepA", "DeepB", "Pick", "Fine"}, {});
+    r.has("; 1 may start inside instructions of better code)");
+}
+/// A jump can lack a target that was left out, and what an interrupt mixes. It says both.
+void jumps_say_all_that_is_missing() {
+    const Result r = analyze("twonotes");
+    r.only_reached({"Known", "Deeper", "Fine"}, {});
+    check(!has_full_list(r, "Jump"), "the list is called complete");
+    const std::string line = line_at(r, "Jump");
+    check(line.find("an interrupt can come between the two halves of this address") != std::string::npos, "no interrupt: " + line);
+    check(line.find("1 left out that would start inside instructions of better code") != std::string::npos, "nothing left out: " + line);
+}
+/// Code after a call that only comes back because of a target says nothing against that target.
+void targets_can_lead_back_to_better_code() {
+    const Result r = analyze("instep4");
+    r.only_reached({"Caller", "After"}, {});
+    r.has("= 00:015C~, (nothing limits the table index)");
+}
+/// A routine stores something, and before it returns a handler or another task can change it.
+void calls_tell_what_changed_since() {
+    const Result r = analyze("aftercall");
+    r.only_reached({"Two", "ByHandler"}, {"One"});
+    check(has_full_list(r, "Jump"), "the list is not complete");
+    // The saved stack pointer looked like that of the same task. So the call that switches was
+    // executed, as if no other task had run.
+    analyze("taskturns").only_reached({"Own", "First", "Second", "Mixed"}, {});
+}
 /// A handler that pushes the address of a soft reset and returns there never comes back.
 void handlers_can_start_the_program_over() {
     const Result r = analyze("softreset");
@@ -666,7 +832,7 @@ void a_time_limit_still_gives_a_labelled_result() {
 }
 
 void json_is_well_formed() {
-    for (const std::string name : {"merge", "calls", "hram", "states", "tables", "banks", "ints", "stack", "far", "ramtable", "unread", "pointers", "bounds", "byhand", "tableend", "copies", "contradict", "rounds", "halfpatch", "alias", "polls", "repeats", "wide", "handover", "shared", "turns", "twocopies", "rambanks", "rammode", "quiet", "clobber", "scratch", "copyloop", "doubts", "noreturn", "hook", "workbank", "readback", "pushedback", "overread", "otherbank", "nested", "helper", "checked", "oldbank", "chain", "onehalf", "whichtable", "jumprow", "gaps", "shifted", "filler", "manychecks", "joined", "comeback", "twotasks", "between", "notask", "apart", "cleared", "mixture", "softreset", "newstart", "guessedway", "bankzero", "scenes", "offsets", "behind", "twopages", "secondpage", "midway", "halves", "sharedend"}) {
+    for (const std::string name : {"merge", "calls", "hram", "states", "tables", "banks", "ints", "stack", "far", "ramtable", "unread", "pointers", "bounds", "byhand", "tableend", "copies", "contradict", "rounds", "halfpatch", "alias", "polls", "repeats", "wide", "handover", "shared", "turns", "twocopies", "rambanks", "rammode", "quiet", "clobber", "scratch", "copyloop", "doubts", "noreturn", "hook", "workbank", "readback", "pushedback", "overread", "otherbank", "nested", "helper", "checked", "oldbank", "chain", "onehalf", "whichtable", "jumprow", "gaps", "shifted", "filler", "manychecks", "joined", "comeback", "twotasks", "between", "notask", "apart", "cleared", "mixture", "softreset", "regptr", "maybenull", "inorder", "slots", "interrupted", "halfbyte", "eitherhalf", "otherway", "latehit", "afterdi", "passedon", "taskword", "preempt", "aftercall", "taskturns", "anybyte", "newstart", "guessedway", "bankzero", "scenes", "offsets", "behind", "twopages", "secondpage", "instep", "instep2", "instep3", "instep4", "instep5", "instep6", "twonotes", "midway", "halves", "sharedend"}) {
         std::string open;
         bool text = false, escaped = false;
         for (const char c : analyze(name).json) {
@@ -707,7 +873,7 @@ int main(int argc, char** argv) {
                       TEST(waiting_can_take_any_number_of_rounds), TEST(every_reading_is_its_own),
                       TEST(wide_stores_count_everywhere), TEST(shared_code_lists_every_address), TEST(calls_hand_over_what_pointers_changed),
                       TEST(rounds_and_calls_are_told_apart), TEST(copies_read_for_themselves), TEST(banks_of_ram_are_told_apart),
-                      TEST(registers_do_not_read_back_what_was_written), TEST(pushed_addresses_are_returned_to), TEST(wide_tables_end_at_nonsense), TEST(tables_behind_calls_are_no_code), TEST(calls_of_the_routine_at_38_are_no_filler), TEST(early_checks_are_not_forgotten), TEST(shared_calls_are_left_by_each_routine), TEST(what_comes_back_twice_can_be_different), TEST(tasks_do_not_share_registers), TEST(cells_change_before_a_call_returns_again), TEST(switches_in_false_code_are_forgotten), TEST(helpers_go_back_to_their_call), TEST(a_row_of_jumps_is_a_table), TEST(gaps_in_wide_tables_are_filled), TEST(half_an_address_can_change), TEST(clearing_an_address_does_not_hide_it), TEST(lists_of_scripts_end_where_the_first_one_starts), TEST(lists_end_there_with_an_offset_as_well), TEST(slots_behind_a_table_are_no_entries), TEST(each_table_of_a_jump_is_read_to_its_end), TEST(shared_code_is_shown_where_it_is_certain), TEST(half_an_address_is_no_table_entry), TEST(a_table_seen_from_the_middle_ends_where_its_code_starts), TEST(tables_end_where_another_jump_leads), TEST(handlers_can_start_the_program_over), TEST(the_start_has_no_caller), TEST(checks_can_choose_a_table), TEST(one_return_can_make_several_calls), TEST(checks_count_after_paths_meet), TEST(banks_are_mostly_restored),
+                      TEST(registers_do_not_read_back_what_was_written), TEST(registers_behind_pointers_do_not_read_back), TEST(pointers_to_ram_are_not_zero), TEST(pushed_addresses_are_returned_to), TEST(wide_tables_end_at_nonsense), TEST(tables_behind_calls_are_no_code), TEST(calls_of_the_routine_at_38_are_no_filler), TEST(early_checks_are_not_forgotten), TEST(shared_calls_are_left_by_each_routine), TEST(what_comes_back_twice_can_be_different), TEST(tasks_do_not_share_registers), TEST(cells_change_before_a_call_returns_again), TEST(switches_in_false_code_are_forgotten), TEST(helpers_go_back_to_their_call), TEST(a_row_of_jumps_is_a_table), TEST(gaps_in_wide_tables_are_filled), TEST(half_an_address_can_change), TEST(halves_are_put_together_in_order), TEST(interrupts_come_between_two_halves), TEST(every_byte_is_listed_anyway), TEST(a_byte_can_change_half_an_address), TEST(pointers_can_be_found_out_late), TEST(handlers_can_leave_one_of_two_addresses), TEST(handlers_were_there_before_a_call), TEST(other_tasks_store_addresses), TEST(calls_tell_what_changed_since), TEST(clearing_an_address_does_not_hide_it), TEST(lists_of_scripts_end_where_the_first_one_starts), TEST(lists_end_there_with_an_offset_as_well), TEST(slots_behind_a_table_are_no_entries), TEST(each_table_of_a_jump_is_read_to_its_end), TEST(shared_code_is_shown_where_it_is_certain), TEST(half_an_address_is_no_table_entry), TEST(a_table_seen_from_the_middle_ends_where_its_code_starts), TEST(tables_end_where_another_jump_leads), TEST(targets_do_not_start_inside_better_code), TEST(hidden_entries_stay), TEST(targets_come_back), TEST(contradictions_come_to_an_end), TEST(targets_can_lead_back_to_better_code), TEST(jumps_say_all_that_is_missing), TEST(handlers_can_start_the_program_over), TEST(the_start_has_no_caller), TEST(checks_can_choose_a_table), TEST(one_return_can_make_several_calls), TEST(checks_count_after_paths_meet), TEST(banks_are_mostly_restored),
                       TEST(interrupts_have_been_there_before), TEST(handlers_that_do_not_restore_registers_are_noticed),
                       TEST(scratch_cells_are_followed), TEST(witnessed_targets_are_followed),
                       TEST(pointers_that_move_together_stay_apart), TEST(assumptions_are_listed), TEST(guesses_do_not_lose_registers), TEST(routines_that_do_not_return_are_told_apart), TEST(loops_are_followed_to_their_end),
