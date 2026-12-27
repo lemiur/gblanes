@@ -144,7 +144,9 @@ needs that as well, or two rules can undo each other forever. See
   `State::load` and `State::store` decide what a memory access gives and what it may have
   overwritten. Jumps, calls and returns go through `jump`, `call`, `ret` and `transfer` to `edge`.
 - Code that first loads a new stack pointer starts the program over (`sets_stack`,
-  `start_over`). It is no part of the routine or handler that goes there.
+  `start_over`), and so does a jump to `program_start`. It is no part of the routine or handler
+  that goes there. A `ret` in the start of the program finds no address left by a caller
+  (`is_start`).
 - `under` adds the condition of a branch. If it contradicts the others, the edge is dead: the code
   is walked, but does not count where paths meet.
 - `merge` puts states together. What differs becomes a `Phi`. Only conditions that all parents

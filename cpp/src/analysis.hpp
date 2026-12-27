@@ -649,6 +649,8 @@ private:
     /// How often the end of a scan changed, and where it did so too often.
     FxMap<std::pair<SiteId, FuncId>, int> rescans;
     FxSet<std::pair<SiteId, FuncId>> unsteady;
+    /// Where the program starts, after the jump at `$0100`.
+    std::optional<Loc> program_start;
     /// Locations found to set up the stack, or not to.
     FxMap<Loc, bool> stack_setups;
     FxMap<Spot, std::pair<State, std::optional<Past>>> ran_past;
@@ -735,6 +737,9 @@ private:
     void go(Walk& w, State st, Loc to, EdgeKind kind, Cause cond);
     void start_over(Walk& w, const State& st, const std::vector<Loc>& to, Cause cond);
     bool sets_stack(Loc to);
+    /// Whether this is the program from its start, also after a soft reset. It has no caller
+    /// that could have left an address on the stack.
+    bool is_start(FuncId id) const { return id == MAIN || f[id].entry == program_start; }
     std::optional<E> return_address(const Walk& w, const State& st);
     void tail_call(Walk& w, const State& st, const std::vector<Loc>& to, E back, Cause cond);
     void arrive(Walk& w, State st, E v, Cause cond, bool trusted);

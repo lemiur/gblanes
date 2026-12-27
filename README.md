@@ -158,7 +158,8 @@ Decisions worth knowing:
 - Interrupts are assumed to find the registers the program has while waiting.
 - A jump to code that first loads a new stack pointer never comes back. So a soft reset is no
   part of the interrupt handler that starts it, also if the handler pushes the address and
-  returns there.
+  returns there. The same goes for a jump to where the program starts, whatever it does there
+  before it loads the stack pointer.
 - What a handler changes can have changed for as long as its interrupt is enabled, also if
   the program looks only after `di`. From then on it stays the same. Which interrupts are
   enabled is known if `IE` is.

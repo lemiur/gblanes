@@ -115,8 +115,23 @@ struct Analyzer::Ran {
     bool stored_unknown = false;
 };
 
+/// Where the code at `$0100` jumps to: there is only room for a jump before the header.
+std::optional<Loc> find_start(const Rom& rom) {
+    constexpr Loc ENTRY = 0x100, HEADER = 0x104;
+    for (Loc at = ENTRY; at < HEADER;) {
+        const auto i = decode(at, [&](uint16_t k) { return std::optional(rom.byte(at + k)); });
+        if (!i) break;
+        const Flow flow = i->flow();
+        if (flow.kind == Flow::Jump && !in_switchable(flow.to)) return flow.to;
+        if (flow.kind != Flow::Next) break;
+        at = i->next_addr();
+    }
+    return std::nullopt;
+}
+
 Analyzer::Analyzer(Rom image, Options options)
     : rom(std::make_shared<const Rom>(std::move(image))), opt(std::move(options)), ar(rom) {
+    program_start = find_start(*rom);
     State init = State::at_reset(ar, opt.cgb);
     frames.push_back({0, 0, 0});
     add_func(0x0100, {Kind::Main}, std::move(init));
@@ -1036,8 +1051,10 @@ void Analyzer::start_over(Walk& w, const State& st, const std::vector<Loc>& to, 
 
 /// Whether the code at `to` points the stack somewhere new before using it.
 /// Jumping there from a routine abandons the call stack: it is a soft reset, not
-/// part of the routine.
+/// part of the routine. The same goes for the start of the program, whatever it does before
+/// it loads the stack pointer: the boot ROM leaves nothing there to return to.
 bool Analyzer::sets_stack(Loc to) {
+    if (to == program_start) return true;
     if (const bool* known = stack_setups.get(to)) return *known;
     const auto search = [&] {
         Loc at = to;
@@ -1171,7 +1188,7 @@ void Analyzer::ret(Walk& w, State st, Cause cond) {
     const E v = ar.eval(st.pop(here));
     const Node n = ar.node(v);
     if (n.op == Op::In && n.b == KEY_RET) w.log.touched_return = before;
-    if (!base && origin(w.f).routine && !ar.as_const(v)) {
+    if (!base && !is_start(w.f) && !ar.as_const(v)) {
         // The routine has set the stack pointer to a fixed address. What is there
         // was left by one of its callers.
         transfer(w, st, v, JumpKind::Ret, cond);
@@ -1327,7 +1344,7 @@ void Analyzer::transfer(Walk& w, const State& st, E dest, JumpKind kind, Cause c
     const auto targets = indirect(w, st, dest, kind, cond);
     const Ctx ctx = leave_frames(w, st);
     const auto back = return_address(w, st);
-    const bool fixed_stack = kind == JumpKind::Ret && w.f != MAIN && !ar.base_offset(st.r[reg::SP]).first;
+    const bool fixed_stack = kind == JumpKind::Ret && !is_start(w.f) && !ar.base_offset(st.r[reg::SP]).first;
     const bool pushed = back && by_hand(w, st, *back);
     std::vector<Loc> routines, left;
     for (const Loc to : targets) {
