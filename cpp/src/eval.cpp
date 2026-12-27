@@ -156,6 +156,7 @@ std::vector<Analyzer::WildPair> Analyzer::wild_pairs(ScopeId s) const {
 Words Analyzer::words() {
     Words out;
     for (const auto& [k, all] : run_words) {
+        if (!can_be_word(k)) continue;
         for (const uint16_t w : all) {
             stored_words.insert(w);
             const E lo = ar.k(w & 0xFF);
@@ -207,6 +208,7 @@ Words Analyzer::words() {
             }
             for (const bool low : {true, false}) {
                 const Key at = low ? k : k - 1, other = low ? k + 1 : k - 1;
+                if (!can_be_word(at)) continue;
                 // The other half, if it was stored right before this one.
                 std::optional<size_t> with;
                 for (size_t n = i; n-- > first && n + 2 >= i && !with;) {
@@ -287,10 +289,15 @@ Words Analyzer::words() {
             paired.insert(p.high);
             // Two bytes can also hit one half, and the cell before the word or after it.
             const auto& words = hit_by(wild[p.low].first);
-            if (p.over || words.empty() || !one_place(wild[p.low].first)) continue;
+            // At the end of a copy of RAM the second byte goes to another cell than the next one.
+            const auto& next = hit_by(wild[p.high].first);
+            if (p.over || (words.empty() && next.empty()) || !one_place(wild[p.low].first)) continue;
             for (const auto& [k, where] : words) {
                 if ((where & BEFORE) != 0) add(out.either[0], k, wild[p.high].second);
                 if ((where & HIGH) != 0) add(out.either[1], k, wild[p.low].second);
+            }
+            for (const auto& [k, where] : next) {
+                if ((where & LOW) != 0) add(out.either[0], k, wild[p.high].second);
             }
         }
         for (size_t i = 0; i < wild.size(); i++) {
@@ -1071,21 +1078,28 @@ std::optional<std::vector<Analyzer::Alternative>> Analyzer::expand(const Alterna
             // Reached RAM through a pointer that is known by now.
             const auto a = ar.as_const(n.a);
             if (!a || *a < 0x8000 || !reads_back(*a, opt.cgb)) return std::nullopt;
+            // A search that comes to the copy of work RAM has most likely joined two halves that never
+            // belong together. What lies there is no table, so the list stays open instead.
+            if (Rom::in_copy(*a)) return std::nullopt;
+            const auto read = [&](E v) {
+                return rom->keeps_half(*a) ? ar.eval(half_kept(ar, v, ar.sym(Op::Hw, *a, ar.in_frame(n.c, 0), 0))) : v;
+            };
             // What that cell holds in the scope that reads it.
             if (in_scope) {
                 const auto vals = seen_at(ar.in_frame(n.c, 0), *a, home.func);
                 if (vals.size() == 1) {
-                    is(ar.in_frame_only(vals[0], mine));
+                    is(ar.in_frame_only(read(vals[0]), mine));
                     break;
                 }
                 if (!vals.empty()) {
-                    for (const E v : vals) becomes(v, fresh);
+                    for (const E v : vals) becomes(read(v), fresh);
                     break;
                 }
             }
             const Key k = plain_cell(*a);
             used_cell(k, all);
-            const std::vector<E> vals = stored(k);
+            std::vector<E> vals = stored(k);
+            for (E& v : vals) v = read(v);
             if (!any_of(vals)) return std::nullopt;
             break;
         }

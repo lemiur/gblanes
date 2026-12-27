@@ -59,6 +59,10 @@ struct Rom {
     uint8_t cart_type = 0;
     /// How many banks of RAM the cartridge has, going by its header.
     uint8_t ram_banks = 0;
+    /// How many cells the RAM of an MBC2 has.
+    static constexpr uint16_t HALF_CELLS = 0x200;
+    /// How far most of work RAM is from its copy, which starts at `$E000`.
+    static constexpr uint16_t ECHO = 0x2000;
 
     /// Throws `Error` if this is not a ROM the analyzer can handle.
     explicit Rom(std::vector<uint8_t> image);
@@ -79,6 +83,19 @@ struct Rom {
 
     /// Whether the cartridge is large enough to use the high bank register.
     bool has_high_bank() const;
+
+    /// Whether RAM at `a` only keeps the lower four bits of a byte: the RAM built into an MBC2.
+    /// Nothing drives the other four lines when it is read, so they can be anything.
+    bool keeps_half(uint16_t a) const { return mbc == Mbc::Mbc2 && a >= 0xA000 && a < 0xC000; }
+    /// The first address of the cell at `a`. `$E000-$FDFF` is `$C000-$DDFF` once more, and the
+    /// 512 cells of an MBC2 repeat all the way to `$BFFF`.
+    uint16_t first_address(uint16_t a) const {
+        if (in_copy(a)) return static_cast<uint16_t>(a - ECHO);
+        return keeps_half(a) ? static_cast<uint16_t>(0xA000 | (a % HALF_CELLS)) : a;
+    }
+
+    /// Whether `a` is in the copy of work RAM.
+    static bool in_copy(uint16_t a) { return a >= 0xC000 + ECHO && a < 0xFE00; }
 
     /// Whether the RAM bank register can also select a clock.
     bool has_clock() const { return cart_type == 0x0F || cart_type == 0x10; }

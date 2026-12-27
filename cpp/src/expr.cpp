@@ -797,6 +797,14 @@ E Arena::simplify(Op op, E a, E b, E c) {
                         if ((*w & v) == 0) return mk(op, na.a, b, 0);
                         if ((*w & v) == v) return b;
                     }
+                    // One of two halves that were put together. `settle` finds that as well, but only
+                    // after trying all values.
+                    const Node x = node(na.a), y = node(na.b);
+                    if (x.op == Op::And && y.op == Op::And && is_symbol(node(x.a).op) && is_symbol(node(y.a).op)) {
+                        const auto p = as_const(x.b), q = as_const(y.b);
+                        if (p && q && (*p & v) == *p && (*q & v) == 0) return na.a;
+                        if (p && q && (*p & v) == 0 && (*q & v) == *q) return na.b;
+                    }
                 }
                 if (op == Op::Or && na.op == Op::And) {
                     if (const auto w = as_const(na.b); w && (*w | v) == 0xFF) return mk(op, na.a, b, 0);

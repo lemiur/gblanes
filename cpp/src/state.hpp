@@ -133,6 +133,8 @@ struct Leads {
     PMap all;
     /// Addresses where something else can be read than what was stored: see `can_lose`.
     FxSet<E> fleeting;
+    /// Addresses where only the lower half of it is certain to be the same: see `can_halve`.
+    FxSet<E> halved;
 
     /// All cells an address can lead to. Null if that is not known.
     const PMap* of(E addr) const { return wide.contains(addr) ? nullptr : to.get(addr); }
@@ -273,6 +275,10 @@ Content content_of(const Arena& ar, Key k, E v);
 
 /// Whether what is stored at one of these addresses can be something else when it is read.
 bool can_lose(const Ranges& reach, bool cgb);
+/// Whether one of these addresses only keeps the lower four bits of what is stored there.
+bool can_halve(const Rom& rom, const Ranges& reach);
+/// What is read where only the lower half of `v` was kept. `open` stands for the upper half.
+E half_kept(Arena& ar, E v, E open);
 
 /// ASTs for every register, plus the memory cells written so far. A cell that is
 /// absent still holds whatever it held when the routine was entered; this is the
@@ -393,6 +399,8 @@ private:
     }
     /// The cell that RAM address `a` refers to.
     Key cell_at(Env& env, uint16_t a) const;
+    /// Like `read8`. If only half of what the cell holds can be read, `whole` is all of it.
+    E read(Env& env, E addr, std::optional<E>& whole) const;
     void store(Env& env, E addr, E v);
     void write_mbc(Env& env, uint16_t a, E v);
     void set_pair(Arena& ar, int i, E v);

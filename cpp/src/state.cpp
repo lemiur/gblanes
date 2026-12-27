@@ -51,9 +51,6 @@ std::optional<uint8_t> io_after_boot(uint16_t a, bool cgb) {
     }
 }
 
-/// `$E000-$FDFF` mirrors `$C000-$DDFF`.
-uint16_t unecho(uint16_t a) { return a >= 0xE000 && a < 0xFE00 ? static_cast<uint16_t>(a - 0x2000) : a; }
-
 E offset(Arena& ar, E e, uint16_t by) { return ar.make(Op::Add16, e, ar.k(by)); }
 
 /// Trees that have grown too large are read, which usually makes them small. What
@@ -167,8 +164,11 @@ bool State::may_meet(const Arena& ar, const Leads& leads, E a, E b) {
     if (a == b) return true;
     const auto [x, i] = ar.base_offset(a);
     const auto [y, j] = ar.base_offset(b);
-    // Most of work RAM can be used at two addresses.
-    if (x == y) return ((i - j) & 0xFFFF) == 0x2000 || ((j - i) & 0xFFFF) == 0x2000 || i == j;
+    if (x == y) {
+        // Most of work RAM can be used at two addresses, and RAM that keeps half bytes at many.
+        if (((i - j) & 0xFFFF) == Rom::ECHO || ((j - i) & 0xFFFF) == Rom::ECHO || i == j) return true;
+        if (ar.rom->mbc != Mbc::Mbc2 || (i - j) % Rom::HALF_CELLS != 0) return false;
+    }
     const PMap* mine = leads.of(a);
     const PMap* theirs = leads.of(b);
     return !mine || !theirs || share_cells(*mine, *theirs);
@@ -353,7 +353,7 @@ std::vector<Key> Banks::alike(Key k) const {
 
 Key State::key_of(Arena& ar, const Leads& leads, bool cgb, std::optional<uint8_t> wram_bank, uint16_t a,
                   const std::function<E(Key)>& at) const {
-    a = unecho(a);
+    a = ar.rom->first_address(a);
     const auto select = [&](E e, uint16_t mask) {
         const auto v = ar.number(e);
         return static_cast<uint8_t>(v ? *v & mask : Banks::ANY);
@@ -554,12 +554,29 @@ bool can_lose(const Ranges& reach, bool cgb) {
     return false;
 }
 
+bool can_halve(const Rom& rom, const Ranges& reach) {
+    // Like above, an address that could be anywhere says nothing.
+    if (rom.mbc != Mbc::Mbc2 || reach.size() == 0x10000) return false;
+    return std::any_of(reach.runs().begin(), reach.runs().end(), [](const auto& r) { return r.first < 0xC000 && r.last >= 0xA000; });
+}
+
+E half_kept(Arena& ar, E v, E open) {
+    const E low = ar.make(Op::And, v, ar.k(0x0F));
+    const E high = ar.make(Op::And, open, ar.k(0xF0));
+    return ar.make(Op::Or, low, high);
+}
+
 bool State::unsure(Env& env, Key k) const {
     const uint8_t who = env.handlers.write(env.leads.banks, k);
     return is_blurred(env.leads, k) || (who != 0 && (who & arriving(env)) != 0) || may_be_hit(env.ar, env.leads, k);
 }
 
 E State::read8(Env& env, E addr) const {
+    std::optional<E> whole;
+    return read(env, addr, whole);
+}
+
+E State::read(Env& env, E addr, std::optional<E>& whole) const {
     Arena& ar = env.ar;
     // What the code sees of the words that it is storing.
     const auto looks = [&](Key k) {
@@ -579,7 +596,15 @@ E State::read8(Env& env, E addr) const {
         const uint8_t* who = env.handlers.behind.get(addr);
         const bool lost =
             env.leads.fleeting.contains(addr) || (!blurred.empty() && blurred.contains(SYM | addr)) || (who && (*who & arriving(env)) != 0);
-        if (const auto c = mem.get(SYM | addr); c && !lost) return tree_of(ar, SYM | addr, *c);
+        const auto from_there = [&] {
+            const E tree = ar.make_load(addr, bank_expr(ar), env.now());
+            env.log.loads.push_back({tree, addr, mem, blurred});
+            return tree;
+        };
+        if (const auto c = mem.get(SYM | addr); c && !lost) {
+            const E v = tree_of(ar, SYM | addr, *c);
+            return env.leads.halved.contains(addr) ? half_kept(ar, v, from_there()) : v;
+        }
         const auto [base, off] = ar.base_offset(addr);
         if (base && env.origin.routine) {
             const uint32_t f = *env.origin.routine;
@@ -601,10 +626,7 @@ E State::read8(Env& env, E addr) const {
             }
             last = quiet ? std::optional(std::pair(addr, now)) : std::nullopt;
         }
-        const E bank = bank_expr(ar);
-        const E tree = ar.make_load(addr, bank, env.now());
-        env.log.loads.push_back({tree, addr, mem, blurred});
-        return tree;
+        return from_there();
     }
     const uint16_t a = *known;
     if (a < 0x8000) {
@@ -632,6 +654,10 @@ E State::read8(Env& env, E addr) const {
     const E v = cell(env, k);
     // A cell that was stored through a pointer can be this one.
     const E now = changed ? ar.sym(Op::Vol, v, k, env.now()) : v;
+    if (ar.rom->keeps_half(a)) {
+        whole = now;
+        return half_kept(ar, now, ar.sym(Op::Hw, a, env.now(), 0));
+    }
     // What was read from the cell next to it can still be there. Then both are one word.
     for (const Key other : {k - 1, k + 1}) {
         const auto c = changed && !env.executing ? mem.get(other) : std::nullopt;
@@ -645,15 +671,16 @@ E State::read8(Env& env, E addr) const {
 }
 
 E State::load(Env& env, E addr) {
-    const E v = read8(env, addr);
-    const Node n = env.ar.node(v);
+    std::optional<E> whole;
+    const E v = read(env, addr, whole), held = whole.value_or(v);
+    const Node n = env.ar.node(held);
     if (n.op != Op::Vol || !is_mem(n.b) || (env.leads.banks.switched(n.b) && !env.leads.banks.selected(n.b)) ||
         n.c == SOMEWHERE || env.ar.at_of(n.c) != env.at)
         return v;
     if ((env.handlers.write(env.leads.banks, n.b) & arriving(env)) != 0 || may_be_hit(env.ar, env.leads, n.b)) return v;
     touch(env, n.b);
     blurred.erase(n.b);
-    mem.insert(n.b, {0, v});
+    mem.insert(n.b, {0, held});
     return v;
 }
 

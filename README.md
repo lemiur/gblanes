@@ -58,13 +58,14 @@ characters is cut off with `…`.
 | `B@00:015E = $01 \| $02` | `B` is a symbol there: paths meet with these ASTs |
 | `[$C000] = $03 + $05 (= $08)` | the AST, and its value if that is known |
 | `[HL_in] = $00, at $C000-$C0FF` | the addresses a pointer can have; `about` is an estimate, or depends on where a table seems to end, `anywhere` means that they are not known; `in steps of 8`: only every eighth of them |
-| `(if 00:0A36 did not change it)` | what was read is only right if the store at `00:0A36`, whose address is not known, missed this cell |
+| `(if 00:0A36 did not change it)` | what was read is only right if the store at `00:0A36`, whose address is not known or seems to run past the end of work RAM, missed this cell |
 | `(if interrupt handlers restore B)` | the program waits here for a handler that restores `B` on one way out, but on another one that is a guess it does not |
 | `[$C100-$C1FF]@00:015E` | a symbol for each of these cells |
 | `A_in` | value when the routine was entered |
 | `A_after@00:0165` | result of the call at that address |
 | `[$FF85]_now@00:016A` | an interrupt handler or a pointer may have changed it before it was read there; for a call: a pointer may have changed it before that |
 | `[LY]@00:0150` | hardware register, read at that address |
+| `[$A000]_open@00:0150` | what was read there in the upper four bits, which the RAM of an MBC2 does not have |
 | `[LY]@00:0150#2` | another reading by the same instruction, in a loop or call that was executed; the number only tells them apart, and the one without a number was the first |
 | `[LY]@00:0150'2` | the same in one copy of a routine that is walked inside its callers |
 | `(other copies differ)` | the code has several such copies, and the line does not hold in all of them. One that is certain is shown before one that is only a guess |
@@ -132,9 +133,11 @@ Decisions worth knowing:
 - After a write through a pointer that can lead to several cells, each of them may
   have changed, also for the routines that are called next. That holds for up to
   8192 addresses, or 256 if they are an estimate. If there are more or none are known,
-  what is known about cells it could hit stays as it is. The listing says so at the
-  top, and marks every read that depends on it. In most games one or two stores are
-  behind nearly all of these marks.
+  what is known about cells it could hit stays as it is. The same goes for the copy of work
+  RAM at `$E000` if the addresses go on into it from work RAM for more than a page: where a
+  loop starts and how often it runs are counted apart, which adds up to too much. The listing
+  says so at the top, and marks every read that depends on it. In most games one or two stores
+  are behind nearly all of these marks.
 - An address in two cells can also change by half: if one byte is stored through a pointer
   that can hit either of them, or two bytes one cell before or after it. While a loop clears
   such an address, half of it is left for a moment. If nothing else speaks against the values
@@ -165,8 +168,14 @@ Decisions worth knowing:
   stored, also if the address is computed. Only a pointer that could be anywhere is
   assumed not to lead there, and one that can lead to RAM is assumed not to lead to ROM.
   Of the RAM of the cartridge it is assumed that it is switched on if a pointer leads
-  there, and that the 4-bit RAM of an MBC2 gives back whole bytes. The top of the listing
-  says so.
+  there. The top of the listing says so.
+- `$E000-$FDFF` is the RAM from `$C000` to `$DDFF` once more. The listing calls each cell by its
+  first address, also if the program uses the second one. Only `at ...` has the address that the
+  program computes.
+- The RAM built into an MBC2 has 512 cells of four bits. They repeat all the way to `$BFFF`,
+  and the listing calls each of them by its first address. The upper four bits are unknown
+  every time a byte is read: nothing drives these lines. They are 1 in most cases, and SameBoy
+  always gives 1, but nothing guarantees that. An address that is stored there is lost.
 - If the number of rounds of a loop cannot be calculated, the loop is gone through
   with every number that its pointer and counters can have. That is exact, too. Only
   if it depends on something unknown how far a pointer goes, its addresses are an

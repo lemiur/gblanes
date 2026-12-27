@@ -172,7 +172,11 @@ private:
     std::optional<Atom> atom(E e) const;
     std::optional<Atom> word_of(const Node& hi, const Node& lo) const;
     std::vector<Unknown> atoms(std::span<const E> roots) const;
-    bool are_words(Key k) const { return words.together.contains(a.leads.banks.any(k)) || word_landing[k >> 8 & 0xFF]; }
+    bool are_words(Key k) const {
+        if (!a.can_be_word(k)) return false;
+        return words.together.contains(a.leads.banks.any(k)) || word_landing[k >> 8 & 0xFF];
+    }
+    bool leads_to(const Ranges& addresses, uint16_t cell) const;
     std::optional<std::vector<Def>> sources(E e);
     bool follows_paths(const Node& n) const;
     std::optional<E> on_stack_of(E e) const;

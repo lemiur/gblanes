@@ -624,6 +624,7 @@ std::optional<Instr> Analyzer::fetch(const State& st, Loc at, Trace* trace) {
         }
         if (!((a >= 0xA000 && a < 0xE000) || (a >= 0xFF80 && a < 0xFFFF))) return std::nullopt;
         const uint16_t cell = static_cast<uint16_t>(a);
+        if (rom->keeps_half(cell)) return std::nullopt;
         const Key k = cell_in(st, cell);
         if (trace && !trace->written.contains(k) && trace->looked_at.insert(k)) {
             trace->found.insert(k, st.mem.get(k).value_or(NOTHING));
@@ -752,6 +753,7 @@ bool Analyzer::walk(ScopeId sid) {
 bool Analyzer::walk_patched(Walk& w, State& st) {
     w.end = {End::NoCode};
     const uint16_t a = addr_of(w.at);
+    if (rom->keeps_half(a)) return false;
     uint8_t op = 0;
     std::optional<uint16_t> stored;
     if (const auto c = st.mem.get(cell_in(st, a)); c && c->kind == 0) stored = ar.number(c->id);
@@ -2821,7 +2823,7 @@ std::map<uint16_t, uint8_t> Analyzer::collect_ram_code() {
     }
     std::map<uint16_t, uint8_t> out;
     for (const auto& [a, x] : seen) {
-        if (!((a >= 0xA000 && a < 0xE000) || (a >= 0xFF80 && a < 0xFFFF))) continue;
+        if (!((a >= 0xA000 && a < 0xE000) || (a >= 0xFF80 && a < 0xFFFF)) || rom->keeps_half(a)) continue;
         uint8_t code = 0;
         int others = 0;
         for (const uint8_t v : x.vals) {
@@ -3177,6 +3179,7 @@ bool Analyzer::find_wram_bank() {
     leads.to.clear();
     leads.wide.clear();
     leads.fleeting.clear();
+    leads.halved.clear();
     leads.all = {};
     handlers = {};
     pointers.clear();
@@ -3684,7 +3687,7 @@ bool Analyzer::find_pointers(Values& v) {
     const bool grown = !(call_stack == stack_then);
     stack_then = call_stack;
     FxMap<E, PMap> by_address;
-    FxSet<E> wide, fleeting;
+    FxSet<E> wide, fleeting, halved;
     FxMap<Key, FxSet<E>> stored;
     FxMap<FuncId, FxSet<E>> led_elsewhere;
     for (const ScopeId s : live_scopes()) {
@@ -3699,6 +3702,9 @@ bool Analyzer::find_pointers(Values& v) {
         for (const E addr : addrs) {
             Pointer& p = pointers[{s, addr}];
             Ranges now = v.reach(s, addr);
+            // No program could return from a stack that only keeps half of an address.
+            const bool on_stack = ar.is_stack_addr(addr);
+            const auto halves = [&](const Ranges& reach) { return !on_stack && can_halve(*rom, reach); };
             if (now != p.reach || grown) {
                 uint8_t& times = moved[{s, addr}];
                 // Later passes know more, so this can shrink. Only if it also grows
@@ -3711,9 +3717,10 @@ bool Analyzer::find_pointers(Values& v) {
                 // An estimate counts if it is narrow enough to mean something.
                 const bool narrow = !now.empty() && now.few();
                 if (narrow) {
+                    const bool too_far = now.leaves_work_ram();
                     for (const auto& r : now.runs()) {
                         for (uint32_t x = std::max<uint32_t>(r.first, 0x8000); x <= r.last; x++) {
-                            if (now.contains(static_cast<uint16_t>(x)))
+                            if (now.contains(static_cast<uint16_t>(x)) && !(too_far && Rom::in_copy(static_cast<uint16_t>(x))))
                                 cells.insert(plain_cell(static_cast<uint16_t>(x)), {1, 0});
                         }
                     }
@@ -3725,7 +3732,8 @@ bool Analyzer::find_pointers(Values& v) {
                 PMap others = cells;
                 call_stack.each([&](Key k, int size, Content) { others.erase(k, size); });
                 if (!only && !others.empty()) cells = std::move(others);
-                if (only != p.only || narrow != p.narrow || !(cells == p.cells) || can_lose(now, opt.cgb) != can_lose(p.reach, opt.cgb)) {
+                if (only != p.only || narrow != p.narrow || !(cells == p.cells) || can_lose(now, opt.cgb) != can_lose(p.reach, opt.cgb) ||
+                    halves(now) != halves(p.reach)) {
                     changed = true;
                     rewalk(s);
                     led_elsewhere[sc[s].func].insert(addr);
@@ -3735,6 +3743,7 @@ bool Analyzer::find_pointers(Values& v) {
             by_address[addr].overlay(p.cells);
             if (!p.narrow) wide.insert(addr);
             if (can_lose(p.reach, opt.cgb)) fleeting.insert(addr);
+            if (halves(p.reach)) halved.insert(addr);
         }
         for (const auto& [addr, val] : sc[s].wild_values) {
             const Pointer* p = pointers.get({s, addr});
@@ -3745,7 +3754,7 @@ bool Analyzer::find_pointers(Values& v) {
             });
         }
     }
-    leads = {leads.banks, std::move(by_address), std::move(wide), {}, std::move(fleeting)};
+    leads = {leads.banks, std::move(by_address), std::move(wide), {}, std::move(fleeting), std::move(halved)};
     for (const auto& [_, cells] : leads.to) leads.all.overlay(cells);
     for (const auto& [k, vals] : stored) {
         auto& old = loose[k];

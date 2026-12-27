@@ -94,6 +94,8 @@ struct Cpu {
         if (a < 0x8000) return rom.byte(loc(bank(), a));
         if (a < 0xA000) return vram[vbank() * 0x2000 + a - 0x8000];
         if (a < 0xC000) {
+            // Nothing drives the upper lines of an MBC2. They are 1 in most cases, but the analysis
+            // must not claim that.
             const auto cell = cart_ram(a);
             return cell ? u8(sram[*cell] | (rom.mbc == Mbc::Mbc2 ? 0xF0 : 0)) : uint8_t{0xFF};
         }

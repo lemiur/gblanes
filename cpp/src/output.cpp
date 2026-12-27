@@ -293,7 +293,10 @@ std::string Analyzer::symbol_name(const Node& n, const std::string& key, FuncId 
 
 std::string Analyzer::show(E root, FuncId within) const {
     std::string text = ar.show(root, [this, within](E, const Node& n) -> std::string {
-        if (n.op == Op::Hw) return key_name(mem_key(0, static_cast<uint16_t>(n.a))) + "@" + ar.show_when(n.b);
+        if (n.op == Op::Hw) {
+            const uint16_t at = static_cast<uint16_t>(n.a);
+            return key_name(mem_key(0, at)) + (rom->keeps_half(at) ? "_open@" : "@") + ar.show_when(n.b);
+        }
         return symbol_name(n, n.op == Op::Init ? key_name(n.a) : key_name(n.b), within);
     });
     if (ar.as_const(root)) return text;
@@ -689,7 +692,8 @@ void Report::disassembly(std::ostream& to) const {
         "in play. A note says how many were only found by an earlier search.\n"
         "; X_after@loc: result of the call there.  X_now@loc: an interrupt or a pointer may have changed it.\n"
         "; Values assume that a store \"at anywhere\", \"at about ...\" or at more than 8192 addresses does not hit a\n"
-        "; cell with a known value; reads that depend on that say \"if loc did not change it\".\n"
+        "; cell with a known value, and that one which goes on from work RAM into its copy at $E000 does not get that far.\n"
+        "; Reads that depend on that say \"if loc did not change it\".\n"
         "; They also assume that what was stored through a pointer that could be anywhere, or in ROM as well as in RAM, is read\n"
         "; back unchanged.\n"
         "; [X]@loc#2: another reading (or call) by the instruction at loc.  X@loc'2: in one copy of a routine walked inside its\n"
@@ -699,7 +703,8 @@ void Report::disassembly(std::ostream& to) const {
         out += "; Values assume that RAM of the cartridge is switched on when a pointer leads there.\n";
     }
     if (a.rom->mbc == Mbc::Mbc2) {
-        out += "; Values assume that a byte in RAM of the cartridge is read back whole. It only has 4 bits, the others can be anything.\n";
+        out += "; RAM of the cartridge has 512 cells, which repeat all the way to $BFFF: [$A000] is the cell at $A200, too. They only\n"
+               "; keep the lower 4 bits of what is stored. X_open@loc: what was read there in the upper 4 bits, which can be anything.\n";
     }
     const std::string about = summary();
     for (size_t at = 0; at < about.size();) {
@@ -998,9 +1003,14 @@ std::vector<Report::Inputs> Report::inputs_of(FuncId id) const {
 /// something about. Follow such stores along the paths, to see which reads depend on that.
 void Report::find_assumptions() {
     constexpr uint16_t ANYWHERE = 0xFFFF;
+    constexpr int COPY = 5;
     for (const auto& [l, lead] : leads) {
-        if (lead.writes && (lead.unknown || !lead.reach.few()))
+        if (!lead.writes) continue;
+        if (lead.unknown || !lead.reach.few()) {
             wild_stores.emplace(l, lead.unknown ? ANYWHERE : lead.reach.areas());
+        } else if (lead.reach.leaves_work_ram()) {
+            wild_stores.emplace(l, uint16_t{1 << COPY});
+        }
     }
     if (wild_stores.empty()) return;
     // By cell: the store that may have changed it since it was last written.
@@ -1020,6 +1030,11 @@ void Report::find_assumptions() {
         part(3, 0xA000, 13);
         part(4, 0xC000, 12);
         part(4, 0xD000, 12);
+        // The copy ends before the sprites.
+        part(COPY, 0xE000, 12);
+        part(COPY, 0xF000, 11);
+        part(COPY, 0xF800, 10);
+        part(COPY, 0xFC00, 9);
         part(9, 0xFF80, 7);
     }
     const auto read_at = [&](const Instr& i) -> std::optional<uint16_t> {
@@ -1046,10 +1061,16 @@ void Report::find_assumptions() {
                 const auto written = writes(effects_of(s, n));
                 if (const auto at = whole ? read_at(i) : std::nullopt; at && *at >= 0xA000) {
                     const auto hit = now.get(a.plain_cell(*at));
-                    // Nothing is claimed about what is unknown anyway.
+                    // Nothing is claimed about what is unknown anyway, such as the upper half of a byte
+                    // in the RAM of an MBC2.
                     const bool open = std::any_of(written.begin(), written.end(), [&](const Stored& w) {
-                        const Op op = a.ar.node(w.e).op;
-                        return w.key < NREG && (op == Op::Vol || op == Op::Load || op == Op::Hw);
+                        if (w.key >= NREG) return false;
+                        Node n = a.ar.node(w.e);
+                        if (a.rom->keeps_half(*at)) {
+                            n = a.ar.node(a.ar.bin(Op::And, a.ar.eval(w.e), a.ar.k(0x0F)));
+                            if (n.op == Op::And) n = a.ar.node(n.a);
+                        }
+                        return n.op == Op::Vol || n.op == Op::Load || n.op == Op::Hw;
                     });
                     if (hit && !open) {
                         const auto [known, fresh] = relies_on.emplace(i.loc, hit->id);

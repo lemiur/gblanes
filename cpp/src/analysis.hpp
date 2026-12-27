@@ -665,10 +665,20 @@ public:
     std::vector<std::pair<FuncId, Registers>> waiting() const;
     Env env(FuncId id, ScopeId scope, Loc at, Log& log);
     /// The cell at a RAM address, whichever bank is selected.
-    Key plain_cell(uint16_t a) const { return leads.banks.any(mem_key(opt.cgb && a >= 0xD000 && a < 0xE000, a)); }
+    Key plain_cell(uint16_t a) const {
+        a = rom->first_address(a);
+        return leads.banks.any(mem_key(opt.cgb && a >= 0xD000 && a < 0xE000, a));
+    }
+    /// Whether the cell behind this one is the same at all addresses that it has. Only then are the
+    /// two halves of a word there. Behind `$DDFF` there is RAM, but not behind `$FDFF`, and `$C000`
+    /// is behind `$BFFF` as well as `$DFFF`. Two cells that keep half a byte are no word either.
+    bool can_be_word(Key k) const {
+        const uint16_t a = static_cast<uint16_t>(k);
+        return !rom->keeps_half(a) && a != 0xBFFF && a != 0xDDFF && plain_cell(static_cast<uint16_t>(a + 1)) == plain_cell(a) + 1;
+    }
     /// The cell at a RAM address with the bank that is selected in `st`.
     Key cell_in(const State& st, uint16_t a) const {
-        if (!leads.banks.switched(a)) return plain_cell(a);
+        if (!leads.banks.switched(rom->first_address(a))) return plain_cell(a);
         return st.key_of(ar, leads, opt.cgb, wram_bank, a, [&](Key k) {
             const auto c = st.is_blurred(leads, k) ? std::nullopt : st.mem.get(k);
             return c ? tree_of(ar, k, *c) : ar.sym(Op::Init, k, 0, 0);

@@ -57,7 +57,10 @@ then this one has gone its own way. The Rust version
 - puts the wrong halves together if two addresses are stored one right after the other
   (`inorder`), and does not notice that an interrupt can come between two halves
   (`interrupted`);
-- expects hardware registers to give back what was written (`tests/roms/readback.asm`);
+- expects hardware registers to give back what was written (`tests/roms/readback.asm`), and
+  the RAM of an MBC2 to have whole bytes and 8192 of them (`halfbytes`). It knows that
+  `$E000-$FDFF` is `$C000-$DDFF` once more, but not for computed addresses or the bank that a
+  Color has from `$F000` on (`echo`, `echobank`);
 - takes what a call leaves behind for certain although other code returns to the same place
   with something else (`comeback`), and the registers of one task for those of the other
   (`twotasks`), and does not know that another task can have stored an address (`taskword`);
@@ -166,9 +169,9 @@ else changes any more (`Jump::latest`). If one of the last searches tried every 
 is none of them, it goes (`Jump::ruled_out`). Otherwise it stays, but is likely at most
 (`Jump::UNCONFIRMED`), and the list is not complete. The listing says how many targets there are
 for which only an earlier search speaks (`outdated`). A target that the last search still finds,
-but only guesses, does not count less than one that it does not find at all: it stays likely, too,
-and the listing says how many are only a guess in the last search. To make all of them guesses
-would be stricter. In
+but only guesses, does not count less than one that it does not find at all (`planted`): it stays
+likely, too, and the listing says how many are only a guess in the last search. To make all of them
+guesses would be stricter. In
 `Kid Dracula` a third less code counted as certain then, and an eighth less of what ran.
 To take all of these out would lose real code (`lookups`), also where a search is complete: that it
 names a value, but not as a target, is only a rule of thumb about tables.
@@ -205,7 +208,11 @@ did not set to a number becomes a symbol at its return, and callers get what any
 `Ranges::few` decides whether a store through a pointer counts as one that can hit each
 of its cells: up to 8192, or 256 if they are an estimate. Both halves of the analysis
 use it, the walk along the paths and the sets in `values`; when they had limits of
-their own, a store to 2048 cells was seen by one and not by the other. `Leads` says
+their own, a store to 2048 cells was seen by one and not by the other. Addresses that go on
+from work RAM into its copy for more than a page do not count there either
+(`Ranges::leaves_work_ram`). The start and the length of a loop are not known together, so a
+routine that clears memory seems to run far into the copy, and would hit the variables at the
+start of work RAM (`pastram`). `Leads` says
 where each computed address can lead, and which ones can lead to more than that. A cell
 at a computed address stays certain after another store only if `State::may_meet` rules
 out that both are the same cell. `Analyzer::handed_over` is what a caller really gives
@@ -285,6 +292,23 @@ all code, because the scope that reads need not be the one that stores. If more 
 turn up in a later pass, that code is walked again. A pointer that can lead to ROM as well as
 to RAM does not count (`maybenull`): in World Cup Striker the pointers to objects can seem to be
 zero, and without the values behind them code was missing.
+
+The RAM of an MBC2 only has the lower half of each byte. In `State::mem`, in the sets of
+`values` and in everything that is handed over, such a cell still holds the byte that was
+stored. Only a read takes half of it: `half_kept` in `State::read` and in `expand`, and
+`lower_halves` in `Values::fetch_all`. An address that can lead there among others is in
+`Leads::halved`. Two such cells never count as one word (`halfbytes`, `halfjump`). A stack is
+never there, whatever its pointer could be: no program could return from it (`halfstack`).
+
+Some cells have several addresses: those of an MBC2, and most of work RAM, which is there once
+more from `$E000` to `$FDFF`. The first address stands for all of them before there is a key
+for the cell (`Rom::first_address`, in `State::key_of` and `Analyzer::plain_cell`), and
+`Values::leads_to` asks the other way around. What a pointer holds is not changed, so the listing
+says `at $E104` where the program uses that address. Behind the last cell of such an area comes
+another one than the next key says, so the two never count as one word (`Analyzer::can_be_word`,
+`echo`, `echobank`, `echojump`). Only the search along the paths does not read the copy of work
+RAM (`Op::Load` in `eval.cpp`): when it comes there, it has mostly joined two halves that never
+belong together, and what lies there would count as a table. The list stays open (`echopair`).
 
 A loop that clears such an address leaves half of it for a moment. A jump does not count these
 halves, and the zero itself, as evidence that its values are no addresses

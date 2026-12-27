@@ -108,8 +108,9 @@ are the best short introduction.
 
 A value that is not known is a symbol. Its `Op` says where it comes from: `In` (`A_in`), `Phi`
 (paths meet, `A@loc`), `Out` (a call, `A_after@loc`), `Vol` (a handler or pointer may have changed
-it, `_now@`, `_irq@`), `Hw` (hardware), `Load` (read through an address), `Init` (`_powerup`),
-`Long` (short for a tree that is too long to repeat, `_long@`).
+it, `_now@`, `_irq@`), `Hw` (hardware; `_open@` for bits that the RAM of an MBC2 does not have),
+`Load` (read through an address), `Init` (`_powerup`), `Long` (short for a tree that is too long to
+repeat, `_long@`).
 
 ### Order of a run
 

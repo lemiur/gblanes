@@ -1242,6 +1242,21 @@ std::optional<Ranges> Values::every_round(Atom x, E e, ScopeId h, bool& too_long
 
 // ----- Evaluation -----------------------------------------------------------
 
+/// Whether a store to these addresses can hit the cell at `cell`, which is the first one it has.
+/// Most of work RAM has two, and the RAM of an MBC2 sixteen.
+bool Values::leads_to(const Ranges& addresses, uint16_t cell) const {
+    if (addresses.contains(cell)) return true;
+    if (cell >= 0xC000 && cell < 0xDE00) {
+        return addresses.contains(static_cast<uint16_t>(cell + Rom::ECHO)) && !addresses.leaves_work_ram();
+    }
+    if (addresses.empty() || !a.rom->keeps_half(cell)) return false;
+    const uint16_t last = std::min<uint16_t>(addresses.max(), 0xBFFF);
+    for (uint32_t at = cell + Rom::HALF_CELLS; at <= last; at += Rom::HALF_CELLS) {
+        if (addresses.contains(static_cast<uint16_t>(at))) return true;
+    }
+    return false;
+}
+
 /// Stores through pointers that change only one half of a word. The other one stays. A word
 /// can do that, too, if it is stored one cell before or after this one.
 Ranges Values::changed_halves(Atom word) {
@@ -1254,7 +1269,7 @@ Ranges Values::changed_halves(Atom word) {
             if (stored.size() == 0x100) break;
             const E val = pointers[p].val;
             const Set to = *sets.get({Atom::Pointer, p});
-            if ((second ? pointers[p].upper : pointers[p].lower) || ar.bits(val) > 8 || !to->few() || !to->contains(at)) continue;
+            if ((second ? pointers[p].upper : pointers[p].lower) || ar.bits(val) > 8 || !to->few() || !leads_to(*to, at)) continue;
             // Each in a turn of its own: until then, some pointers turn out to reach too much.
             stored.merge(*(ar.as_const(val) ? value_set(word, val, {}) : get(atom(val).value_or(Atom{Atom::Tree, val}), word)));
         }
@@ -1324,7 +1339,7 @@ void Values::spread() {
                 for (const uint32_t p : landing[addr >> 8]) {
                     const E val = pointers[p].val;
                     const Set& to = *sets.get({Atom::Pointer, p});
-                    if (!to->contains(addr) || (ar.bits(val) > 8) != (x.tag != Atom::Cell)) continue;
+                    if (!leads_to(*to, addr) || (ar.bits(val) > 8) != (x.tag != Atom::Cell)) continue;
                     const Key k = a.plain_cell(addr);
                     if (const uint8_t who = pointers[p].exposed; who != 0 && (who & (a.read_by(words, k) | a.stored_by(k))) != 0) mix(x);
                     if (x.tag != Atom::Swapped) {
@@ -1407,22 +1422,22 @@ void Values::spread() {
         if (!set(x, result) || x.tag != Atom::Pointer) continue;
         // Tell the cells it can reach now.
         if (!result->few()) continue;
-        std::optional<uint16_t> page;
-        for (const uint16_t addr : result->list()) {
-            if (addr < 0x8000 || page == addr >> 8) continue;
-            page = static_cast<uint16_t>(addr >> 8);
-            if (ar.bits(pointers[x.v].val) > 8) word_landing[*page] = true;
-            auto& list = landing[*page];
+        std::array<bool, 256> told{};
+        for (const uint16_t to : result->list()) {
+            const uint16_t addr = a.rom->first_address(to), page = addr >> 8;
+            if (addr < 0x8000 || std::exchange(told[page], true)) continue;
+            if (ar.bits(pointers[x.v].val) > 8) word_landing[page] = true;
+            auto& list = landing[page];
             if (!contains(list, static_cast<uint32_t>(x.v))) list.push_back(static_cast<uint32_t>(x.v));
-            const auto is_hit = [&](uint16_t at) { return result->contains(at) && !before->contains(at); };
-            for (const Atom& cell : asked[*page]) {
+            const auto is_hit = [&](uint16_t at) { return leads_to(*result, at) && !leads_to(*before, at); };
+            for (const Atom& cell : asked[page]) {
                 const uint16_t at = static_cast<uint16_t>(cell.v);
                 if (is_hit(at) || (cell.tag != Atom::Cell && is_hit(static_cast<uint16_t>(at + 1)))) wake(cell);
             }
             // The second half of a word can be the first cell of the page.
-            for (const Atom& cell : asked[(*page - 1) & 0xFF]) {
+            for (const Atom& cell : asked[(page - 1) & 0xFF]) {
                 const uint16_t next = static_cast<uint16_t>(cell.v + 1);
-                if (cell.tag != Atom::Cell && next >> 8 == *page && is_hit(next)) wake(cell);
+                if (cell.tag != Atom::Cell && next >> 8 == page && is_hit(next)) wake(cell);
             }
         }
     }
@@ -1909,6 +1924,28 @@ Set Values::combine(Atom user, E e, std::span<const Pin> env) {
     return limited(std::move(out));
 }
 
+/// The lower halves of some bytes, one bit for each.
+static uint32_t lower_halves(const Ranges& bytes) {
+    constexpr uint32_t ALL = 0xFFFF;
+    const Common common = bytes.common();
+    uint32_t out = 0;
+    for (const auto& r : bytes.runs()) {
+        for (uint32_t v = r.first; v <= r.last && out != ALL; v++) {
+            if (common.has(v)) out |= 1u << (v & 0x0F);
+        }
+    }
+    return out;
+}
+
+/// All bytes with one of these lower halves.
+static Ranges any_upper_half(uint32_t lower) {
+    Ranges out;
+    for (uint16_t v = 0; v < 0x100; v++) {
+        if ((lower >> (v & 0x0F) & 1) != 0) out.add(v, v);
+    }
+    return out;
+}
+
 /// Everything that can be read at any of these addresses.
 Set Values::fetch_all(Atom user, const Ranges& at, E bank, std::span<const Pin> env, Size size) {
     const bool word = size != Size::Byte;
@@ -1966,7 +2003,33 @@ Set Values::fetch_all(Atom user, const Ranges& at, E bank, std::span<const Pin> 
     const Ranges ram = part(0x8000, 0xFFFF);
     if (ram.size() > MAX_SET) return everything(bits);
     work += ram.size();
+    // All words with one of these high bytes and one of these low ones.
+    const auto combined = [&](const Ranges& high, const Ranges& low) {
+        std::vector<std::pair<uint32_t, uint32_t>> runs;
+        for (const uint32_t h : high.list()) {
+            for (const auto& l : low.runs()) runs.emplace_back(h << 8 | l.first, h << 8 | l.last);
+        }
+        work += runs.size();
+        out.add_all(std::move(runs));
+        out.estimated = out.estimated || low.estimated || high.estimated;
+    };
+    // The upper half of a half byte can be anything, so what counts is which lower halves there
+    // are. Two of them are no word, whose halves would belong together.
+    uint32_t halves = 0, halves_above = 0;
+    Ranges above;
+    const auto half_read = [&](uint16_t x) {
+        const Set held = get({Atom::Cell, a.plain_cell(x)}, user);
+        out.estimated = out.estimated || held->estimated;
+        return lower_halves(*held);
+    };
     for (const uint16_t x : ram.list()) {
+        if (rom.keeps_half(x)) {
+            halves |= half_read(x);
+            const uint16_t next = static_cast<uint16_t>(x + 1);
+            if (word && rom.keeps_half(next)) halves_above |= half_read(next);
+            else if (word) above.merge(*get({Atom::Cell, a.plain_cell(next)}, user));
+            continue;
+        }
         const Key k = a.plain_cell(x);
         if (word && are_words(k)) {
             // It is not known which code reads it.
@@ -1980,14 +2043,15 @@ Set Values::fetch_all(Atom user, const Ranges& at, E bank, std::span<const Pin> 
             out.merge(*lo);
             continue;
         }
-        const Set hi = get({Atom::Cell, k + 1}, user);
-        std::vector<std::pair<uint32_t, uint32_t>> runs;
-        for (const uint32_t h : hi->list()) {
-            for (const auto& l : lo->runs()) runs.emplace_back(h << 8 | l.first, h << 8 | l.last);
-        }
-        work += runs.size();
-        out.add_all(std::move(runs));
-        out.estimated = out.estimated || lo->estimated || hi->estimated;
+        const uint16_t next = static_cast<uint16_t>(x + 1);
+        const Set hi = rom.keeps_half(next) ? Set::make(any_upper_half(half_read(next))) : get({Atom::Cell, a.plain_cell(next)}, user);
+        combined(*hi, *lo);
+    }
+    if (halves != 0) {
+        const Ranges low = any_upper_half(halves);
+        above.merge(any_upper_half(halves_above));
+        if (word) combined(above, low);
+        else out.merge(low);
     }
     out.estimated = out.estimated || at.estimated;
     return limited(std::move(out));

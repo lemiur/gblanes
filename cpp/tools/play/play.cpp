@@ -193,6 +193,11 @@ private:
             again(e);
         } else if (take("_long@")) {
             e.when = When::Long, e.loc = loc();
+        } else if (take("_open@")) {
+            // What was read, of which only the upper half counts.
+            e.when = When::At, e.loc = loc();
+            copy(e);
+            again(e);
         } else if (take("_powerup")) {
             e.when = When::PowerUp;
         } else if (take("@")) {
@@ -1197,8 +1202,10 @@ void Player::check(Line& line, const Registers& after, bool taken, Loc next, uin
         } else if (c.target) {
             const Value a = eval(*c.target->kids[0], true);
             if (a) {
+                // Some RAM can be used at more than one address.
+                const auto its = [&](uint32_t at) { return cell(static_cast<uint16_t>(at), was.ram_bank, was.wram_bank); };
                 for (const Access& w : writes) {
-                    if (w.at == *a) is = w.value;
+                    if (w.at == *a || (its(*a) && its(w.at) == its(*a))) is = w.value;
                 }
                 if (!is) ok = false;  // something else was written to
             }

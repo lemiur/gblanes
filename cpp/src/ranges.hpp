@@ -212,8 +212,23 @@ public:
     bool few() const { return count <= (certain() ? MAX_REACH : MAX_GUESSED); }
     /// The areas of memory these addresses are in, one bit for each.
     uint16_t areas() const;
+    /// Whether these addresses go on from work RAM into its copy, for more than a page. Where a loop
+    /// starts and how often it runs are counted apart, and most of them add up to too much then.
+    /// A store does not count as one that can hit the copy in that case, and the listing says so.
+    bool leaves_work_ram() const { return in_page(0xDF) && in_page(0xE0) && in_page(0xE1); }
 
 private:
+    bool in_page(uint32_t page) const {
+        const uint32_t first = page << 8, last = first | 0xFF;
+        auto r = std::partition_point(items.begin(), items.end(), [&](const Run& x) { return x.last < first; });
+        for (; r != items.end() && r->first <= last; ++r) {
+            for (uint32_t x = std::max<uint32_t>(first, r->first); x <= std::min<uint32_t>(last, r->last); x++) {
+                if (kept.has(static_cast<uint16_t>(x))) return true;
+            }
+        }
+        return false;
+    }
+
     std::vector<Run> items;
     size_t count = 0;
     /// Holds for all numbers, besides what the runs say.
