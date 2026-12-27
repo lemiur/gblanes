@@ -61,12 +61,12 @@ def length(text):
     return 1
 
 
-def assemble(tools, stem, source):
+def assemble(tools, stem, source, *options):
     """Run RGBDS on a source text. Returns the ROM."""
     with open(stem + ".asm", "w", encoding="ascii", newline="\n") as f:
         f.write(source)
     subprocess.run([os.path.join(tools, "rgbasm"), "-Wno-all", "-o", stem + ".o", stem + ".asm"], check=True)
-    subprocess.run([os.path.join(tools, "rgblink"), "-o", stem + ".bin", stem + ".o"], check=True)
+    subprocess.run([os.path.join(tools, "rgblink"), *options, "-o", stem + ".bin", stem + ".o"], check=True)
     data = open(stem + ".bin", "rb").read()
     for end in (".asm", ".o", ".bin"):
         os.remove(stem + end)
@@ -108,6 +108,16 @@ def ram_source(code, labels):
     return "\n".join(out) + "\n"
 
 
+def across(tools, stem, labels, want, addr, text):
+    """The bytes of an instruction that starts at the end of bank 0 and goes on in the bank that is
+    selected, and those of the cartridge. No section can hold it, unless there are no banks."""
+    source = [f"def {name} equ ${at:04X}" for name, at in labels.items()] + [f'section "across", rom0[${addr:04X}]', text]
+    got = assemble(tools, stem, "\n".join(source) + "\n", "-t")[addr:addr + length(text)]
+    rest = len(got) - (0x4000 - addr)
+    there = [want[addr:0x4000] + want[at:at + rest] for at in range(0x4000, len(want), 0x4000)]
+    return got, got if got in there else there[0]
+
+
 def in_layers(code, place, size):
     """Instructions that overlap cannot be in the same source: split them up."""
     layers = []
@@ -130,6 +140,8 @@ def main():
     ram_code = [x for x in code if x[0] is None]
     place, size_of = lambda x: x[:2], lambda x: length(x[2])
     mirrored = lambda x: x[0] == 0 and x[1] >= 0x4000
+    ends = [x for x in rom_code if x[0] == 0 and x[1] < 0x4000 < x[1] + length(x[2])]
+    rom_code = [x for x in rom_code if x not in ends]
     layers = in_layers([x for x in rom_code if not mirrored(x)], place, size_of)
     ordinary = len(layers)
     layers += in_layers([x for x in rom_code if mirrored(x)], place, size_of)
@@ -151,6 +163,11 @@ def main():
                           f"{want[start:start + size].hex()}")
         if len(got) != len(want) or (got != want and not wrong):
             sys.exit(f"  layer {n} differs from the cartridge outside the code")
+    for _, addr, text in ends:
+        got, there = across(tools, target + ".e", labels, want, addr, text)
+        if got != there:
+            wrong += 1
+            print(f"  00:{addr:04X} {text}: {got.hex()}, but the cartridge has {there.hex()}")
     with open(target + ".ram", "w", newline="\n") as f:
         rows = sorted(enumerate(ram_code), key=lambda x: x[1][1])
         for layer in in_layers(rows, lambda x: (0, x[1][1]), lambda x: length(x[1][2])):
@@ -159,7 +176,7 @@ def main():
                 row = data[0x4000 + 4 * n:]
                 f.write(f"{addr:04X} {row[1:1 + row[0]].hex()} {'computed' if '<computed>' in text else 'fixed'}\n")
     same = "identical to the cartridge" if open(target, "rb").read() == want else "NOT identical"
-    print(f"{os.path.basename(listing)}: {len(rom_code)} instructions assembled ({sum(map(len, layers[1:ordinary]))} of them "
+    print(f"{os.path.basename(listing)}: {len(rom_code) + len(ends)} instructions assembled ({sum(map(len, layers[1:ordinary]))} of them "
           f"overlap), {wrong} differ; the rebuilt ROM is {same}; {len(ram_code)} instructions in RAM")
     sys.exit(wrong > 0)
 
