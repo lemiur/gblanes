@@ -67,7 +67,7 @@ characters is cut off with `…`.
 | `[LY]@00:0150` | hardware register, read at that address |
 | `[LY]@00:0150#2` | another reading by the same instruction, in a loop or call that was executed; the number only tells them apart, and the one without a number was the first |
 | `[LY]@00:0150'2` | the same in one copy of a routine that is walked inside its callers |
-| `(other copies differ)` | the code has several such copies, and the line does not hold in all of them |
+| `(other copies differ)` | the code has several such copies, and the line does not hold in all of them. One that is certain is shown before one that is only a guess |
 | `B_irq@00:0150` | an interrupt handler that does not restore `B` may have run there |
 | `B_now@00:0150` | a call returns there, but a return with another stack pointer leads there as well, like `longjmp` in C, and then `B` can hold something else; or a task switch returns there, and `B` is that of the other task |
 | `[?:$D000]` | the cell at `$D000` in the RAM bank that is selected, where it is not known which one that is |
@@ -180,7 +180,8 @@ Decisions worth knowing:
   changes by itself is read as unknown: also `KEY1`, the color numbers in `BCPS` and
   `OCPS`, and all sound registers. Sprites too, because DMA fills them.
 - A table of jump targets ends where its first target or other known code starts, or where a
-  number is no address of code. The byte `$FF` fills unused space, but it is also `rst $38`.
+  number is no address of code. If only some of its slots were seen and not where it starts,
+  the entries in front of them count for this, too. The byte `$FF` fills unused space, but it is also `rst $38`.
   It counts as code if the program certainly calls that routine, and there are not two in a
   row. A routine that takes its return address, like `rst $00` in many games, can have a table
   behind each call. Those bytes do not speak against the code before.
@@ -189,6 +190,8 @@ Decisions worth knowing:
   were found have to agree on where it is. If a jump can go anywhere into a row of three or
   more `jp` instructions, only these count, not what lies between them. Targets that were
   found in this way are `likely`, never proven.
+- If only half of an address comes from a table and the other half can be anything, the table
+  says nothing about the jump. When most of such addresses are nonsense, none is used.
 - Code that resets the stack pointer and goes on somewhere else leaves its callers
   behind: that ends the lane, and where it goes is walked as a routine of its own.
 - An interrupt that only guessed code enables is walked, but counts as a guess.

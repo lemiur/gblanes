@@ -899,7 +899,7 @@ private:
     bool starts_table(Loc at) const;
     bool high_first(E dest, const Solved& s, std::optional<uint16_t> table_bank) const;
     uint16_t entry(Loc at, bool high_first) const;
-    Loc table_end(Loc start, bool high_first, JumpId id, bool own_bank = true);
+    Loc table_end(Loc start, bool high_first, JumpId id, bool own_bank = true, bool first_seen = false);
     using Table = std::map<Loc, std::vector<std::pair<Loc, bool>>>;
     std::set<Loc> row_of_jumps(const Targets& to) const;
     bool fill_gaps(Table& table, const Solved& s, const std::function<Loc(const Row&)>& slot, uint32_t stride, bool high_first);

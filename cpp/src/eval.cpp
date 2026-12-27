@@ -1126,8 +1126,10 @@ static bool goes_on(Loc at, uint32_t stride, F good) {
 
 /// The last slot of a table of addresses: it ends at the first slot that cannot
 /// point to code, at the first routine it points to, or where another table
-/// or code that is known for another reason starts.
-Loc Analyzer::table_end(Loc start, bool high_first, JumpId id, bool own_bank) {
+/// or code that is known for another reason starts. If `start` is only the first slot
+/// that was seen, the table can start further in front, and what the entries there
+/// point to ends it, too.
+Loc Analyzer::table_end(Loc start, bool high_first, JumpId id, bool own_bank, bool first_seen) {
     Loc at = start, end = UINT32_MAX, last = start;
     int holes = 0;
     const auto usable = [&](Loc slot) {
@@ -1140,22 +1142,31 @@ Loc Analyzer::table_end(Loc start, bool high_first, JumpId id, bool own_bank) {
         }
         return false;
     };
+    const auto ends_at = [&](Loc slot) {
+        const Loc to = beside(slot, entry(slot, high_first));
+        if (to > at && is_banked(to) == is_banked(slot) && (own_bank || !is_banked(to))) end = std::min(end, to);
+    };
+    const auto code_at = [&](Loc slot) { return code_starts(high_first ? slot - 1 : slot, high_first ? slot : slot + 1, id); };
+    const Loc front = loc(bank_of(start), is_banked(start) ? 0x4001 : 0x151);
+    for (Loc slot = start - 2; first_seen && slot >= front && start - slot < 0x200; slot -= 2) {
+        if (code_at(slot) || !usable(slot)) break;
+        ends_at(slot);
+    }
     while (addr_of(at) < 0x7FFF && at < end && at - start < 0x200) {
         if (at != start && starts_table(at)) break;
         // Where code starts, the table is over. But if that code is only a guess and
         // the table goes on well, it is the code that must be wrong.
         if (at != start) {
-            const auto code = code_starts(high_first ? at - 1 : at, high_first ? at : at + 1, id);
+            const auto code = code_at(at);
             const auto good = [&](Loc slot) { return addr_of(slot) < 0x7FFE && usable(slot); };
             if (code && (*code < GUESS || !goes_on(at, 2, good))) break;
         }
         const uint16_t addr = entry(at, high_first);
-        const Loc to = beside(at, addr);
         const bool fine = usable(at);
         if (fine) {
             last = at;
             holes = 0;
-            if (to > at && is_banked(to) == is_banked(at) && (own_bank || !is_banked(to))) end = std::min(end, to);
+            ends_at(at);
         } else if ((at == start || addr == 0 || addr == 0xFFFF) && holes < 8) {
             // Unused entries; often the first one.
             holes++;
@@ -1582,6 +1593,23 @@ Found Analyzer::find_targets(JumpId id, const Solved& s) {
             nonsense.insert(to);
         }
     }
+    // If an address was put together from two places, one half of it can come from ROM while the
+    // other is anything. Different addresses come from the same place then, so that is no entry
+    // of a table. They count like those from anywhere else.
+    bool halves = false;
+    std::erase_if(table, [&](const auto& row) {
+        const auto& tos = row.second;
+        if (std::all_of(tos.begin(), tos.end(), [&](const auto& t) { return addr_of(t.first) == addr_of(tos[0].first); })) return false;
+        for (const auto& [to, any_index] : tos) {
+            halves = halves || any_index;
+            if (plausible(to)) {
+                out.insert_or_assign(to, Proof::Proven);
+            } else {
+                nonsense.insert(to);
+            }
+        }
+        return true;
+    });
     // A slot behind the end of the table that it was read from is no entry: the index only
     // looked as if it could get there. With a carry the table starts a page before the slot.
     std::set<Loc> begins;
@@ -1589,8 +1617,8 @@ Found Analyzer::find_targets(JumpId id, const Solved& s) {
         if (r[2] == 0 || r[2] >= 0x8000) continue;
         const auto noted = s.starts.find(r);
         const uint16_t from = own_start != 0 || noted == s.starts.end() ? own_start : noted->second;
-        if (from == 0) continue;
         const Loc at = slot(r);
+        if (from == 0 || !table.contains(at)) continue;
         Loc start = loc(bank_of(at), from);
         const bool carried = at < start;
         if (carried) start -= 0x100;
@@ -1609,7 +1637,7 @@ Found Analyzer::find_targets(JumpId id, const Solved& s) {
     const size_t cleared = is_ret ? 0 : drop_half_cleared(out, nonsense);
     const size_t direct = out.size();
     const bool incomplete = s.truncated || !s.stuck.empty();
-    bool unlimited = false;
+    bool unlimited = halves;
     for (const auto& [_, tos] : table) {
         for (const auto& t : tos) unlimited = unlimited || t.second;
     }
@@ -1675,6 +1703,11 @@ Found Analyzer::find_targets(JumpId id, const Solved& s) {
         const bool near = s.base && *s.base <= addr_of(first) && addr_of(first) - *s.base < 0x200;
         tables.insert_or_assign(id, near ? TableStart{loc(bank_of(first), *s.base), true} : TableStart{first, false});
     }
+    const auto end_of = [&](Loc start) {
+        const auto known = tables.find(id);
+        const bool sure = begins.contains(start) || s.bases.contains(addr_of(start)) || (known != tables.end() && known->second.certain && known->second.at == start);
+        return table_end(start, high, id, !table_bank, !sure);
+    };
     // Entries are two bytes apart, or more if they also hold a bank.
     uint32_t stride = 0;
     if (s.stride >= 3 && s.stride <= 8) {
@@ -1708,7 +1741,7 @@ Found Analyzer::find_targets(JumpId id, const Solved& s) {
             start = loc(rom->effective_bank(table_bank ? *table_bank : *regs), *s.base);
         }
         const auto read_table = [&](Loc first) {
-            const Loc end = table_end(first, high, id, !table_bank);
+            const Loc end = end_of(first);
             for (Loc at = first; at <= end; at += 2) {
                 const uint16_t addr = entry(at, high);
                 Loc to;
@@ -1760,7 +1793,7 @@ Found Analyzer::find_targets(JumpId id, const Solved& s) {
         if (!limit || at > limit->first + 0x200 || (at > limit->first && (s.bases.contains(addr_of(at)) || begins.contains(at)))) {
             const Loc known = tables.at(id).at;
             const Loc start = begins.contains(at) ? at : !limit && at < known + 0x200 ? known : at;
-            limit = {start, stride == 2 ? table_end(start, high, id, !table_bank) : wide_table_end(start, stride, high, table, id)};
+            limit = {start, stride == 2 ? end_of(start) : wide_table_end(start, stride, high, table, id)};
         }
         const auto [start, end] = *limit;
         if (at < start || at > end || (at - start) % stride != 0) {

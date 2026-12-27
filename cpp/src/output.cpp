@@ -617,12 +617,13 @@ std::vector<std::string> Report::lane_ends() const {
 }
 
 /// Bytes decoded as instructions, by location. Where several scopes contain an
-/// instruction, the most ordinary one stands for it.
+/// instruction, the most ordinary one stands for it, but none that is only a guess as long
+/// as another one is not.
 Report::Code Report::code() const {
     std::vector<ScopeId> order = live;
     const auto rank = [&](ScopeId s) {
         const Scope& sc = a.sc[s];
-        return std::tuple(a.never_run.contains(s), sc.dead, sc.ctx != 0, sc.func, s);
+        return std::tuple(a.never_run.contains(s), sc.dead, !a.certain.contains(s), sc.ctx != 0, sc.func, s);
     };
     std::sort(order.begin(), order.end(), [&](ScopeId x, ScopeId y) { return rank(x) < rank(y); });
     Code code;
