@@ -1334,6 +1334,7 @@ std::vector<Loc> Analyzer::indirect(Walk& w, const State& st, E dest, JumpKind k
         } else {
             j.problem = show_loc(*now) + " does not look like code";
         }
+        j.latest = j.targets;
     } else if (j.targets.empty() && !j.solved) {
         copy_targets(id);
     }
@@ -2902,6 +2903,7 @@ void Analyzer::run_passes(const std::function<void(const Analyzer&)>& progress) 
             no_rest = false;
         }
         if (!changed && queue.empty()) changed = follow_pointers();
+        if (!changed && queue.empty() && !stopped) changed = review_targets();
         // Before that, lists are not finished, and what speaks against a target can still go away.
         if (!changed && queue.empty() && !stopped) changed = weigh_targets();
         if (!changed && queue.empty() && !rejected.empty() && chances > 0) {
@@ -3846,6 +3848,7 @@ bool Analyzer::follow_pointers() {
             if (!jumps[id].switched || !opt.guess || !certain.contains(jumps[id].scope)) continue;
             for (const Loc to : v.planted()) {
                 planted.insert(to);
+                jumps[id].latest.emplace(to, Proof::Guess);
                 if (!jumps[id].targets.emplace(to, Proof::Guess).second) continue;
                 changed = true;
                 rewalk(jumps[id].scope);
@@ -3854,6 +3857,8 @@ bool Analyzer::follow_pointers() {
         }
         Found found = find_targets(id, solved);
         Jump& j = jumps[id];
+        // What is left out is still found, so that is noted before.
+        note_search(j, found, solved);
         keep_out(j, found);
         const size_t n = j.targets.size();
         // A search along the paths that did not get to its end can have found values that the
@@ -3861,10 +3866,7 @@ bool Analyzer::follow_pointers() {
         size_t gone = 0;
         if (found.fits && j.solved->result.truncated) {
             j.by_sets = std::make_unique<const Solved>(solved);
-            if (j.revised < 6) {
-                gone = std::erase_if(j.targets, [&](const auto& t) { return !found.targets.contains(t.first); });
-                if (gone > 0) j.revised++;
-            }
+            gone = j.keep_only(found.targets);
         }
         j.targets.insert(found.targets.begin(), found.targets.end());
         if (!solved.truncated) j.problem = std::move(found.problem);
@@ -3874,6 +3876,77 @@ bool Analyzer::follow_pointers() {
         if (gone > 0 || j.targets.size() > n) {
             changed = true;
             rewalk(j.scope);
+        }
+    }
+    return changed;
+}
+
+/// Take out the targets that are not among these, unless that has happened too often. Returns
+/// how many there were.
+size_t Jump::keep_only(const Targets& found) {
+    if (revised >= MAX_REVISED) return 0;
+    const size_t gone = std::erase_if(targets, [&](const auto& t) {
+        const bool out = !found.contains(t.first);
+        if (out) taken_out[t.first]++;
+        return out;
+    });
+    if (gone > 0) revised++;
+    return gone;
+}
+
+/// Remember what a search said about the targets of a jump, for `review_targets`.
+void Analyzer::note_search(Jump& j, const Found& found, const Solved& s) const {
+    for (const auto& [to, proof] : found.targets) {
+        const auto [at, fresh] = j.latest.emplace(to, proof);
+        if (!fresh) at->second = std::min(at->second, proof);
+    }
+    // If nothing that it found can be right, something is wrong with the search.
+    if (!found.complete || found.targets.empty()) return;
+    std::set<Loc> values;
+    for (const auto& [r, _] : s.rows) values.insert(loc(rom->effective_bank(r[1]), r[0]));
+    for (const auto& [to, _] : j.targets) {
+        if (!values.contains(to)) j.ruled_out.insert(to);
+    }
+}
+
+/// Early searches know less: where a table ends, or what else is stored in a cell. So what they
+/// said about a target only counts as long as the last ones say the same. If one of those tried
+/// every value and the target is none of them, it is wrong. If not, it can still be right, but
+/// nothing speaks for it any more. Then it counts as `Jump::UNCONFIRMED` at most, and the list is
+/// not complete.
+///
+/// All targets are judged anew whenever nothing else changes any more. What is taken back can
+/// decide itself about what the next search finds. Then it would come and go forever, so after a
+/// few times that is all it can count as.
+bool Analyzer::review_targets() {
+    bool changed = false;
+    for (const JumpId id : live_jumps()) {
+        Jump& j = jumps[id];
+        for (auto t = j.targets.begin(); t != j.targets.end();) {
+            const auto [to, listed] = *t;
+            if (listed == Proof::Witnessed) {
+                ++t;
+                continue;
+            }
+            const bool outdated = j.is_outdated(*t), restless = j.keeps_changing(to);
+            // What an earlier search said counts as `UNCONFIRMED` at most, but not less because the
+            // last one still guesses it. Else a target that it does not find would count more.
+            Proof mark = std::max(listed, Jump::UNCONFIRMED);
+            if (!outdated) mark = std::min(mark, restless ? std::max(j.latest.at(to), Jump::UNCONFIRMED) : j.latest.at(to));
+            // Only what was taken back here can become more certain again.
+            if (!j.taken_back.contains(to)) mark = std::max(mark, listed);
+            const bool wrong = outdated && j.ruled_out.contains(to) && !restless;
+            const bool gone = wrong || (mark == Proof::Guess && !opt.guess);
+            if ((outdated || restless) && !wrong) j.complete = false;
+            if (gone || mark > listed) j.taken_back[to]++;
+            changed = changed || gone || mark != listed;
+            if (gone) {
+                t = j.targets.erase(t);
+                rewalk(j.scope);
+            } else {
+                t->second = mark;
+                ++t;
+            }
         }
     }
     return changed;
@@ -4197,6 +4270,9 @@ bool Analyzer::resolve_jumps() {
         Found found = find_targets(id, by_sets ? *jumps[id].by_sets : cached->result);
         Jump& j = jumps[id];
         j.solved = std::move(cached);
+        j.latest.clear();
+        j.ruled_out.clear();
+        note_search(j, found, by_sets ? *j.by_sets : j.solved->result);
         keep_out(j, found);
         j.problem = std::move(found.problem);
         j.complete = found.all;
@@ -4208,12 +4284,12 @@ bool Analyzer::resolve_jumps() {
         const bool was_solved = outdated && !rest;
         // Later passes know more table boundaries, so guesses can be withdrawn;
         // stop doing so if that does not converge.
-        if (found.complete && j.revised < 6) {
-            if (std::erase_if(j.targets, [&](const auto& t) { return !found.targets.contains(t.first); }) > 0) {
-                j.revised++;
-            }
+        if (found.complete) j.keep_only(found.targets);
+        for (const auto& [to, proof] : found.targets) {
+            const Proof mark = j.keeps_changing(to) ? std::max(proof, Jump::UNCONFIRMED) : proof;
+            if (mark != Proof::Guess || opt.guess) j.targets.insert_or_assign(to, mark);
+            else j.complete = false;
         }
-        for (const auto& [to, proof] : found.targets) j.targets.insert_or_assign(to, proof);
         add_witnessed(j);
         say_withheld(j);
         const bool fresh = !same_keys(old, j.targets);

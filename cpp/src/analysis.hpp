@@ -356,6 +356,18 @@ struct Deps {
     FxMap<Key, uint64_t> words;
 };
 
+/// Where an indirect jump can go.
+struct Found {
+    Targets targets;
+    /// Every value was tried, so targets that are absent can be withdrawn.
+    bool complete;
+    /// And all of them are targets.
+    bool all;
+    /// The same, except that nothing may limit the index.
+    bool fits;
+    std::optional<std::string> problem;
+};
+
 struct Jump {
     FuncId func;
     Loc loc;
@@ -368,9 +380,36 @@ struct Jump {
     std::optional<std::string> problem;
     /// Every value the address can have was found, and all of them are targets.
     bool complete = false;
+    /// How often targets were taken out because a later search did not find them, and how often
+    /// that was this target.
     uint8_t revised = 0;
+    std::map<Loc, uint8_t> taken_out;
+    static constexpr uint8_t MAX_REVISED = 6;
+    size_t keep_only(const Targets& found);
     /// Targets that `weigh_targets` left out.
     Targets withheld;
+    /// What the last searches found: the one along the paths, and the one in the sets if there
+    /// was one. The better mark counts. Other targets are from earlier searches.
+    Targets latest;
+    /// Targets that are none of the values, although one of these searches tried them all.
+    std::set<Loc> ruled_out;
+    /// How often `review_targets` took back what an earlier search had said about a target.
+    std::map<Loc, uint8_t> taken_back;
+    static constexpr uint8_t MAX_TAKEN_BACK = 3;
+    /// The best mark for targets that only earlier searches found, or that come and go.
+    static constexpr Proof UNCONFIRMED = Proof::Likely;
+    /// Whether a target comes and goes. What it leads to decides itself whether it counts then,
+    /// so there is no telling.
+    bool keeps_changing(Loc to) const {
+        const auto often = [&](const std::map<Loc, uint8_t>& times) {
+            const auto x = times.find(to);
+            return x != times.end() && x->second >= MAX_TAKEN_BACK;
+        };
+        return often(taken_back) || (revised >= MAX_REVISED && often(taken_out));
+    }
+    bool is_outdated(const Targets::value_type& target) const {
+        return target.second != Proof::Witnessed && !latest.contains(target.first);
+    }
     /// The values it was found to take, and what that was derived from.
     struct Cached {
         E dest, bank;
@@ -478,18 +517,6 @@ enum HalfBy : uint8_t {
     BEFORE_CALL = 8,
 };
 
-/// Where an indirect jump can go.
-struct Found {
-    Targets targets;
-    /// Every value was tried, so targets that are absent can be withdrawn.
-    bool complete;
-    /// And all of them are targets.
-    bool all;
-    /// The same, except that nothing may limit the index.
-    bool fits;
-    std::optional<std::string> problem;
-};
-
 class Analyzer {
 public:
     std::shared_ptr<const Rom> rom;
@@ -521,7 +548,8 @@ public:
     size_t given_up = 0;
     /// How many cells and stacks were followed less exactly then, to save time.
     size_t less_exact = 0;
-    /// In how many passes that happened. The targets that a jump gets in one pass stay.
+    /// In how many passes that happened. What a jump gets in one pass can stay,
+    /// but as `Jump::UNCONFIRMED`.
     size_t less_exact_passes = 0;
     /// Where computed addresses lead, by scope and by address alone.
     Pointers pointers;
@@ -959,6 +987,8 @@ private:
     bool guessed(ScopeId s, Loc from, Loc to) const { return proof_of(s, from, to) == Proof::Guess; }
     bool find_pointers(class Values& v);
     bool follow_pointers();
+    void note_search(Jump& j, const Found& found, const Solved& s) const;
+    bool review_targets();
     struct Meanings;
     E value_of(FuncId func, Key k, Content c);
     bool simplify();

@@ -77,7 +77,7 @@ characters is cut off with `…`.
 | `stop $01` | the byte after `stop` is not zero |
 | `if ... == $00` | condition of the lane that takes the jump |
 | `02:4100` | proven target: follows from the values alone |
-| `02:4100~` | likely: nothing limits the table index, but every slot is code |
+| `02:4100~` | likely: nothing limits the table index, but every slot is code; or only an earlier search found it, and the listing says so |
 | `02:4100?` | a guess: some values were nonsense, or the bank is not certain |
 | `02:4100!` | not found by the analysis, but seen in play (`--witnesses`) |
 

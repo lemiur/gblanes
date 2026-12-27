@@ -39,7 +39,7 @@ calls. The mark behind a target says how far it can be relied on:
 | Mark | `Proof` | Meaning |
 |---|---|---|
 | `00:0196` | `Proven` | follows from the values alone |
-| `00:0190~` | `Likely` | from a table whose slots all hold code, but nothing limits the index; or one of several `jp` in a row |
+| `00:0190~` | `Likely` | from a table whose slots all hold code, but nothing limits the index; one of several `jp` in a row; or only an earlier search found it |
 | `00:017E?` | `Guess` | some of the computed values were nonsense, or the bank is not certain |
 | `00:0300!` | `Witnessed` | not found by the analysis, only seen in play (`--witnesses`) |
 
@@ -129,7 +129,8 @@ it, `_now@`, `_irq@`), `Hw` (hardware), `Load` (read through an address), `Init`
    until there are none left.
 8. Only if nothing has changed so far: `resolve_jumps` for the jumps that were left to rest, then
    `follow_pointers`, which looks up every computed address and the hard jumps in `Values`. If
-   that changes nothing either, rejected targets get another chance, twice at most.
+   that changes nothing either, `review_targets` judges the marks of all targets anew. After
+   that, rejected targets get another chance, twice at most.
 
 It ends after a pass that changed nothing and left the queue empty, or as `INCOMPLETE` if a limit
 is reached or the drive is nearly full. A step makes it go on by calling `enqueue` (merge the
@@ -186,15 +187,19 @@ Functions that look at the structure of a tree expect an evaluated one, so call 
    were left over. If that gives all values and each is code, it replaces what was found so far
    (`by_sets`). `add_witnessed` adds what was seen in play.
 5. `reject_bad_targets` takes out what runs into an illegal opcode or is out of step with better
-   code (`out_of_step`). `weigh_targets` leaves out what points into an instruction of code with
-   less doubt, and takes it back if that changes.
+   code (`out_of_step`).
+6. `review_targets` makes what the last searches no longer say (`Jump::latest`) likely at most, or
+   takes it out if they rule it out.
+7. `weigh_targets` leaves out what points into an instruction of code with less doubt, and takes it
+   back if that changes. For `review_targets` the searches still say these targets.
 
 ### How certainty is decided
 
 - **Targets.** `find_targets` starts with `Proven`. If some values are nonsense or the index is
   not limited, targets from a table are `Likely`, and others a `Guess`. So is the same address in
   several banks. What `given_targets` finds is `Proven` all the same. If values are only missing,
-  the marks stay, but the list is not `complete`. `Jump::problem` has the text in parentheses.
+  the marks stay, but the list is not `complete`. `Jump::problem` has the text in parentheses, and
+  `Joined` in `output.cpp` adds how many targets the last searches did not find.
 - **Code.** `find_certain` follows the program without guesses; `~` targets are taken. `doubts`
   counts the guesses, then the likely targets, on the best way to each scope. If two pieces of
   code contradict each other, the one with more doubt goes. `Scope::dead` says that all ways to
@@ -215,6 +220,8 @@ Functions that look at the structure of a tree expect an evaluated one, so call 
 | `N computed targets do not look like code` | `plausible` and what it calls; is the bank right? For a cleared address `drop_half_cleared` |
 | a table is too long or too short | `table_end`, `wide_table_end`, `code_starts` |
 | `depends on …` | the symbol that is named: where does it get its value? |
+| `only a guess in the last search` | what an earlier search knew that the last one does not; `Jump::latest`, `review_targets` |
+| `only found by an earlier search` | why the last one gave up: the reason in front of it, `solve`, `Jump::latest` |
 | code was found and is gone again | `rejected`, `out_of_step`, `doubts` |
 | wrong register or cell | `merge_register`, `agree`, `apply_one`, `State::load`, `State::store` |
 | a loop is given up although the pointer starts at a few known addresses | one bad start is enough: `table_of`, `lost` in `every_round` |
@@ -498,7 +505,7 @@ Do not reopen these. The owner has decided them.
 
 ## Tried and measured
 
-On 26 December 2026, with 14 small and 13 larger games. None of these is in the program. Do not
+On 26 and 27 December 2026, with 14 small and 13 larger games. None of these is in the program. Do not
 try them again without a new idea. Add what you measure yourself.
 
 | Idea | Result |
@@ -506,6 +513,8 @@ try them again without a new idea. Add what you measure yourself.
 | Do not count what `~` targets lead to as certain | 504 fewer missed instructions, all in one game, where keeping all conditions of a path (`MAX_CONDS`) gives the same gain without harm. A quarter less time for the larger games. But 21 and 26 false registers in `Mercenary Force` and `Othello`, which had none, and 8 instructions that ran are called impossible |
 | Take `~` targets for guesses | the same gain and the same kind of false claims, and the listing of `The Addams Family` grows to 3.5 times its size |
 | Never clear `rejected` in `set_inline` | no better anywhere, and a game that took 8 seconds did not finish in 5 minutes |
+| Take out targets that only an earlier search found, if the last one was complete but did not take the value for a target | 70 targets fewer in 8 games, none of them was taken in play; but it can lose real code (`lookups`) |
+| Give such jumps a last search with all 1500 steps, not 300 | helps a quarter of them at most. `World Cup Striker` was not finished after 30 minutes instead of 4 |
 | Keep 256 MB per table in memory instead of 8 | same results, same time: the system needs about 3% of the time, also in games that run for an hour |
 
 ## When to stop

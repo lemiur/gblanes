@@ -128,6 +128,41 @@ void pour(std::string& text, std::ostream& to, size_t limit) {
 }
 std::string place(Loc l) { return quote(show_loc(l)); }
 
+/// What all copies of a jump say about its targets. The one that is most certain counts, in
+/// whatever order they come.
+struct Joined {
+    Targets targets;
+    /// Those that the last searches found in one of the copies, and those of them that searches
+    /// before did not find again and again.
+    std::set<Loc> up_to_date, steady;
+    /// Those that count for more than the last search says, which only guesses them.
+    std::set<Loc> only_guessed;
+
+    void add(const Jump& j) {
+        // What was seen in play is only less than proven.
+        const auto rank = [](Proof p) { return p == Proof::Witnessed ? 1 : p == Proof::Proven ? 0 : 2 + static_cast<int>(p); };
+        for (const auto& t : j.targets) {
+            const auto [at, fresh] = targets.insert(t);
+            if (!fresh && rank(t.second) < rank(at->second)) at->second = t.second;
+            if (j.is_outdated(t)) continue;
+            up_to_date.insert(t.first);
+            if (t.second < Proof::Guess && j.latest.at(t.first) == Proof::Guess) only_guessed.insert(t.first);
+            if (t.second == Proof::Witnessed || !j.keeps_changing(t.first)) steady.insert(t.first);
+        }
+    }
+    /// Why some targets of `j` may be missing or wrong.
+    std::optional<std::string> problem(const Jump& j) const {
+        std::string why = j.problem.value_or("");
+        const auto note = [&](size_t n, const std::string& what) {
+            if (n > 0) why += std::format("{}{} {}", why.empty() ? "" : "; ", n, what);
+        };
+        note(targets.size() - up_to_date.size(), "only found by an earlier search");
+        note(up_to_date.size() - steady.size(), "found by some searches and not by others");
+        note(only_guessed.size(), "only a guess in the last search");
+        return why.empty() ? std::nullopt : std::optional(std::move(why));
+    }
+};
+
 /// The first items of a range, at most `max`.
 template <class Range>
 auto first_few(const Range& items, size_t max) {
@@ -651,7 +686,7 @@ void Report::disassembly(std::ostream& to) const {
     out +=
         "; X_in: value on entry to the routine.  X@loc: symbol where paths merge.\n"
         "; Jump targets: 01:4000 proven, 01:4000~ likely (every table slot is code), 01:4000? a guess, 01:4000! seen "
-        "in play.\n"
+        "in play. A note says how many were only found by an earlier search.\n"
         "; X_after@loc: result of the call there.  X_now@loc: an interrupt or a pointer may have changed it.\n"
         "; Values assume that a store \"at anywhere\", \"at about ...\" or at more than 8192 addresses does not hit a\n"
         "; cell with a known value; reads that depend on that say \"if loc did not change it\".\n"
@@ -1148,15 +1183,16 @@ std::string Report::instr_note(ScopeId s, size_t n) const {
     if (mine == sc.jumps.end()) return out;
     const Jump& j = a.jumps[*mine];
     // Inlined code jumps somewhere else for each caller; list them all.
-    Targets targets;
+    Joined all;
     int copies = 0, unknown = 0;
     auto x = std::partition_point(jumps.begin(), jumps.end(), [&](JumpId y) { return a.jumps[y].loc < j.loc; });
     for (; x != jumps.end() && a.jumps[*x].loc == j.loc; ++x) {
-        for (const auto& [to, proof] : a.jumps[*x].targets) targets.insert_or_assign(to, proof);
+        all.add(a.jumps[*x]);
         unknown += a.jumps[*x].targets.empty();
         copies++;
     }
     if (j.kind != JumpKind::BankedCall && j.kind != JumpKind::BankedJump) part("to " + a.show(j.dest, sc.func));
+    const Targets& targets = all.targets;
     const std::string leads_to = join(first_few(targets, 24), " ", [](const auto& t) {
         return show_loc(t.first) + (t.second == Proof::Proven   ? ""
                                     : t.second == Proof::Likely ? "~"
@@ -1169,7 +1205,7 @@ std::string Report::instr_note(ScopeId s, size_t n) const {
     } else if (!targets.empty() && !a.ar.as_const(j.dest)) {
         part("= " + leads_to);
     }
-    if (j.problem) part("(" + *j.problem + ")");
+    if (const auto problem = all.problem(j)) part("(" + *problem + ")");
     return out;
 }
 
@@ -1462,6 +1498,8 @@ void Report::json(std::ostream& to) const {
 
     section("indirect_jumps", jumps, [&](JumpId id) {
         const Jump& j = a.jumps[id];
+        Joined own;
+        own.add(j);
         put(o,
             "{{\"at\":{},\"scope\":{},\"routine\":{},\"kind\":\"{}\",\"destination\":{},\"bank\":{},"
             "\"targets\":{},\"complete\":{},\"problem\":{}}}",
@@ -1469,7 +1507,7 @@ void Report::json(std::ostream& to) const {
             list(j.targets, [](const auto& t) {
                 return std::format("{{\"to\":{},\"proof\":\"{}\"}}", place(t.first), name_of(t.second));
             }),
-            j.complete, maybe(j.problem, text));
+            j.complete, maybe(own.problem(j), text));
     });
     o += ",\n";
 
@@ -1552,7 +1590,7 @@ std::string Report::summary() const {
 
     // The same instruction can appear once per caller it was inlined into.
     struct Spot {
-        Targets targets;
+        Joined all;
         const std::string* problem = nullptr;
     };
     std::map<Loc, Spot> spots;
@@ -1562,16 +1600,16 @@ std::string Report::summary() const {
         const bool own = a.sc[j.scope].ctx == 0 && a.f[j.func].inlined;
         if (own && j.targets.empty()) continue;
         Spot& x = spots[j.loc];
-        for (const auto& [to, proof] : j.targets) x.targets.insert_or_assign(to, proof);
+        x.all.add(j);
         if (j.targets.empty() && !x.problem && j.problem) x.problem = &*j.problem;
     }
     size_t guessed = 0, likely = 0, witnessed = 0;
     std::vector<std::pair<Loc, const std::string*>> lost;
     for (const auto& [l, x] : spots) {
-        const auto has = [&t = x.targets](Proof p) {
+        const auto has = [&t = x.all.targets](Proof p) {
             return std::any_of(t.begin(), t.end(), [p](const auto& y) { return y.second == p; });
         };
-        if (x.targets.empty()) {
+        if (x.all.targets.empty()) {
             lost.emplace_back(l, x.problem);
         } else if (has(Proof::Guess)) {
             guessed++;

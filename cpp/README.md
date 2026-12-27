@@ -46,8 +46,10 @@ then this one has gone its own way. The Rust version
   byte first, and jumps that choose between two tables.
 - calls some things certain that are not: what is behind a pointer after a store
   through another one that can be equal, what a loop counts while it polls the hardware,
-  that two readings by one instruction in an executed loop or call are the same, and
-  what a cell holds at a call after a pointer may have hit it;
+  that two readings by one instruction in an executed loop or call are the same,
+  what a cell holds at a call after a pointer may have hit it, and jump targets that only an
+  earlier search found or that come and go (`outdated`, `swing`). If copies of a jump say
+  different things about a target, it lists what the last one says (`anyorder`);
 - mixes up what a loop read in this round and in the one before when it works out the
   targets of a jump, keeps what is behind a pointer when the RAM bank changes, and takes a
   cell for unchanged after `di`, or after a call in which an interrupt could come
@@ -156,6 +158,24 @@ The sets can lose which slot a value was read from, for example if the bank is n
 a table ends where code starts, only the values of its entries count (`secondpage`). That code
 must be there without any target of this jump (`code_without`).
 
+Each pass searches again, and what it finds is added to what is there. A first search knows less:
+a table can seem longer than it is, because the code behind it has not been found yet. A later one
+can have to give up where the first did not, because there are more values now. So what is listed
+at the end need not be what the last searches say. `review_targets` compares the two, once nothing
+else changes any more (`Jump::latest`). If one of the last searches tried every value and a target
+is none of them, it goes (`Jump::ruled_out`). Otherwise it stays, but is likely at most
+(`Jump::UNCONFIRMED`), and the list is not complete. The listing says how many targets there are
+for which only an earlier search speaks (`outdated`). A target that the last search still finds,
+but only guesses, does not count less than one that it does not find at all: it stays likely, too,
+and the listing says how many are only a guess in the last search. To make all of them guesses
+would be stricter. In
+`Kid Dracula` a third less code counted as certain then, and an eighth less of what ran.
+To take all of these out would lose real code (`lookups`), also where a search is complete: that it
+names a value, but not as a target, is only a rule of thumb about tables.
+
+The listing joins the copies of a jump. A target counts as what the copy says that is most
+certain, because each copy speaks for calls that can happen (`anyorder`).
+
 ## Returns with another stack pointer
 
 A `ret` normally goes back to the call that came here, and what the routine leaves behind is
@@ -221,7 +241,7 @@ leaves the cell alone. From `MANY_SETS` on, a cell with many symbols is looked u
 everything stored in it after all, and what is far up the stack of a routine that seems to
 call itself is unknown. Both are right, just less exact, and the summary says how many
 there are. It also says so if that was only in an earlier pass, because the targets that a
-jump got there stay.
+jump got there stay, but are likely at most.
 
 Two cells that are stored together are also looked up as one word, so that the halves of
 two addresses are not mixed. A store that hits only one of them still counts:
@@ -339,6 +359,13 @@ going: they lead to more false code, with more jumps in it. These rules prevent 
 - What handlers change, and what they reach through pointers, can shrink as well, but only
   a few times (`use_handlers`). So can the places that returns with another stack pointer
   lead to (`find_reentries`), and whether there are any such returns (`watch_tasks`).
+- A target that is only from an earlier search is likely at most, or goes. That can change what the
+  next search finds, so all targets are judged anew after every change (`review_targets`). One
+  that was taken back three times is never more than likely again.
+- Later searches take targets out of a list at most six times (`Jump::keep_only`). A table can
+  end at code that only its own entries lead to. Then an entry behind that end comes and goes: it
+  makes that code certain, and that code speaks against it. It stays, likely at most (`swing`). It used
+  to stay with the mark it had last, and was called proven.
 - What code in RAM is decides which stores there are, and those what the code is. A byte of
   it that has changed 12 times stays as it is, and the summary says so (`settle_ram_code`).
 - Symbols that only pass on one value among themselves are replaced by that value
