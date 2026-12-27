@@ -349,6 +349,7 @@ struct Line {
     uint32_t address_first = 0, jump_first = 0;
     bool jump = false, unresolved = false;  // in some copy of the code
     std::set<Loc> targets;
+    std::map<Loc, uint64_t> went;  // where it really went, and how often
     Tally jumps;
     string jump_example;
     std::vector<uint8_t> bytes;  // code in RAM
@@ -1160,7 +1161,11 @@ void Player::check(Line& line, const Registers& after, bool taken, Loc next, uin
     // The same `ret` can also simply return, in another copy or from a task switch.
     const bool is_ret = (op & 0xE7) == 0xC0 || op == 0xC9 || op == 0xD9;
     const bool from_interrupt = std::any_of(frames.begin(), frames.end(), [&](const Frame& f) { return f.sp == was.sp && f.site == 0; });
-    if (line.jump && taken && (op == 0xE9 || (is_ret && !comes_back(next) && !from_interrupt))) {
+    // The listing also works out where a `jp` or `call` leads if the bank is unknown, or if
+    // the operand is in RAM and computed.
+    const bool direct = op == 0xC3 || op == 0xCD || (op & 0xE7) == 0xC2 || (op & 0xE7) == 0xC4;
+    if (line.jump && taken && (op == 0xE9 || direct || (is_ret && !comes_back(next) && !from_interrupt))) {
+        line.went[next]++;
         if (line.targets.contains(next)) line.jumps.right++;
         else if (line.unresolved) line.jumps.open++;
         else if (line.jumps.wrong++ == 0) {
@@ -1263,6 +1268,11 @@ void Player::report(const string& name) const {
         }
     } values, branches, addresses, jumps;
     uint64_t elsewhere = 0, changed = 0, estimated = 0, assumed_times = 0;
+    // Where jumps really went. A list that is called complete must have all of it.
+    struct Lists {
+        size_t jumps = 0, targets = 0, missing = 0;
+    } complete, others;
+    std::vector<string> escaped, all_targets;
     std::vector<std::tuple<uint32_t, Loc, string>> faults;
     for (const auto& [l, line] : list.lines) {
         if (line.runs == 0) continue;
@@ -1278,6 +1288,18 @@ void Player::report(const string& name) const {
         estimated += line.addresses.right && line.estimated;
         if (line.addresses.wrong) faults.emplace_back(line.address_first, l, line.code + "  |  address  |  " + line.address_example + ", " + std::to_string(line.addresses.wrong) + " times");
         jumps.add(line.jumps);
+        if (!line.went.empty()) {
+            Lists& x = line.unresolved ? others : complete;
+            x.jumps++;
+            for (const auto& [to, times] : line.went) {
+                const bool listed = line.targets.contains(to);
+                x.targets++;
+                x.missing += !listed;
+                const string text = show(l) + " went to " + show(to) + ", " + std::to_string(times) + " times";
+                if (!listed && !line.unresolved) escaped.push_back(text);
+                all_targets.push_back(text + (listed ? ", listed" : ", not listed") + (line.unresolved ? "" : ", in a complete list"));
+            }
+        }
         if (line.jumps.wrong) faults.emplace_back(line.jump_first, l, line.code + "  |  target  |  " + line.jump_example + ", " + std::to_string(line.jumps.wrong) + " times");
         elsewhere += line.elsewhere == line.runs;
         changed += line.changed != 0;
@@ -1286,6 +1308,8 @@ void Player::report(const string& name) const {
     branches.print("branches");
     addresses.print("addresses");
     jumps.print("jumps");
+    std::printf("  lists called complete: %zu jumps ran, %zu targets, %zu of them missing; other jumps: %zu ran, %zu targets, %zu not listed\n",
+                complete.jumps, complete.targets, complete.missing, others.jumps, others.targets, others.missing);
     if (assumed_times) {
         std::printf("  misled by a store whose address the listing does not know: %llu values, %llu branches; %llu times\n",
                     (unsigned long long)values.assumed, (unsigned long long)branches.assumed, (unsigned long long)assumed_times);
@@ -1312,8 +1336,11 @@ void Player::report(const string& name) const {
         std::printf("  MISSING %s, reached from %s at step %u, %llu times\n", show(l).c_str(), show(x.from).c_str(), x.first, (unsigned long long)x.times);
     }
     if (strays.size() > max) std::printf("  and %zu more\n", strays.size() - max);
+    for (const string& x : escaped) std::printf("  INCOMPLETE %s\n", x.c_str());
+    if (std::getenv("JUMPS")) {
+        for (const string& x : all_targets) std::printf("  JUMP %s\n", x.c_str());
+    }
     size_t shown = 0;
-    shown = 0;
     for (const Loc l : impossible) {
         if (shown++ < 8) std::printf("  IMPOSSIBLE %s was run\n", show(l).c_str());
     }

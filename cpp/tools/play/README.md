@@ -41,6 +41,8 @@ game got.
 | misled by a store ... | wrong because of a store that is listed `at anywhere` or `at about ...`; the listing assumes that those do not hit known cells |
 | not compared | the listing shows this code as part of another routine than the one that ran |
 | `WRONG`, `MISSING` | a claim that failed, and where the game left the listing, with the step this first happened at. The first 25 of each |
+| lists called complete | computed jumps that the listing knows all targets of, in every copy of the code. None of the targets they really went to may be missing |
+| `INCOMPLETE` | a target that is missing from such a list. All of them |
 | `IMPOSSIBLE` | code that ran although the listing says `never runs`. At most 8, by address |
 | `RETURN` | a return that went to an unexpected place. At most 8, by address |
 
@@ -48,7 +50,10 @@ If the listing tells several readings by one instruction apart (`@00:0150#2`), n
 is compared: the player only knows the last one. The same goes for what is wrong on a
 line that says `(other copies differ)`: another copy may have run.
 
-`ALL=1` in the environment lists every `WRONG` and `MISSING`; the other two always stop at 8.
+`ALL=1` in the environment lists every `WRONG` and `MISSING`; `IMPOSSIBLE` and `RETURN` always
+stop at 8. `JUMPS=1` lists every target that a computed jump really went to, how often, and
+whether the listing has it. That includes a `ret` to an address that was pushed by hand, and
+a `jp` or `call` whose bank is not known or whose operand is in RAM and computed.
 `WATCH=bb:aaaa` lists who wrote what the instruction at that address reads. `ELSEWHERE=1`
 lists the lines that ran as part of another routine than the one they are shown in, with
 the routines that were running when this first happened.
