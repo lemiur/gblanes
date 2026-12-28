@@ -39,7 +39,7 @@ calls. The mark behind a target says how far it can be relied on:
 | Mark | `Proof` | Meaning |
 |---|---|---|
 | `00:0196` | `Proven` | follows from the values alone |
-| `00:0190~` | `Likely` | from a table whose slots all hold code, but nothing limits the index; one of several `jp` in a row; or only an earlier search found it |
+| `00:0190~` | `Likely` | from a table whose slots all hold code, but nothing limits the index; one of several `jp` in a row; stored whole by certain code, though other values are nonsense; or only an earlier search found it |
 | `00:017E?` | `Guess` | some of the computed values were nonsense, or the bank is not certain |
 | `00:0300!` | `Witnessed` | not found by the analysis, only seen in play (`--witnesses`) |
 
@@ -206,9 +206,10 @@ Functions that look at the structure of a tree expect an evaluated one, so call 
 
 - **Targets.** `find_targets` starts with `Proven`. If some values are nonsense or the index is
   not limited, targets from a table are `Likely`, and others a `Guess`. So is the same address in
-  several banks. What `given_targets` finds is `Proven` all the same. If values are only missing,
-  the marks stay, but the list is not `complete`. `Jump::problem` has the text in parentheses, and
-  `Joined` in `output.cpp` adds how many targets the last searches did not find.
+  several banks. What `given_targets` finds is `Proven` all the same, and what `stored_whole`
+  finds is `Likely` at least. If values are only missing, the marks stay, but the list is not
+  `complete`. `Jump::problem` has the text in parentheses, and `Joined` in `output.cpp` adds how
+  many targets the last searches did not find.
 - **Code.** `find_certain` follows the program without guesses; `~` targets are taken. `doubts`
   counts the guesses, then the likely targets, on the best way to each scope. If two pieces of
   code contradict each other, the one with more doubt goes. `Scope::dead` says that all ways to

@@ -191,6 +191,7 @@ Words Analyzer::words() {
             if (!contains(list, x.when)) list.push_back(x.when);
         }
         const uint8_t* handler = by_handlers.get(s);
+        const uint32_t* unsure = doubt.get(s);
         // Where a cell or one next to it is stored to again.
         std::vector<std::array<size_t, 2>> later(writes.size());
         FxMap<Key, size_t> where;
@@ -240,7 +241,10 @@ Words Analyzer::words() {
                 if (!visible) continue;
                 if (with) {
                     const E w = ar.bin(Op::Concat, *now.high, *now.low);
-                    if (const auto v = ar.as_const(w)) stored_words.insert(*v);
+                    if (const auto v = ar.as_const(w)) {
+                        stored_words.insert(*v);
+                        if (unsure && *unsure < GUESS) out.numbers[at].emplace_back(*v, s);
+                    }
                     auto& list = out.together[at];
                     if (!contains(list, std::pair(*now.low, *now.high))) list.emplace_back(*now.low, *now.high);
                 } else {
@@ -2133,6 +2137,50 @@ std::set<Loc> Analyzer::given_targets(JumpId id) {
     return out;
 }
 
+/// Those of the targets that code which is no guess stores as one number in the two cells that the
+/// jump reads, with that code. They are no mix-up of unrelated bytes, whatever else the search
+/// finds. But if such a number is no code, the cells are also used for something else. If the bank
+/// can change, the same code has to store it, too.
+std::map<Loc, std::vector<ScopeId>> Analyzer::stored_whole(const Jump& j, const std::set<Loc>& found) {
+    const Node word = ar.node(ar.eval(j.dest));
+    if (j.kind == JumpKind::Ret || word.op != Op::Concat) return {};
+    const Node hi = ar.node(word.a), lo = ar.node(word.b);
+    if (!is_symbol(hi.op) || !is_symbol(lo.op) || !is_mem(lo.b) || hi.b != lo.b + 1) return {};
+    const auto numbers = in_any_bank(neighbors.numbers, lo.b);
+    std::map<uint16_t, std::vector<ScopeId>> by;
+    for (const auto& [n, who] : numbers) {
+        if (n != 0 && !in_switchable(n) && !plausible(n) && !rejected.contains(n)) return {};
+        by[n].push_back(who);
+    }
+    const auto in_bank = [&](ScopeId s, uint16_t bank) {
+        FxMap<E, E> memo;
+        const auto stored = [&](E, const Node& n) -> std::optional<E> {
+            std::optional<E> out;
+            if (!is_symbol(n.op) || !is_mem(n.b)) return out;
+            const auto cells = leads.banks.alike(n.b);
+            for (const auto& [k, e] : sc[s].writes) {
+                if (!contains(cells, k)) continue;
+                const E v = ar.eval(e);
+                // Else there is no telling which of them belongs to the address.
+                if (out && *out != v) return std::nullopt;
+                out = v;
+            }
+            return out;
+        };
+        const auto n = ar.number(ar.subst(ar.eval(j.bank), memo, stored));
+        return n && rom->effective_bank(*n) == bank;
+    };
+    std::map<Loc, std::vector<ScopeId>> out;
+    for (const Loc t : found) {
+        const auto same = by.find(addr_of(t));
+        if (same == by.end()) continue;
+        std::vector<ScopeId> who = same->second;
+        if (is_banked(t)) std::erase_if(who, [&](ScopeId s) { return !in_bank(s, static_cast<uint16_t>(bank_of(t))); });
+        if (!who.empty()) out.emplace(t, std::move(who));
+    }
+    return out;
+}
+
 /// The addresses that are jump instructions in a row, if the code there is used as a table.
 /// Empty if there is no such row, or more than one.
 std::set<Loc> Analyzer::row_of_jumps(const Targets& to) const {
@@ -2711,6 +2759,13 @@ Found Analyzer::find_targets(JumpId id, const Solved& s, std::optional<uint16_t>
         return !opt.guess && proof == Proof::Guess;
     });
     const bool dropped = before > out.size();
+    jumps[id].stored_by.clear();
+    for (auto& [t, who] : stored_whole(jumps[id], direct_targets)) {
+        Proof& proof = out.try_emplace(t, Proof::Guess).first->second;
+        if (proof != Proof::Guess) continue;
+        proof = Proof::Likely;
+        jumps[id].stored_by.emplace(t, std::move(who));
+    }
     for (const Loc t : given_targets(id)) out.insert_or_assign(t, Proof::Proven);
     if (const auto t = put_there(jumps[id])) out.insert_or_assign(*t, Proof::Proven);
     std::string why;

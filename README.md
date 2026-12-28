@@ -83,7 +83,7 @@ characters is cut off with `…`.
 | `stop $01` | the byte after `stop` is not zero |
 | `if ... == $00` | condition of the lane that takes the jump |
 | `02:4100` | proven target: follows from the values alone |
-| `02:4100~` | likely: nothing limits the table index, but every slot is code; or only an earlier search found it, and the listing says so |
+| `02:4100~` | likely: nothing limits the table index, but every slot is code; other values were nonsense, but the program stores this address whole; or only an earlier search found it, and the listing says so |
 | `02:4100?` | a guess: some values were nonsense, or the bank is not certain |
 | `02:4100!` | not found by the analysis, but seen in play (`--witnesses`) |
 | `(assumes that new tasks start in bank $01)` | a `ret` that switches between tasks: nothing proves which bank is selected when a guessed task starts, so it is the one from where its address was stored |
@@ -243,6 +243,9 @@ Decisions worth knowing:
   found in this way are `likely`, never proven.
 - If only half of an address comes from a table and the other half can be anything, the table
   says nothing about the jump. When most of such addresses are nonsense, none is used.
+- An address that certain code stores whole, as a number, in the two cells that a jump reads is no
+  mix-up. If the search finds it as well, it is likely at least, whatever else is found there. If
+  the bank can change, the same code has to store that, too.
 - Code that resets the stack pointer and goes on somewhere else leaves its callers
   behind: that ends the lane, and where it goes is walked as a routine of its own.
 - A routine that puts another address in the place of its return address goes there: behind

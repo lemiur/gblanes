@@ -4855,9 +4855,19 @@ bool Analyzer::find_routine_at_38() {
 /// count first (from `GUESS` on), then the fewest targets that are only likely. In code that is a
 /// guess itself, a way that cannot be taken counts as one more: data that is taken for code has
 /// such ways, and what is behind them must not outweigh code that can be reached.
+///
+/// A target that is no guess only because some code stores it is one until such code is reached
+/// without a guess. Else it could be the only way to that code.
 FxMap<ScopeId, uint32_t> Analyzer::doubts() const {
     FxMap<ScopeId, uint32_t> out;
     std::map<uint32_t, std::vector<ScopeId>> todo;
+    FxMap<ScopeId, std::vector<std::pair<uint32_t, ScopeId>>> waiting;
+    const auto is_stored = [&](const std::vector<ScopeId>& by) {
+        return std::any_of(by.begin(), by.end(), [&](ScopeId s) {
+            const uint32_t* n = out.get(s);
+            return n && *n < GUESS;
+        });
+    };
     // Interrupts that depend on a guess are worth less than any other code.
     for (const Func& x : f) {
         if (x.kind.tag != Kind::Routine) todo[x.guess ? GUESS << 12 : 0].push_back(x.first());
@@ -4878,9 +4888,18 @@ FxMap<ScopeId, uint32_t> Analyzer::doubts() const {
             const Proof p = proof_of(s, from, at);
             // Code that something may have changed is one guess, not one for each instruction.
             const bool guess = p == Proof::Guess || ((sc[to].unsure || back) && !x.unsure) || (never && n >= GUESS);
-            const uint32_t next = n + (guess ? GUESS : p == Proof::Likely && n % GUESS + 1 < GUESS ? 1 : 0);
-            if (!out.contains(to)) todo[next].push_back(to);
+            uint32_t next = n + (guess ? GUESS : p == Proof::Likely && n % GUESS + 1 < GUESS ? 1 : 0);
+            if (out.contains(to)) return;
+            const Jump* j = p == Proof::Likely && next < GUESS ? jump_at(s, from) : nullptr;
+            if (j && j->stored_by.contains(at) && !is_stored(j->stored_by.at(at))) {
+                for (const ScopeId w : j->stored_by.at(at)) waiting[w].emplace_back(next, to);
+                next += GUESS;
+            }
+            todo[next].push_back(to);
         };
+        if (const auto* targets = waiting.get(s); targets && n < GUESS) {
+            for (const auto& [least, to] : *targets) todo[std::max(least, n)].push_back(to);
+        }
         for (const Edge& e : x.succ) {
             follow(e.from, e.to, sc[e.to].loc, e.kind == EdgeKind::AfterCall && returns_unsurely(x.sites, e.from), e.dead);
         }
@@ -4935,6 +4954,31 @@ std::vector<ScopeId> Analyzer::out_of_step(const std::vector<ScopeId>& live) con
     return out;
 }
 
+/// Scopes that are reached without any computed jump. Whatever seems wrong there, no target of such
+/// a jump is to blame for it.
+FxSet<ScopeId> Analyzer::reached_directly() const {
+    FxSet<ScopeId> out;
+    std::vector<ScopeId> todo;
+    for (const Func& x : f) {
+        if (x.kind.tag != Kind::Routine && !x.guess) todo.push_back(x.first());
+    }
+    while (!todo.empty()) {
+        const ScopeId s = todo.back();
+        todo.pop_back();
+        const Scope& x = sc[s];
+        if (!x.entry || x.loc == EXIT || x.dead || !out.insert(s)) continue;
+        for (const Edge& e : x.succ) {
+            const bool unsure = e.kind == EdgeKind::AfterCall && returns_unsurely(x.sites, e.from);
+            if (!e.dead && !unsure && e.kind != EdgeKind::Indirect && !jump_at(s, e.from)) todo.push_back(e.to);
+        }
+        for (const SiteId site : x.sites) {
+            if (jump_at(s, sites[site].loc)) continue;
+            for (const FuncId g : sites[site].callees) todo.push_back(f[g].first());
+        }
+    }
+    return out;
+}
+
 /// Withdraw computed targets whose code runs into an illegal opcode. A jump with
 /// a single target is kept: there the analysis has no alternative.
 bool Analyzer::reject_bad_targets() {
@@ -4978,7 +5022,8 @@ bool Analyzer::reject_bad_targets() {
             }
         }
     };
-    spread([](ScopeId) { return true; });
+    // A routine that the program runs anyway says nothing against a target that leads to it, too.
+    spread([&, direct = bad.empty() ? FxSet<ScopeId>{} : reached_directly()](ScopeId s) { return !direct.contains(s); });
     for (const ScopeId s : out_of_step(live)) {
         if (bad.insert(s)) todo.push_back(s);
     }

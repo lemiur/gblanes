@@ -208,6 +208,12 @@ If nothing says where a table starts and the slot can be any address, slots are 
 ROM, and one word in a few looks like the address of code. If that are less than half of them, they
 are left out like computed addresses that are mostly nonsense, and the jump says so (`luck`). As
 likely targets they led to code that was called certain, and to more jumps of the same kind.
+None of that speaks against an address that certain code stores as one number in the two cells that
+the jump reads (`stored_whole`, `wholeword`). But if such a number is no code, the cells are also
+used for something else, and it counts like all others. If the bank can change, the same code has to
+store that, too (`withbank`). A target cannot be the only way to the code that vouches for it:
+`doubts` counts it as a guess until that code is reached without one (`Jump::stored_by`,
+`selfmade`).
 
 Each pass searches again, and what it finds is added to what is there. A first search knows less:
 a table can seem longer than it is, because the code behind it has not been found yet. A later one
@@ -661,7 +667,8 @@ going: they lead to more false code, with more jumps in it. These rules prevent 
   other code is proven (`doubts`, `out_of_step`).
 - What leads to such code, or to an illegal opcode, is no code either, back to the last computed
   jump. That jump only loses the target, also if the target is walked inside its routine
-  (`badcallee`).
+  (`badcallee`). This stops at code that the program reaches without any computed jump: what is
+  wrong there is not the fault of a target that leads there, too (`reached_directly`, `blamed`).
   In code that is a guess itself, a way that cannot be taken counts as one more guess
   (`neverway`).
 - A `Likely` target that points into the middle of an instruction of code that needs fewer of

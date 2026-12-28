@@ -469,6 +469,8 @@ struct Jump {
     /// What the last searches found: the one along the paths, and the one in the sets if there
     /// was one. The better mark counts. Other targets are from earlier searches.
     Targets latest;
+    /// Targets that are no guess only because of the code that stores them: see `stored_whole`.
+    std::map<Loc, std::vector<ScopeId>> stored_by;
     /// Targets that are none of the values, although one of these searches tried them all.
     std::set<Loc> ruled_out;
     /// How often `review_targets` took back what an earlier search had said about a target.
@@ -586,6 +588,8 @@ using Stores = FxMap<Key, std::vector<E>>;
 /// is stored over is in none of them.
 struct Words {
     FxMap<Key, std::vector<std::pair<E, E>>> together;
+    /// Those of them that are numbers, with the code that stores them if it is no guess.
+    FxMap<Key, std::vector<std::pair<uint16_t, ScopeId>>> numbers;
     FxMap<Key, std::vector<E>> without_next, without_previous;
     /// Values stored through pointers that can change one half of the word at a cell, and never
     /// the other one: the low half, or the high one.
@@ -1342,6 +1346,7 @@ private:
     Weighed by_doubt(std::optional<Loc> without = std::nullopt) const;
     bool code_without(Loc from, Loc to, JumpId id) const;
     std::vector<ScopeId> out_of_step(const std::vector<ScopeId>& live) const;
+    FxSet<ScopeId> reached_directly() const;
     std::optional<uint32_t> code_starts(Loc from, Loc to, JumpId seen_by) const;
     bool routine_before(Loc from, Loc at, JumpId seen_by) const;
     bool reject_bad_targets();
@@ -1438,6 +1443,7 @@ private:
     std::vector<uint16_t> selected_banks(E bank, bool callers = false, bool before_calls = false, bool* all = nullptr);
     std::vector<uint16_t> banks_before_calls(JumpId id);
     std::set<Loc> given_targets(JumpId id);
+    std::map<Loc, std::vector<ScopeId>> stored_whole(const Jump& j, const std::set<Loc>& found);
     size_t drop_half_cleared(Targets& out, const std::set<Loc>& nonsense) const;
     Found find_targets(JumpId id, const Solved& s, std::optional<uint16_t> one_bank = std::nullopt);
     bool is_certain_way(JumpId id) const;
