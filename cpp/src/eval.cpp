@@ -2029,7 +2029,8 @@ bool Analyzer::overlap(const Targets& targets) const {
 /// The numbers among what a bank can be where paths of the same routine meet. With `callers`,
 /// also those that calls hand over to it, without calls that are more of a guess than the routine.
 /// With `before_calls`, what a call or another task leaves counts as what was selected before.
-std::vector<uint16_t> Analyzer::selected_banks(E bank, bool callers, bool before_calls) {
+/// `all` says whether there is nothing else on any of the paths.
+std::vector<uint16_t> Analyzer::selected_banks(E bank, bool callers, bool before_calls, bool* all) {
     std::vector<uint16_t> out;
     bank = ar.eval(bank);
     // Few cartridges have so many banks that the upper half matters.
@@ -2048,18 +2049,22 @@ std::vector<uint16_t> Analyzer::selected_banks(E bank, bool callers, bool before
         }
         const Node n = ar.node(e);
         // The number that it has left in a cell and reads again. A handler hardly ever comes between.
-        if (n.op == Op::Vol) todo.push_back(ar.eval(n.a));
-        if (callers && n.op == Op::In && n.b < NREG) {
+        if (n.op == Op::Vol) {
+            todo.push_back(ar.eval(n.a));
+        } else if (callers && n.op == Op::In && n.b < NREG) {
             const bool guess = !certain.contains(f[n.a].first());
             for (const SiteId x : f[n.a].callers) {
                 if (guess || certain.contains(sites[x].scope)) todo.push_back(ar.eval(sites[x].state.r[n.b]));
             }
+        } else if (before_calls && n.op == Op::Out && n.b < NREG) {
+            todo.push_back(ar.eval(sites[n.a].state.r[n.b]));
+        } else if (n.op == Op::Phi && n.b < NREG) {
+            for (const Edge* x : arrivals(n.a)) todo.push_back(ar.eval(x->state.r[n.b]));
+            // A loop can lead back to where the routine starts.
+            if (at_entry(sc[n.a])) todo.push_back(ar.eval(f[sc[n.a].func].init.r[n.b]));
+        } else if (all) {
+            *all = false;
         }
-        if (before_calls && n.op == Op::Out && n.b < NREG) todo.push_back(ar.eval(sites[n.a].state.r[n.b]));
-        if (n.op != Op::Phi || n.b >= NREG) continue;
-        for (const Edge* x : arrivals(n.a)) todo.push_back(ar.eval(x->state.r[n.b]));
-        // A loop can lead back to where the routine starts.
-        if (at_entry(sc[n.a])) todo.push_back(ar.eval(f[sc[n.a].func].init.r[n.b]));
     }
     sort_unique(out);
     return out;
@@ -2509,6 +2514,17 @@ Found Analyzer::find_targets(JumpId id, const Solved& s, std::optional<uint16_t>
     // are known to be code for another reason. In a long list, that is so for each address.
     // A short one can be all that a few callers hand over.
     bool other_banks = false;
+    // If every path to here selects its bank itself, that is the right one, also where the main
+    // program is at the same address in another. Else each far call would lead to all of it.
+    bool selected = true;
+    std::set<uint16_t> own, in_own;
+    for (const uint16_t b : selected_banks(jumps[id].bank, false, false, &selected)) own.insert(rom->effective_bank(b));
+    for (const auto& [t, _] : out) {
+        if (selected && own.contains(static_cast<uint16_t>(bank_of(t)))) in_own.insert(addr_of(t));
+    }
+    other_banks = std::erase_if(out, [&](const auto& t) {
+        return is_banked(t.first) && in_own.contains(addr_of(t.first)) && !own.contains(static_cast<uint16_t>(bank_of(t.first)));
+    }) > 0;
     if (incomplete && direct > (addresses.size() == 1 ? 4u : 32u)) {
         const auto likely = selected_banks(jumps[id].bank);
         std::map<uint16_t, size_t> banks;
@@ -2517,7 +2533,7 @@ Found Analyzer::find_targets(JumpId id, const Solved& s, std::optional<uint16_t>
             const uint32_t* known = start_doubt.get(t.first);
             return banks[addr_of(t.first)] > 1 && !(known && *known < GUESS) && !contains(likely, static_cast<uint16_t>(bank_of(t.first)));
         });
-        other_banks = n > 0 && addresses.size() > 1;
+        other_banks = other_banks || (n > 0 && addresses.size() > 1);
     }
     // An index that can be anything also leads between the jumps of such a row.
     const std::set<Loc> jump_row = table.empty() && overlap(out) ? row_of_jumps(out) : std::set<Loc>{};

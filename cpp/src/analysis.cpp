@@ -1487,8 +1487,8 @@ Arrival Analyzer::judge(const Walk& w, const State& st, E v, bool trusted) {
         }
         // `push hl; reti` is how an interrupt handler jumps to a soft reset. What was not pushed
         // just now can also be a number that was saved. Empty space and the header lead to the
-        // start of the program, too, but only where that has been is a place to start over.
-        if (to && w.f != MAIN && sets_stack(*to) && (w.pushed != 0 || is_ours(MAIN, 0, *to))) return {Arrival::Reset, {*to}};
+        // start of the program, too, but only where that begins a scope is a place to start over.
+        if (to && w.f != MAIN && sets_stack(*to) && (w.pushed != 0 || f[MAIN].starts.contains({0, *to}))) return {Arrival::Reset, {*to}};
     }
     // With the stack pointer itself loaded from memory, anything goes.
     const auto base = ar.base_offset(st.r[reg::SP]).first;
@@ -1798,7 +1798,7 @@ bool Analyzer::look_again_at_returns() {
         for (const ScopeId s : std::exchange(odd.scopes, {})) {
             const Scope& x = sc[s];
             if (!x.entry) continue;
-            if (starts_code(x.func, x.ctx, at) || follows_dispatch(x.func, x.ctx, at) || (x.func != MAIN && sets_stack(at) && is_ours(MAIN, 0, at))) {
+            if (starts_code(x.func, x.ctx, at) || follows_dispatch(x.func, x.ctx, at) || (x.func != MAIN && sets_stack(at) && f[MAIN].starts.contains({0, at}))) {
                 rewalk(s);
                 known = true;
             } else {

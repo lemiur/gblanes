@@ -279,8 +279,9 @@ is, and it is the only place that does. The first of these that fits counts:
 7. `Saved`: none of these. It is not followed.
 
 If the paths differ, each address is judged alone, and some are only numbers that were saved.
-Such a number is only a `Reset` if the program itself has run through that place (`is_ours`):
-empty space and the header lead to the start, too (`noreset`). In one game, copies of all its
+Such a number is only a `Reset` if a scope of the program itself starts there: empty space and the
+header lead to the start, too, and a number can happen to be the address of an instruction in the
+middle of the start code (`noreset`). In one game, copies of all its
 code hung on that. The logo in the header has bytes that would be calls, so `follows_call` leaves
 the header out.
 
@@ -677,6 +678,9 @@ going: they lead to more false code, with more jumps in it. These rules prevent 
   If the routine has none either, it is the only number that was selected before the calls on the
   way there, also in its callers (`selected_banks`, `callersbank`). If there are several such
   numbers, nothing is assumed.
+  If every path to the jump has selected its bank like that, only these banks stay, however many
+  fit, and also if there is known code at that address in another (`mainbank`). In one game the
+  main program was there, and each far call got a copy of all of it.
   If the address is not known either and there are more than 32 targets, that holds for each
   address that fits in several banks (`anybank`). A far call whose caller nobody knew led to
   371 places in one game. The code there gave 200 more jumps as many targets, and the analysis

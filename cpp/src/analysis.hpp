@@ -1435,7 +1435,7 @@ private:
                                                    bool any = false) const;
     std::optional<std::vector<Row>> limited_values(E dest, E bank, const Conds& conds, bool checked) const;
     bool is_shared_word(E e) const;
-    std::vector<uint16_t> selected_banks(E bank, bool callers = false, bool before_calls = false);
+    std::vector<uint16_t> selected_banks(E bank, bool callers = false, bool before_calls = false, bool* all = nullptr);
     std::vector<uint16_t> banks_before_calls(JumpId id);
     std::set<Loc> given_targets(JumpId id);
     size_t drop_half_cleared(Targets& out, const std::set<Loc>& nonsense) const;
