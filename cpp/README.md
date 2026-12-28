@@ -644,7 +644,14 @@ table was read past its end (`pastend`). It only counts where nothing else is kn
 stored. An operand that was only ever cleared through a pointer is not certain to be zero:
 that is often the place for something that is filled in later (`RamByte::cleared`). So is what is
 left from clearing memory when code is put together there byte by byte (`builtup`). But a zero that
-is stored right after the byte next to it was copied like that byte (`lowzero`).
+is stored right after the byte next to it was copied like that byte (`lowzero`). So a long stretch
+of zeros at the end of a copy can begin with the operand of the last instruction.
+
+A computed address below `$0061` is hardly ever meant, but one that stands in an instruction can be
+(`plausible`). For a jump in RAM with several addresses it can still be a gap that is filled in
+before anything calls it. `leads_there_first` tells the two apart: it collects what the code stores
+there that is reached without this jump (`by_doubt`, `stored_code`). If that is only the address it
+was copied with, the jump goes there the first time (`firsttime`).
 
 False code can lead into a buffer whose data changes. So if control only gets to a place
 through a guess and several instructions could be there, none is followed: each would be more

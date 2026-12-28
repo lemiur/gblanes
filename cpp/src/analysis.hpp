@@ -988,12 +988,15 @@ public:
     /// Whether to stop now: the time limit has passed or the disk is nearly full.
     bool out_of_time();
 
-    bool plausible(Loc at);
+    /// Below this, only the addresses in instructions count: a computed one is hardly ever meant.
+    static constexpr uint16_t FIRST_COMPUTED = 0x61;
+    bool plausible(Loc at, bool computed = true);
     std::optional<uint16_t> known_bank(ScopeId s);
     std::optional<uint8_t> byte_near(Loc at, uint16_t k) const;
     bool leads_nowhere_bad(Loc at) const;
     bool holds_addresses(Loc at, int depth) const;
     bool starts_well(Loc at, int depth = 0) const;
+    bool reads_well(Loc at, int depth = 0) const;
 
 private:
     /// A state control can arrive with. Only valid while no edge changes.
@@ -1128,6 +1131,7 @@ private:
     bool counts_in(Key k, E e) const;
     bool only_guessed(const Jump& j, Loc to) const;
     std::optional<Loc> put_there(const Jump& j);
+    bool leads_there_first(const Jump& j, uint16_t to) const;
     const Volatile& stored_by_pointer(Key k) const { return is_the_code(k) ? aimed : loose; }
     std::vector<E> by_pointer_in(Key k) const;
     std::optional<E> given_version(const Conds& conds);
@@ -1331,7 +1335,7 @@ private:
     FxSet<ScopeId> executed_in_full() const;
     std::optional<std::vector<uint8_t>> handed_numbers(E e, std::vector<SiteId>* guessed = nullptr) const;
     FxSet<ScopeId> find_real() const;
-    StoredCode stored_code(const StoredCode* sure) const;
+    StoredCode stored_code(const StoredCode* sure, const FxSet<ScopeId>& counted) const;
     std::map<uint16_t, RamByte> collect_ram_code();
     void settle_ram_code(std::map<uint16_t, RamByte>& code, const Volatile& aimed_before);
     bool add_interrupts();

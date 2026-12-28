@@ -264,7 +264,9 @@ Decisions worth knowing:
   there. If it can be one of several instructions, all of them are followed (up to 16), or
   none if the way there is only a guess. If something is stored there that is not known, the
   most likely one is followed as a guess, and so is what comes after it, also behind a call.
-  Long stretches of one number count as cleared memory, not as code. A store with an address
+  Long stretches of one number count as cleared memory, not as code. A jump in RAM to one of the
+  first addresses in ROM, like `jp $0000`, can be a gap that is filled in later. It counts if no
+  code that runs without this jump stores another address there. A store with an address
   of which a whole byte is unknown is taken to miss the code, and so is one whose possible
   addresses are partly in ROM. The listing says so at each instruction that relies on it.
   Where so many different instructions could be that it looks like a buffer for data, only

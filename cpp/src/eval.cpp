@@ -1557,8 +1557,9 @@ uint16_t Analyzer::possible_bits(E e, const Stores& all) {
 /// Whether the bytes at `at` could be the start of a routine: nothing it jumps to
 /// runs into an illegal opcode. Calls end the search, because data may follow
 /// them.
-bool Analyzer::plausible(Loc at) {
+bool Analyzer::plausible(Loc at, bool computed) {
     if (rejected.contains(at)) return false;
+    if (!computed && addr_of(at) < FIRST_COMPUTED) return reads_well(at) && leads_nowhere_bad(at);
     // Code in RAM can still turn out different.
     if (addr_of(at) >= 0x8000) return starts_well(at) && leads_nowhere_bad(at);
     if (const bool* known = looks_like_code.get(at)) return *known;
@@ -1628,10 +1629,12 @@ bool Analyzer::holds_addresses(Loc at, int depth) const {
     return true;
 }
 
-bool Analyzer::starts_well(Loc at, int depth) const {
+bool Analyzer::starts_well(Loc at, int depth) const { return addr_of(at) >= FIRST_COMPUTED && reads_well(at, depth); }
+
+bool Analyzer::reads_well(Loc at, int depth) const {
     const uint16_t a = addr_of(at);
     // Only the largest controllers and small ROMs can have bank 0 here, and nobody does that.
-    if (a < 0x61 || (is_banked(at) && bank_of(at) == 0) || (a >= 0x104 && a < 0x150)) return false;
+    if ((is_banked(at) && bank_of(at) == 0) || (a >= 0x104 && a < 0x150)) return false;
     int nops = 0;
     // What follows a call can be a table for the routine called there.
     std::optional<Loc> table;
@@ -2478,7 +2481,7 @@ Found Analyzer::find_targets(JumpId id, const Solved& s, std::optional<uint16_t>
         }
         if (r[2] != 0 && r[2] < 0x8000) {
             table[slot(r)].emplace_back(to, unlimited);
-        } else if (plausible(to)) {
+        } else if (plausible(to) || (in_ram && plausible(to, false) && leads_there_first(patched, r[0]))) {
             out.insert_or_assign(to, Proof::Proven);
         } else {
             nonsense.insert(to);

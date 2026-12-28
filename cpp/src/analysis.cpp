@@ -3558,7 +3558,14 @@ bool Analyzer::note_run(const Log& log, RunCode& code) {
     for (size_t from = 0, to = 0; from < cells.size(); from = to) {
         const uint8_t v = cells[from].second;
         for (to = from + 1; joined(to) && cells[to].second == v;) to++;
-        if (to - from >= MAX_ALIKE || (v == 0 && !joined(from) && !joined(to))) continue;
+        if (to - from >= MAX_ALIKE) {
+            // What was copied can end with zeros. The first two can be the operand of the last instruction.
+            for (size_t n = from; joined(from) && n < from + 2; n++) {
+                if (copied_zero.contains(cells[n].first)) code.numbers.insert({cells[n].first, v});
+            }
+            continue;
+        }
+        if (v == 0 && !joined(from) && !joined(to)) continue;
         if (v == 0 && ((joined(from) && built.contains(cells[from - 1].first)) || (joined(to) && built.contains(cells[to].first)))) {
             for (size_t n = from; n < to; n++) {
                 const Key k = cells[n].first;
@@ -3803,7 +3810,7 @@ FxSet<ScopeId> Analyzer::find_real() const {
 /// is known well enough where that leads. Of the others the listing says that it takes them to
 /// miss the code (`passed_by`). First this is about the stores that are certain, and then, with
 /// what these have put there as `sure`, about all of them.
-Analyzer::StoredCode Analyzer::stored_code(const StoredCode* sure) const {
+Analyzer::StoredCode Analyzer::stored_code(const StoredCode* sure, const FxSet<ScopeId>& counted) const {
     struct Bytes {
         /// By a loop that copies, by a loop that only fills memory, and by itself.
         std::vector<uint8_t> copied, filled, stored;
@@ -3833,7 +3840,7 @@ Analyzer::StoredCode Analyzer::stored_code(const StoredCode* sure) const {
         const auto look = [&](Loc at) {
             if (!places.contains(at)) return;
             const Spot here{sc[s].func, {sc[s].ctx, at}};
-            if (run_code.contains(here)) runs[here] |= real.contains(s);
+            if (run_code.contains(here)) runs[here] |= counted.contains(s);
         };
         look(sc[s].loc);
         for (const Instr& i : sc[s].instrs) look(i.loc);
@@ -3947,7 +3954,7 @@ Analyzer::StoredCode Analyzer::stored_code(const StoredCode* sure) const {
     };
     const auto executed = executed_in_full();
     for (const ScopeId s : live_scopes()) {
-        const bool guess = !real.contains(s);
+        const bool guess = !counted.contains(s);
         if (executed.contains(s) || (guess && !sure)) continue;
         const Guessers mine{{s}, {}};
         const auto filled = fills(sc[s].writes);
@@ -4069,8 +4076,8 @@ Analyzer::StoredCode Analyzer::stored_code(const StoredCode* sure) const {
 /// it is a number, and the listing names it (`not_counted`). Everywhere else all stores count.
 std::map<uint16_t, RamByte> Analyzer::collect_ram_code() {
     real = find_real();
-    const StoredCode sure = stored_code(nullptr);
-    StoredCode all = stored_code(&sure);
+    const StoredCode sure = stored_code(nullptr, real);
+    StoredCode all = stored_code(&sure, real);
     not_counted.clear();
     for (const uint16_t a : sure.known) {
         const RamByte& mine = sure.bytes.at(a);
@@ -6004,6 +6011,21 @@ bool Analyzer::only_guessed(const Jump& j, Loc to) const {
         return known && contains(known->guessed, static_cast<uint8_t>(v));
     };
     return by_guess(static_cast<uint16_t>(at + 1), addr_of(to) & 0xFF) || by_guess(static_cast<uint16_t>(at + 2), addr_of(to) >> 8);
+}
+
+/// Whether the jump `j` in RAM leads to `to` when it is reached for the first time: no code that
+/// runs without it stores anything else there. Later it can be another address.
+bool Analyzer::leads_there_first(const Jump& j, uint16_t to) const {
+    FxSet<ScopeId> before;
+    for (const auto& [s, _] : by_doubt(j.loc).start) before.insert(s);
+    const StoredCode code = stored_code(nullptr, before);
+    const auto is_only = [&](int n, unsigned v) {
+        const auto x = code.bytes.find(static_cast<uint16_t>(addr_of(j.loc) + n));
+        if (x == code.bytes.end()) return false;
+        const RamByte& b = x->second;
+        return !b.more && !b.cleared && (!b.zero || v == 0) && b.numbers == std::vector{static_cast<uint8_t>(v)};
+    };
+    return is_only(1, to & 0xFF) && is_only(2, to >> 8);
 }
 
 /// Where the jump `j` in RAM leads if it is up to certain code, and that has put only one address
