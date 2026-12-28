@@ -1404,6 +1404,14 @@ void cleared_operands_are_not_certain() {
     check(line_at(r, "AfterCode").find("A = $00") == std::string::npos, "wrong: " + line_at(r, "AfterCode"));
 }
 
+/// A zero that is copied into cleared memory is a part of the code like any other byte.
+void copied_zeros_are_certain() {
+    const Result r = analyze("lowzero");
+    r.only_reached({"InTwo", "InThree"}, {"InOne"});
+    r.has("ld [$2000], a              ; RAM:C204  ROMbank = $02, (other copies differ)\n");
+    r.has("call Sub_02_4100           ; RAM:C207\n");
+}
+
 /// A buffer whose data changes all the time is not taken for many versions of code.
 void changing_data_is_no_code() {
     const Result r = analyze("buffer");
@@ -1680,7 +1688,7 @@ void a_time_limit_still_gives_a_labelled_result() {
 }
 
 void json_is_well_formed() {
-    for (const std::string name : {"merge", "calls", "hram", "states", "tables", "banks", "ints", "openend", "lostway", "lostends", "openindex", "longhalves", "longknown", "stack", "far", "ramtable", "unread", "pointers", "bounds", "byhand", "tableend", "copies", "contradict", "rounds", "halfpatch", "alias", "polls", "repeats", "wide", "handover", "shared", "turns", "twocopies", "rambanks", "rammode", "quiet", "clobber", "scratch", "copyloop", "doubts", "noreturn", "hook", "workbank", "readback", "pushedback", "overread", "otherbank", "nested", "helper", "checked", "oldbank", "chain", "onehalf", "whichtable", "jumprow", "gaps", "shifted", "filler", "manychecks", "joined", "comeback", "twotasks", "between", "notask", "apart", "cleared", "mixture", "softreset", "regptr", "halfbytes", "halfjump", "halfstack", "echo", "echobank", "echojump", "echopair", "pastram", "planted", "maybenull", "inorder", "slots", "interrupted", "halfbyte", "eitherhalf", "otherway", "latehit", "afterdi", "passedon", "taskword", "preempt", "aftercall", "taskturns", "anybyte", "newstart", "guessedway", "bankzero", "scenes", "offsets", "behind", "twopages", "secondpage", "carrytable", "carrylater", "databehind", "chosen", "inside", "operand", "after", "saved", "stub", "farcall", "recovered", "masked", "farback", "sharedret", "deepret", "smashed", "partly", "laterway", "commands", "unevenret", "nextstate", "hiddenstore", "movedback", "roundabout", "latejump", "latecond", "insidetext", "latecall", "condret", "toomany", "evenly", "nostack", "anybank", "ownbank", "mainbank", "eitherbank", "idleway", "badcallee", "manycalls", "somecopies", "noreset", "fromone", "luck", "nullslot", "operands", "versions", "rehook", "overlaid", "overwritten", "builtup", "buffer", "bitops", "pastend", "reused", "handed", "unrolled", "aimed", "array", "restless", "unsure", "picture", "picturehook", "behindcall", "carries", "outdated", "lookups", "swing", "anyorder", "instep", "instep2", "instep3", "instep4", "instep5", "instep6", "twonotes", "midway", "halves", "sharedend", "bankword", "lonehalf", "runastray", "midloop", "noram", "waitbank", "callersbank", "neverway", "stepbystep", "pointedword", "lookbetween", "wholeword", "withbank", "selfmade", "blamed", "guessedstack", "neverset", "nevertested", "stackloop", "oldstack", "somestack", "maybestack"}) {
+    for (const std::string name : {"merge", "calls", "hram", "states", "tables", "banks", "ints", "openend", "lostway", "lostends", "openindex", "longhalves", "longknown", "stack", "far", "ramtable", "unread", "pointers", "bounds", "byhand", "tableend", "copies", "contradict", "rounds", "halfpatch", "alias", "polls", "repeats", "wide", "handover", "shared", "turns", "twocopies", "rambanks", "rammode", "quiet", "clobber", "scratch", "copyloop", "doubts", "noreturn", "hook", "workbank", "readback", "pushedback", "overread", "otherbank", "nested", "helper", "checked", "oldbank", "chain", "onehalf", "whichtable", "jumprow", "gaps", "shifted", "filler", "manychecks", "joined", "comeback", "twotasks", "between", "notask", "apart", "cleared", "mixture", "softreset", "regptr", "halfbytes", "halfjump", "halfstack", "echo", "echobank", "echojump", "echopair", "pastram", "planted", "maybenull", "inorder", "slots", "interrupted", "halfbyte", "eitherhalf", "otherway", "latehit", "afterdi", "passedon", "taskword", "preempt", "aftercall", "taskturns", "anybyte", "newstart", "guessedway", "bankzero", "scenes", "offsets", "behind", "twopages", "secondpage", "carrytable", "carrylater", "databehind", "chosen", "inside", "operand", "after", "saved", "stub", "farcall", "recovered", "masked", "farback", "sharedret", "deepret", "smashed", "partly", "laterway", "commands", "unevenret", "nextstate", "hiddenstore", "movedback", "roundabout", "latejump", "latecond", "insidetext", "latecall", "condret", "toomany", "evenly", "nostack", "anybank", "ownbank", "mainbank", "eitherbank", "idleway", "badcallee", "manycalls", "somecopies", "noreset", "fromone", "luck", "nullslot", "operands", "versions", "rehook", "overlaid", "overwritten", "builtup", "buffer", "bitops", "pastend", "reused", "handed", "unrolled", "aimed", "array", "restless", "unsure", "picture", "picturehook", "behindcall", "carries", "outdated", "lookups", "swing", "anyorder", "instep", "instep2", "instep3", "instep4", "instep5", "instep6", "twonotes", "midway", "halves", "sharedend", "bankword", "lonehalf", "runastray", "midloop", "noram", "waitbank", "callersbank", "neverway", "stepbystep", "pointedword", "lookbetween", "wholeword", "withbank", "lowzero", "selfmade", "blamed", "guessedstack", "neverset", "nevertested", "stackloop", "oldstack", "somestack", "maybestack"}) {
         std::string open;
         bool text = false, escaped = false;
         for (const char c : analyze(name).json) {
@@ -1721,7 +1729,7 @@ int main(int argc, char** argv) {
                       TEST(handlers_in_ram_can_be_replaced),
                       TEST(copies_over_copies_are_told_apart),
                       TEST(overwritten_code_is_not_certain),
-                      TEST(cleared_operands_are_not_certain),
+                      TEST(cleared_operands_are_not_certain), TEST(copied_zeros_are_certain),
                       TEST(changing_data_is_no_code),
                       TEST(bit_numbers_can_be_computed),
                       TEST(false_addresses_do_not_count_as_changes),

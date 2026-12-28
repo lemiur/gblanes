@@ -642,7 +642,9 @@ instruction. The same goes for a store whose possible addresses are partly in RO
 echo of the RAM (`has_false_addresses`): then not all of them are real, most often because a
 table was read past its end (`pastend`). It only counts where nothing else is known to be
 stored. An operand that was only ever cleared through a pointer is not certain to be zero:
-that is often the place for something that is filled in later (`RamByte::cleared`).
+that is often the place for something that is filled in later (`RamByte::cleared`). So is what is
+left from clearing memory when code is put together there byte by byte (`builtup`). But a zero that
+is stored right after the byte next to it was copied like that byte (`lowzero`).
 
 False code can lead into a buffer whose data changes. So if control only gets to a place
 through a guess and several instructions could be there, none is followed: each would be more

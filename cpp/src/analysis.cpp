@@ -3538,12 +3538,21 @@ bool Analyzer::note_run(const Log& log, RunCode& code) {
         if (v) cells.emplace_back(k, static_cast<uint8_t>(*v));
     }
     std::sort(cells.begin(), cells.end());
-    // Code that is put together in cleared memory: what is still zero is not filled in yet.
-    FxSet<Key> were_zero, built;
+    // Code that is put together in cleared memory: what is still zero is not filled in yet. But a
+    // zero that is stored there right after the byte next to it is a part of what is copied.
+    FxSet<Key> were_zero, built, copied_zero;
+    std::optional<Key> before;
     for (const auto& [k, e] : log.writes) {
         const auto v = ar.number(e);
-        if (v == 0) were_zero.insert(k);
-        else if (were_zero.contains(k)) built.insert(k);
+        const bool goes_on = before && (*before + 1 == k || *before == k + 1);
+        before = v && (v != 0 || goes_on) ? std::optional(k) : std::nullopt;
+        if (v == 0) {
+            were_zero.insert(k);
+            if (goes_on) copied_zero.insert(k);
+            else copied_zero.erase(k);
+        } else if (were_zero.contains(k)) {
+            built.insert(k);
+        }
     }
     const auto joined = [&](size_t n) { return n > 0 && n < cells.size() && cells[n - 1].first + 1 == cells[n].first; };
     for (size_t from = 0, to = 0; from < cells.size(); from = to) {
@@ -3551,7 +3560,11 @@ bool Analyzer::note_run(const Log& log, RunCode& code) {
         for (to = from + 1; joined(to) && cells[to].second == v;) to++;
         if (to - from >= MAX_ALIKE || (v == 0 && !joined(from) && !joined(to))) continue;
         if (v == 0 && ((joined(from) && built.contains(cells[from - 1].first)) || (joined(to) && built.contains(cells[to].first)))) {
-            for (size_t n = from; n < to; n++) code.cleared.insert(cells[n].first);
+            for (size_t n = from; n < to; n++) {
+                const Key k = cells[n].first;
+                if (copied_zero.contains(k)) code.numbers.insert({k, v});
+                else code.cleared.insert(k);
+            }
             continue;
         }
         for (size_t n = from; n < to; n++) code.numbers.insert({cells[n].first, v});
