@@ -99,6 +99,8 @@ private:
     /// Instructions that read a cell whose content is only known if a certain store missed
     /// it: one that can go anywhere, and came after the cell was written.
     std::map<Loc, Loc> relies_on;
+    /// By instruction in RAM: where code that is only a guess would store something over it.
+    std::map<Loc, std::set<Loc>> guessed_stores;
     /// Where the program waits for handlers that are taken to restore these registers, although
     /// a guess says otherwise.
     std::map<Loc, uint32_t> trusts;
@@ -106,6 +108,8 @@ private:
     std::map<Loc, uint16_t> wild_stores;
     std::vector<LoopInfo> loops;
     std::vector<JumpId> jumps;
+    /// Instructions in RAM that are not always the same, or not certain (`JumpKind::Code`).
+    std::vector<JumpId> uncertain;
     /// Every instruction of the scopes that can run, by place. One that belongs to a routine
     /// walked inside its callers is there once for each copy.
     std::vector<std::tuple<Loc, ScopeId, uint32_t>> places;
@@ -114,6 +118,7 @@ private:
     static std::vector<E> definitions(Analyzer& a, E sym);
     void find_assumptions();
     void find_waits(Analyzer& analyzer);
+    void find_guessed_stores();
     void trust(Loc at, uint8_t handlers);
 
     const Kept& effects_of(ScopeId s, size_t n) const { return effects[*first_effect.get(s) + n]; }
@@ -126,7 +131,12 @@ private:
 
     std::string cond(std::pair<E, bool> c, FuncId within) const;
     std::optional<std::string> end_text(ScopeId s) const;
-    std::optional<Loc> way_out(ScopeId s) const;
+    /// A place from where control could come back. `code`: because it is not certain what is there.
+    struct WayOut {
+        Loc at;
+        bool code;
+    };
+    std::optional<WayOut> way_out(ScopeId s) const;
     std::vector<std::string> lane_ends() const;
     Code code() const;
     std::string values(E e, FuncId within, size_t max) const;

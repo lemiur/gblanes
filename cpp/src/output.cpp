@@ -308,12 +308,20 @@ std::string Analyzer::show(E root, FuncId within) const {
     return text;
 }
 
+/// The end of the name of a place in RAM. If other code can be there, too, that has the number of
+/// the version in it.
+std::string Analyzer::ram_name(Loc l) const {
+    std::string name = std::format("RAM_{:04X}", addr_of(l));
+    if (version_of(l) != 0) put(name, "_v{}", versions[version_of(l)].name);
+    return name;
+}
+
 std::string Analyzer::routine_name(FuncId id) const {
     const Func& func = f[id];
     if (func.kind.tag == Kind::Main) return "Main";
     if (func.kind.tag == Kind::Interrupt) return std::string(INTERRUPTS[func.kind.n]) + "Interrupt";
     const Loc l = func.entry;
-    if (addr_of(l) >= 0x8000) return std::format("Sub_RAM_{:04X}", addr_of(l));
+    if (addr_of(l) >= 0x8000) return "Sub_" + ram_name(l);
     return std::format("Sub_{:02X}_{:04X}", bank_of(l), addr_of(l));
 }
 
@@ -431,7 +439,7 @@ Report::Report(Analyzer& analyzer) : a(analyzer), live(analyzer.live_scopes()), 
         for (const JumpId id : sc.jumps) {
             todo.push_back(a.jumps[id].dest);
             todo.push_back(a.jumps[id].bank);
-            jumps.push_back(id);
+            (a.jumps[id].kind == JumpKind::Code ? uncertain : jumps).push_back(id);
         }
     }
     sort_unique(todo);
@@ -537,6 +545,7 @@ Report::Report(Analyzer& analyzer) : a(analyzer), live(analyzer.live_scopes()), 
     std::sort(places.begin(), places.end());
     find_assumptions();
     find_waits(analyzer);
+    find_guessed_stores();
 }
 
 void Report::trust(Loc at, uint8_t handlers) {
@@ -581,9 +590,13 @@ std::string Report::cond(std::pair<E, bool> c, FuncId within) const {
 }
 
 /// The first jump whose targets are not all known, in the routines that are called at the
-/// end of `s` or in those they call and do not come back from. It could lead back.
-std::optional<Loc> Report::way_out(ScopeId s) const {
-    std::optional<Loc> first;
+/// end of `s` or in those they call and do not come back from, or the first place in RAM where
+/// something else can be. It could lead back.
+std::optional<Report::WayOut> Report::way_out(ScopeId s) const {
+    std::optional<WayOut> first;
+    const auto add = [&](Loc at, bool code) {
+        if (!first || at < first->at) first = WayOut{at, code};
+    };
     std::set<FuncId> seen;
     std::vector<ScopeId> todo{s};
     while (!todo.empty()) {
@@ -595,9 +608,12 @@ std::optional<Loc> Report::way_out(ScopeId s) const {
                 for (const ScopeId inner : a.f[g].scopes) {
                     if (!first_effect.contains(inner)) continue;
                     todo.push_back(inner);
-                    for (const JumpId j : a.sc[inner].jumps) {
-                        const Loc at = a.jumps[j].loc;
-                        if (!a.jumps[j].complete && !a.ar.as_const(a.jumps[j].dest) && (!first || at < *first)) first = at;
+                    const Scope& other = a.sc[inner];
+                    const auto& code = other.instrs;
+                    if (other.end.tag == End::NoCode) add(code.empty() ? other.loc : beside(other.loc, code.back().next_addr()), true);
+                    for (const JumpId j : other.jumps) {
+                        if (a.jumps[j].complete || a.ar.as_const(a.jumps[j].dest)) continue;
+                        add(a.jumps[j].loc, a.jumps[j].kind == JumpKind::Code);
                     }
                 }
             }
@@ -611,12 +627,20 @@ std::optional<std::string> Report::end_text(ScopeId s) const {
     switch (end.tag) {
         case End::Edges: return std::nullopt;
         case End::NeverReturns:
-            if (const auto jump = way_out(s)) {
-                return "no way back from the routine called here was found; not all targets are known at " + show_loc(*jump);
+            if (const auto out = way_out(s)) {
+                return "no way back from the routine called here was found; " +
+                       std::string(out->code ? "it is not certain what is in RAM at " : "not all targets are known at ") +
+                       show_loc(out->at);
             }
             return "the routine called here never returns";
         case End::Illegal: return "illegal opcode: probably not code";
-        case End::NoCode: return "code in RAM that was never seen being written";
+        case End::NoCode:
+            for (const JumpId id : a.sc[s].jumps) {
+                const Jump& j = a.jumps[id];
+                if (j.kind == JumpKind::Code && j.targets.empty() && j.problem)
+                    return "code in RAM that is not known: " + *j.problem;
+            }
+            return "code in RAM that was never seen being written";
         case End::Restart: return "leaves its callers behind and starts over at " + show_loc(end.to);
         case End::Unresolved: return "destination unknown";
         case End::Unbalanced: return "what is on top of the stack does not look like a return address, so this return was not followed";
@@ -682,6 +706,16 @@ std::string Report::values(E e, FuncId within, size_t max) const {
 
 // ----- Disassembly ----------------------------------------------------------
 
+/// The text of an instruction whose operand is filled in at run time.
+static std::string patched_text(const Instr& i) {
+    std::string text = i.text([](uint16_t) { return "<computed>"; });
+    const size_t from = i.flow().kind == Flow::Next ? text.rfind('$') : std::string::npos;
+    if (from == std::string::npos) return text;
+    const size_t to = std::min(text.find_first_not_of("0123456789ABCDEF", from + 1), text.size());
+    const bool high = i.op == 0xE0 || i.op == 0xF0;
+    return text.substr(0, from) + (high ? "$FF00 + " : "") + "<computed>" + text.substr(to);
+}
+
 void Report::disassembly(std::ostream& to) const {
     const Code code = this->code();
     std::string out;
@@ -720,26 +754,34 @@ void Report::disassembly(std::ostream& to) const {
     }
     const auto label = [&](Loc l) {
         if (const FuncId* id = routines.get(l)) return a.routine_name(*id);
-        if (addr_of(l) >= 0x8000) return std::format("L_RAM_{:04X}", addr_of(l));
+        if (addr_of(l) >= 0x8000) return "L_" + a.ram_name(l);
         return std::format("L_{:02X}_{:04X}", bank_of(l), addr_of(l));
     };
     constexpr uint32_t RAM = 0x1'0000;
+    // Code in RAM comes after the first bank, one version after the other.
+    std::vector<std::pair<Loc, std::pair<ScopeId, size_t>>> order(code.begin(), code.end());
+    std::stable_sort(order.begin(), order.end(), [](const auto& x, const auto& y) {
+        const auto place = [](Loc l) { return std::pair(addr_of(l) >= 0x8000 ? 0 : bank_of(l), addr_of(l) >= 0x8000); };
+        return place(x.first) < place(y.first);
+    });
     const std::string rule(70, '#');
     Loc at = 0;
     uint32_t region = UINT32_MAX;
     ScopeId prev = NOBODY;
-    for (const auto& [l, where] : code) {
+    for (const auto& [l, where] : order) {
         pour(out, to, POURED);
         const auto [s, n] = where;
         const Scope& sc = a.sc[s];
         const Instr& i = sc.instrs[n];
-        const uint32_t r = addr_of(l) >= 0x8000 ? RAM : bank_of(l) + (is_banked(l) ? 0x2'0000 : 0);
+        const uint32_t r = addr_of(l) >= 0x8000 ? RAM + a.versions[version_of(l)].name : bank_of(l) + (is_banked(l) ? 0x2'0000 : 0);
         if (r != region) {
             gap(out, at, std::nullopt);
-            const std::string name = r == RAM ? "Code in RAM" : std::format("ROM bank ${:02X}", bank_of(l));
+            std::string name = addr_of(l) >= 0x8000 ? "Code in RAM" : std::format("ROM bank ${:02X}", bank_of(l));
+            if (const auto& v = a.versions[version_of(l)]; v.at != 0)
+                put(name, ", version {}: when ${:02X} is at ${:04X}", v.name, v.last(), v.last_at());
             put(out, "\n; {0}\n; {1}\n; {0}\n", rule, name);
             region = r;
-            at = r == RAM ? l : loc(bank_of(l), is_banked(l) ? 0x4000 : 0);
+            at = addr_of(l) >= 0x8000 ? l : loc(bank_of(l), is_banked(l) ? 0x4000 : 0);
         }
         if (l > at) gap(out, at, l);
         if (l < at) out += "; overlaps the instruction above\n";
@@ -767,12 +809,25 @@ void Report::disassembly(std::ostream& to) const {
         };
         const bool computed =
             std::any_of(sc.computed.begin(), sc.computed.end(), [n = n](const auto& x) { return x.first == n; });
-        const std::string text = computed ? i.text([](uint16_t) { return "<computed>"; }) : i.text(target);
+        const std::string text = computed ? patched_text(i) : i.text(target);
         put(out, "    {:<26} ; {}", text, show_loc(l));
         if (const std::string note = instr_note(s, n); !note.empty()) out += "  " + note;
         out += '\n';
+        // Nothing is listed where it is not known what is there.
+        const auto unknown = [&](ScopeId to) {
+            const Scope& next = a.sc[to];
+            if (!next.instrs.empty() || addr_of(next.loc) < 0x8000 || next.loc == EXIT) return;
+            if (const auto end = end_text(to)) put(out, "    ; lane ends at {}: {}\n", show_loc(next.loc), *end);
+        };
+        for (const SiteId x : sc.sites) {
+            if (a.sites[x].loc != i.loc) continue;
+            for (const FuncId g : a.sites[x].callees) unknown(a.f[g].first());
+        }
         if (n + 1 == sc.instrs.size()) {
             if (const auto end = end_text(s)) put(out, "    ; lane ends: {}\n", *end);
+            for (const Edge& e : sc.succ) {
+                if (!e.dead) unknown(e.to);
+            }
         }
     }
     gap(out, at, std::nullopt);
@@ -855,6 +910,20 @@ void Report::scope_header(std::string& out, ScopeId s, Loc l, std::optional<Func
         out += "    ; returns with another stack pointer lead here as well: " +
                join(by, " ", [](const std::string& x) { return x; }) + '\n';
     }
+    // What was found out about the first byte, by those who come from there.
+    std::set<std::string> versions;
+    for (const ScopeId p : sc.parents) {
+        for (const JumpId id : a.sc[p].jumps) {
+            const Jump& j = a.jumps[id];
+            if (j.kind != JumpKind::Code || !j.targets.contains(sc.loc)) continue;
+            if (j.targets.size() == 1 && j.complete) continue;
+            std::string text = std::format("one of {} instructions that can be here: {} = ${:02X}", j.targets.size(),
+                                           a.show(j.dest, sc.func), a.versions[version_of(sc.loc)].last());
+            if (j.problem) text += " (" + *j.problem + ")";
+            versions.insert(std::move(text));
+        }
+    }
+    for (const std::string& text : versions) put(out, "    ; {}\n", text);
     std::vector<E> syms;
     if (const auto* known = merged.get(s)) syms = *known;
     for (const E e : first_few(syms, 12)) put(out, "    ; {} = {}\n", a.show(e, sc.func), values(e, sc.func, 5));
@@ -894,12 +963,18 @@ std::vector<Report::Run> Report::runs(const PMap& where, const std::vector<const
         for (const PMap* source : sources) {
             std::vector<Block> finer;
             std::vector<std::vector<PMap::Maybe>> more;
+            std::vector<PMap::Maybe> held;
             for (size_t i = 0; i < parts.size(); i++) {
                 source->within(parts[i].key, parts[i].size, [&](Key k, int n, PMap::Maybe c) {
                     finer.push_back({k, n, {}});
-                    more.push_back(contents[i]);
-                    more.back().push_back(c);
+                    held.push_back(c);
                 });
+                // Most parts stay in one piece. With thousands of callers it takes minutes to copy
+                // what each of the others holds.
+                while (more.size() < finer.size()) {
+                    more.push_back(more.size() + 1 < finer.size() ? contents[i] : std::move(contents[i]));
+                    more.back().push_back(held[more.size() - 1]);
+                }
             }
             parts = std::move(finer);
             contents = std::move(more);
@@ -999,6 +1074,32 @@ std::vector<Report::Inputs> Report::inputs_of(FuncId id) const {
     return out;
 }
 
+/// Where guessed code stores something else over an instruction in RAM than certain code has put
+/// there (`Analyzer::not_counted`).
+void Report::find_guessed_stores() {
+    for (const auto& [at, by] : a.not_counted) {
+        std::set<Loc> all = by.places;
+        for (const ScopeId s : by.scopes) {
+            for (size_t n = 0; n < a.sc[s].instrs.size(); n++) {
+                const auto written = writes(effects_of(s, n));
+                const auto here = [&, cell = a.plain_cell(at)](const Stored& w) { return w.key == cell; };
+                if (std::any_of(written.begin(), written.end(), here)) all.insert(a.sc[s].instrs[n].loc);
+            }
+        }
+        const RamByte& known = a.ram_code.at(at);
+        if (all.empty() || known.restless) continue;
+        for (const ScopeId s : live) {
+            for (const Instr& i : a.sc[s].instrs) {
+                if (i.addr() < 0x8000 || at < i.addr() || at >= i.addr() + i.len) continue;
+                // If this is what it stores there, the way here says so.
+                const auto& version = a.versions[version_of(i.loc)];
+                if (version.at == i.addr() && version.last_at() == at && contains(known.guessed, version.last())) continue;
+                guessed_stores[i.loc].insert(all.begin(), all.end());
+            }
+        }
+    }
+}
+
 /// The analysis takes it that stores with an unknown address do not hit the cells it knows
 /// something about. Follow such stores along the paths, to see which reads depend on that.
 void Report::find_assumptions() {
@@ -1012,7 +1113,9 @@ void Report::find_assumptions() {
             wild_stores.emplace(l, uint16_t{1 << COPY});
         }
     }
-    if (wild_stores.empty()) return;
+    if (wild_stores.empty() && a.passed_by.empty()) return;
+    /// Marks a cell that only counts if it is executed. What else reads it knows of the store.
+    constexpr Key CODE = 0x0200'0000;
     // By cell: the store that may have changed it since it was last written.
     const auto add = [](PMap& to, const PMap& more) {
         PMap both = more;
@@ -1037,6 +1140,12 @@ void Report::find_assumptions() {
         part(COPY, 0xFC00, 9);
         part(9, 0xFF80, 7);
     }
+    PMap any_time;
+    for (const auto& [l, cells] : a.passed_by) {
+        PMap& m = hits[l];
+        cells.each([&](Key k, int size, Content) { m.put(k | CODE, size, {1, l}); });
+        add(any_time, m);
+    }
     const auto read_at = [&](const Instr& i) -> std::optional<uint16_t> {
         if (!i.cb && i.op == 0xFA) return i.imm;
         if (!i.cb && i.op == 0xF0) return static_cast<uint16_t>(0xFF00 | (i.imm & 0xFF));
@@ -1055,7 +1164,10 @@ void Report::find_assumptions() {
             todo.erase(todo.begin());
             const Scope& sc = a.sc[s];
             PMap now = in[s];
-            if (whole && a.at_entry(sc)) add(now, before[sc.func]);
+            if (whole && a.at_entry(sc)) {
+                add(now, before[sc.func]);
+                if (a.f[sc.func].kind.tag == Kind::Interrupt) add(now, any_time);
+            }
             for (size_t n = 0; n < sc.instrs.size(); n++) {
                 const Instr& i = sc.instrs[n];
                 const auto written = writes(effects_of(s, n));
@@ -1077,6 +1189,13 @@ void Report::find_assumptions() {
                         if (!fresh) known->second = std::min(known->second, static_cast<Loc>(hit->id));
                     }
                 }
+                for (uint16_t k = 0; whole && i.addr() >= 0x8000 && k < i.len; k++) {
+                    // Executing it reads it.
+                    const Key cell = a.plain_cell(static_cast<uint16_t>(i.addr() + k));
+                    auto hit = now.get(cell);
+                    if (!hit) hit = now.get(cell | CODE);
+                    if (hit) relies_on.emplace(i.loc, hit->id);
+                }
                 bool call = false;
                 for (const SiteId x : sc.sites) {
                     if (a.sites[x].loc != i.loc) continue;
@@ -1093,7 +1212,9 @@ void Report::find_assumptions() {
                 }
                 if (const auto hit = hits.find(i.loc); hit != hits.end()) add(now, hit->second);
                 for (const Stored& w : written) {
-                    if (!call && is_mem(w.key)) now.erase(a.leads.banks.any(w.key));
+                    if (call || !is_mem(w.key)) continue;
+                    now.erase(a.leads.banks.any(w.key));
+                    now.erase(a.leads.banks.any(w.key) | CODE);
                 }
             }
             for (const Edge& e : sc.succ) {
@@ -1155,6 +1276,9 @@ bool Report::copies_differ(ScopeId s, size_t n) const {
     // The same symbol, only in another copy, says the same.
     const auto said = [&](ScopeId x, size_t i) {
         std::vector<std::string> texts = claims(x, i);
+        // In RAM the instruction itself can be another one.
+        const Instr& instr = a.sc[x].instrs[i];
+        if (instr.addr() >= 0x8000) texts.push_back(std::format("{:02X} {:04X}", instr.op, instr.imm));
         for (std::string& t : texts) {
             std::string out;
             for (size_t at = 0; at < t.size(); at++) {
@@ -1193,6 +1317,10 @@ std::string Report::instr_note(ScopeId s, size_t n) const {
     if (const auto doubt = relies_on.find(sc.instrs[n].loc); doubt != relies_on.end()) {
         part("(if " + show_loc(doubt->second) + " did not change it)");
     }
+    if (const auto by = guessed_stores.find(sc.instrs[n].loc); by != guessed_stores.end()) {
+        part("(code that is only a guess stores something else here: " + join(first_few(by->second, 4), " ", show_loc) +
+             (by->second.size() > 4 ? std::format(" and {} more", by->second.size() - 4) : "") + ")");
+    }
     if (fx.conditional) part("if " + cond({fx.cond, fx.wanted}, sc.func));
     if (const auto x = trusts.find(sc.instrs[n].loc); x != trusts.end()) {
         if (const std::string which = register_names(x->second); !which.empty()) {
@@ -1200,7 +1328,15 @@ std::string Report::instr_note(ScopeId s, size_t n) const {
         }
     }
     if (differ) part("(other copies differ)");
-    const auto mine = std::find_if(sc.jumps.begin(), sc.jumps.end(), [&](JumpId x) { return a.jumps[x].loc == sc.instrs[n].loc; });
+    for (const JumpId id : sc.jumps) {
+        const Jump& j = a.jumps[id];
+        const bool sure = std::any_of(j.targets.begin(), j.targets.end(), [](const auto& t) { return t.second != Proof::Guess; });
+        if (j.kind != JumpKind::Code || j.loc != sc.instrs[n].loc || j.complete || sure) continue;
+        part("(not certain that this is what is here: " + j.problem.value_or("it was not worked out") + ")");
+    }
+    const auto mine = std::find_if(sc.jumps.begin(), sc.jumps.end(), [&](JumpId x) {
+        return a.jumps[x].loc == sc.instrs[n].loc && a.jumps[x].kind != JumpKind::Code;
+    });
     if (mine == sc.jumps.end()) return out;
     const Jump& j = a.jumps[*mine];
     // Inlined code jumps somewhere else for each caller; list them all.
@@ -1212,6 +1348,8 @@ std::string Report::instr_note(ScopeId s, size_t n) const {
         unknown += a.jumps[*x].targets.empty();
         copies++;
     }
+    // The way here says what the operand is, and there is no other way.
+    if (j.kind == JumpKind::Vector && a.ar.as_const(j.dest) && copies == 1) return out;
     if (j.kind != JumpKind::BankedCall && j.kind != JumpKind::BankedJump) part("to " + a.show(j.dest, sc.func));
     const Targets& targets = all.targets;
     const std::string leads_to = join(first_few(targets, 24), " ", [](const auto& t) {
@@ -1251,13 +1389,15 @@ void Report::symbol_file(std::ostream& to) const {
     std::map<Loc, std::string> names;
     for (const ScopeId s : live) {
         const Loc l = a.sc[s].loc;
-        names.emplace(l, addr_of(l) >= 0x8000 ? std::format("L_RAM_{:04X}", addr_of(l))
+        names.emplace(l, addr_of(l) >= 0x8000 ? "L_" + a.ram_name(l)
                                               : std::format("L_{:02X}_{:04X}", bank_of(l), addr_of(l)));
     }
     for (FuncId id = 0; id < a.f.size(); id++) {
         if (!a.f[id].retired) names.insert_or_assign(a.f[id].entry, a.routine_name(id));
     }
-    for (const auto& [l, name] : names) to << std::format("{:02X}:{:04X} {}\n", bank_of(l), addr_of(l), name);
+    for (const auto& [l, name] : names) {
+        to << std::format("{:02X}:{:04X} {}\n", version_of(l) != 0 ? 0 : bank_of(l), addr_of(l), name);
+    }
 }
 
 void Report::graph(std::ostream& to) const {
@@ -1468,6 +1608,7 @@ void Report::json(std::ostream& to) const {
             s, place(sc.loc), sc.instrs.empty() ? "null" : place(sc.instrs.back().loc), sc.func, sc.lane,
             list(chain, place), !a.never_run.contains(s), !a.certain.contains(s), list(sc.parents, number),
             list(sc.conds, [&](const auto& c) { return quote(cond(c, sc.func)); }));
+        if (version_of(sc.loc) != 0) put(o, "\"version\":{},", a.versions[version_of(sc.loc)].name);
         o += "\"symbols\":{";
         bool any = false;
         const auto symbol = [&](const std::string& what, const std::vector<std::string>& alternatives) {
@@ -1532,6 +1673,19 @@ void Report::json(std::ostream& to) const {
     });
     o += ",\n";
 
+    // Instructions in RAM that are not always the same, or not certain.
+    section("ram_code", uncertain, [&](JumpId id) {
+        const Jump& j = a.jumps[id];
+        put(o, "{{\"at\":{},\"scope\":{},\"routine\":{},\"byte\":{},\"instructions\":{},\"complete\":{},\"problem\":{}}}",
+            place(j.loc), j.scope, j.func, quote(a.show(j.dest)), list(j.targets, [&](const auto& t) {
+                const Analyzer::Version& version = a.versions[version_of(t.first)];
+                return std::format("{{\"opcode\":{},\"version\":{},\"proof\":\"{}\"}}", version.op, version.name,
+                                   name_of(t.second));
+            }),
+            j.complete, maybe(j.problem, text));
+    });
+    o += ",\n";
+
     // The ones the code uses. Scope symbols are listed with their scopes, all of
     // them, and inputs with their routines.
     std::vector<E> others;
@@ -1559,6 +1713,11 @@ void Report::json(std::ostream& to) const {
     // What is read there is only right if the store missed it.
     section("assumptions", relies_on, [&](const auto& x) {
         put(o, "{{\"at\":{},\"missed_by\":{}}}", place(x.first), place(x.second));
+    });
+    o += ",\n";
+    // What is in RAM there is only certain if code that is a guess does not run.
+    section("guessed_stores", guessed_stores, [&](const auto& x) {
+        put(o, "{{\"at\":{},\"by\":{}}}", place(x.first), list(x.second, place));
     });
     o += ",\n";
     section("trusted_handlers", trusts, [&](const auto& x) {
@@ -1666,9 +1825,44 @@ std::string Report::summary() const {
         put(o, "{} calls use a stack that is not in RAM, and what is said about them takes it to be there: {}{}\n", a.stack_lost.size(),
             join(first_few(a.stack_lost, 8), " ", show_loc), a.stack_lost.size() > 8 ? " ..." : "");
     }
-    const auto restless = std::count_if(a.ram_code_changes.begin(), a.ram_code_changes.end(),
-                                        [](const auto& x) { return x.second > Analyzer::MAX_CODE_CHANGES; });
-    if (restless > 0) put(o, "{} bytes of code in RAM kept changing; only one version of them was followed\n", restless);
+    std::set<Loc> doubtful;
+    for (const JumpId id : uncertain) {
+        const Targets& all = a.jumps[id].targets;
+        const bool sure = std::any_of(all.begin(), all.end(), [](const auto& t) { return t.second != Proof::Guess; });
+        if (!a.jumps[id].complete && !sure) doubtful.insert(in_version(0, addr_of(a.jumps[id].loc)));
+    }
+    if (!doubtful.empty()) {
+        put(o, "{} instructions in RAM may be others than are known: {}{}\n", doubtful.size(),
+            join(first_few(doubtful, 8), " ", show_loc), doubtful.size() > 8 ? " ..." : "");
+    }
+    std::set<Loc> overwritten;
+    for (const ScopeId s : live) {
+        for (const Instr& i : a.sc[s].instrs) {
+            if (a.certain.contains(s) && guessed_stores.contains(i.loc)) overwritten.insert(in_version(0, i.addr()));
+        }
+    }
+    if (!overwritten.empty()) {
+        put(o, "{} instructions in RAM are only certain if code that is a guess does not store something else there: {}{}\n",
+            overwritten.size(), join(first_few(overwritten, 8), " ", show_loc), overwritten.size() > 8 ? " ..." : "");
+    }
+    if (a.copied_cells > Analyzer::MAX_COPIED) {
+        put(o, "too much was copied to RAM to remember which bytes belong together; there can be more versions of code there than are real\n");
+    }
+    // All of them, because the numbers that are shown for them are not all that can be there.
+    std::vector<std::pair<uint16_t, uint16_t>> restless;
+    size_t swinging = 0;
+    for (const auto& [at, known] : a.ram_code) {
+        if (!known.restless || !a.code_used.contains(at)) continue;
+        swinging++;
+        if (!restless.empty() && restless.back().second + 1 == at) restless.back().second = at;
+        else restless.emplace_back(at, at);
+    }
+    if (swinging > 0) {
+        put(o, "{} bytes of code in RAM kept changing from pass to pass, so they count as not certain; more can be there than is shown: {}\n",
+            swinging, join(restless, " ", [](const auto& r) {
+                return std::format("${:04X}", r.first) + (r.second != r.first ? std::format("-${:04X}", r.second) : "");
+            }));
+    }
 
     if (a.given_up > 0) {
         put(o, "Working out values took too long: {} stores through pointers were given up on, and more addresses are unknown than would have to be\n",

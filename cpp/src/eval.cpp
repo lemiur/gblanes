@@ -38,8 +38,10 @@ constexpr size_t MAX_PAIRS = 512;
 /// that point. What was read after it then goes to a frame of its own, because the same
 /// instruction may have run before it as well.
 struct Analyzer::Alternative {
-    std::array<E, 3> slots{};
+    std::array<E, 4> slots{};
     size_t count = 0;
+    /// Behind those trees is one more, which has to be 1: `Analyzer::assumption`.
+    bool checked = false;
     Conds conds;
     struct Frame {
         /// The routine that it is about, if that is known.
@@ -67,8 +69,12 @@ struct Analyzer::Alternative {
     /// The table that the slot is in, or 0: see `Solved::starts`.
     uint16_t start = 0;
 
-    std::span<E> trees() { return std::span(slots).first(count); }
-    std::span<const E> trees() const { return std::span(slots).first(count); }
+    /// The trees in question.
+    std::span<E> asked() { return std::span(slots).first(count); }
+    std::span<const E> asked() const { return std::span(slots).first(count); }
+    /// All of them.
+    std::span<E> trees() { return std::span(slots).first(count + checked); }
+    std::span<const E> trees() const { return std::span(slots).first(count + checked); }
 };
 
 Stores Analyzer::stores() {
@@ -506,7 +512,10 @@ size_t Analyzer::uses_of(Key k, const Stores& all) const {
     return n;
 }
 
-void Analyzer::used_cell(Key k, const Stores& all) { deps.cells.insert(k, uses_of(k, all)); }
+void Analyzer::used_cell(Key k, const Stores& all) {
+    deps.cells.insert(k, uses_of(k, all));
+    saw_restless = saw_restless || is_restless(k);
+}
 
 /// Replace each symbol by `replace(symbol, node)`, or move it to the frame `frame(node)`.
 template <class F, class G>
@@ -718,7 +727,12 @@ std::optional<std::vector<std::pair<E, E>>> Analyzer::both_halves(E sym, E other
     std::vector<E> lows = of(neighbors.without_next, low.b), highs = of(neighbors.without_previous, high.b);
     std::vector<E> any_low = of(all, low.b), any_high = of(all, high.b);
     // Loops that clear or copy memory through a pointer do all of it.
-    const auto moved_low = of(loose, low.b), moved_high = of(loose, high.b);
+    auto moved_low = of(stored_by_pointer(low.b), low.b), moved_high = of(stored_by_pointer(high.b), high.b);
+    // What they did is known byte by byte then, unless there were too many words to remember.
+    if (only_numbers(low.b) && only_numbers(high.b) && of(run_words, low.b).size() < MAX_RUN_WORDS) {
+        moved_low.clear();
+        moved_high.clear();
+    }
     if (moved_low.size() * moved_high.size() > MAX_PAIRS) return std::nullopt;
     for (const E lo : moved_low) {
         for (const E hi : moved_high) apart(lo, hi);
@@ -781,8 +795,14 @@ std::optional<std::vector<std::pair<E, E>>> Analyzer::both_halves(E sym, E other
             if (contains(of(run_writes, high.b), v)) add(ar.k(v), ar.k(v));
         }
     }
-    for (const E e : of(neighbors.by_pointer[0], low.b)) lows.push_back(e);
-    for (const E e : of(neighbors.by_pointer[1], low.b)) highs.push_back(e);
+    // Of these, only what `aimed` lists counts for code in RAM.
+    const auto by_pointers = [&](const auto& map, Key half) {
+        std::vector<E> list = of(map, low.b);
+        if (is_the_code(half)) std::erase_if(list, [&, known = of(aimed, half)](E e) { return !contains(known, e); });
+        return list;
+    };
+    for (const E e : by_pointers(neighbors.by_pointer[0], low.b)) lows.push_back(e);
+    for (const E e : by_pointers(neighbors.by_pointer[1], high.b)) highs.push_back(e);
     sort_unique(lows);
     sort_unique(highs);
     // If anything else stores one half alone, the other one can still be from a handler.
@@ -837,8 +857,8 @@ std::optional<std::vector<std::pair<E, E>>> Analyzer::both_halves(E sym, E other
             }
         }
     };
-    one_changes(of(neighbors.either[0], low.b), true);
-    one_changes(of(neighbors.either[1], low.b), false);
+    one_changes(by_pointers(neighbors.either[0], low.b), true);
+    one_changes(by_pointers(neighbors.either[1], high.b), false);
     if (!shared) {
         if (can_be_mixed(neighbors, low, high)) half_changed |= BY_INTERRUPT;
         return out;
@@ -863,6 +883,13 @@ std::optional<std::vector<std::pair<E, E>>> Analyzer::both_halves(E sym, E other
     }
     if (mixed) half_changed |= BY_INTERRUPT;
     return out;
+}
+
+/// Whether all that is ever stored in a cell is known as numbers, for code in RAM.
+bool Analyzer::only_numbers(Key k) const {
+    if (!is_the_code(k)) return false;
+    const RamByte* known = stored_in(static_cast<uint16_t>(k));
+    return known && !known->more;
 }
 
 /// All alternatives for one symbol, or nothing if it is a true unknown.
@@ -956,9 +983,11 @@ std::optional<std::vector<Analyzer::Alternative>> Analyzer::expand(const Alterna
     const auto stored = [&](Key k) {
         std::vector<E> vals;
         for (const Key x : leads.banks.alike(k)) {
-            for (const Stores* m : {&all, &std::as_const(loose)}) {
-                if (const auto* more = m->get(x)) vals.insert(vals.end(), more->begin(), more->end());
-            }
+            if (const auto* more = all.get(x)) vals.insert(vals.end(), more->begin(), more->end());
+            const auto others = by_pointer_in(x);
+            vals.insert(vals.end(), others.begin(), others.end());
+            saw_pointer = saw_pointer || (!only_numbers(x) && stored_by_pointer(x).contains(x));
+            std::erase_if(vals, [&](E e) { return !counts_in(x, e); });
         }
         sort_unique(vals);
         return vals;
@@ -966,7 +995,14 @@ std::optional<std::vector<Analyzer::Alternative>> Analyzer::expand(const Alterna
     // Two cells with one number change together.
     const bool anything = n.op == Op::Vol || (n.op == Op::In && f[n.a].kind.tag != Kind::Routine && is_mem(n.b));
     if (const auto other = anything ? other_half(from, sym) : std::nullopt) {
-        if (const auto pairs = both_halves(sym, *other, all, fresh)) {
+        auto pairs = both_halves(sym, *other, all, fresh);
+        if (pairs && (is_the_code(n.b) || is_the_code(ar.node(*other).b))) {
+            // As in `stored`.
+            const Key first = n.b, second = ar.node(*other).b;
+            const auto counts = [&](const auto& x) { return counts_in(first, x.first) && counts_in(second, x.second); };
+            if (std::any_of(pairs->begin(), pairs->end(), counts)) std::erase_if(*pairs, [&](const auto& x) { return !counts(x); });
+        }
+        if (pairs) {
             for (const auto& [this_one, that_one] : *pairs) {
                 Alternative alt = rebuild(
                     from,
@@ -1070,6 +1106,7 @@ std::optional<std::vector<Analyzer::Alternative>> Analyzer::expand(const Alterna
             }
             is(n.a);
             std::vector<E> vals;
+            saw_pointer = saw_pointer || (!only_numbers(n.b) && stored_by_pointer(n.b).contains(n.b));
             for (const E v : also_stored(n.b, n.c)) vals.push_back(ar.eval(v));
             vals.erase(std::unique(vals.begin(), vals.end()), vals.end());
             for (const E v : vals) {
@@ -1156,7 +1193,7 @@ std::optional<E> Analyzer::table_load(E root) const {
 
 std::optional<uint16_t> Analyzer::table_base(E addr) const {
     const auto [base, off] = ar.base_offset(addr);
-    const bool fine = base && ((off >= 0x100 && off < 0x8000) || ram_code.contains(off));
+    const bool fine = base && ((off >= 0x100 && off < 0x8000) || likely_byte(off));
     return fine ? std::optional(off) : std::nullopt;
 }
 
@@ -1180,6 +1217,8 @@ Solved Analyzer::solve(const std::vector<E>& roots, const Conds& conds, const St
     Alternative first;
     std::copy(roots.begin(), roots.end(), first.slots.begin());
     first.count = roots.size();
+    first.checked = assumption.has_value();
+    if (assumption) first.slots[first.count] = *assumption;
     first.conds = conds;
     first.frames[0].func = func;
     // The table an address was read from, seen with as few symbols filled in as
@@ -1206,17 +1245,18 @@ Solved Analyzer::solve(const std::vector<E>& roots, const Conds& conds, const St
     todo.push_back(std::move(first));
     // Conditions each tuple was already tried under. Fewer conditions allow
     // more, so a superset adds nothing.
-    FxMap<std::array<E, 3>, std::vector<std::pair<Alternative::Entered, Conds>>> seen;
+    FxMap<std::array<E, 4>, std::vector<std::pair<Alternative::Entered, Conds>>> seen;
     size_t steps = 0, made = 0;
     const auto leave = [&](const Alternative& alt) {
         constexpr size_t MAX_REST = 200;
         if (out.rest.size() < MAX_REST) {
-            out.rest.push_back({alt.slots, alt.conds});
+            Solved::Rest& rest = out.rest.emplace_back(Solved::Rest{{}, alt.conds});
+            std::copy(alt.asked().begin(), alt.asked().end(), rest.slots.begin());
         } else {
             out.rest_lost = true;
         }
     };
-    assumed = false;
+    assumed = saw_pointer = saw_restless = false;
     half_changed = 0;
     // If all depends on one byte, this is how many different rows there can be.
     std::optional<size_t> most;
@@ -1225,14 +1265,16 @@ Solved Analyzer::solve(const std::vector<E>& roots, const Conds& conds, const St
         todo.pop_front();
         fill_inputs(alt);
         const auto trees = alt.trees();
-        if (table && ar.is(trees.back(), 0)) {
+        const auto asked = alt.asked();
+        if (table && ar.is(asked.back(), 0)) {
             if (const auto a = table_read(trees[0])) {
-                trees.back() = *a;
+                asked.back() = *a;
                 note_table(*a);
             }
         }
-        if (table && alt.start == 0) alt.start = table_in_page(trees.back());
-        if (steps == 0) most = rows_of_a_byte(trees);
+        if (alt.checked && ar.is(trees.back(), 0)) continue;
+        if (table && alt.start == 0) alt.start = table_in_page(asked.back());
+        if (steps == 0) most = rows_of_a_byte(asked);
         if (std::any_of(trees.begin(), trees.end(), [&](E e) { return ar.weight(e) > MAX_TREE; })) {
             out.truncated = true;
             leave(alt);
@@ -1260,16 +1302,16 @@ Solved Analyzer::solve(const std::vector<E>& roots, const Conds& conds, const St
         if (!possible) continue;
         if (syms.empty()) {
             Row row{};
-            for (size_t i = 0; i < trees.size(); i++) row[i] = *ar.as_const(trees[i]);
+            for (size_t i = 0; i < asked.size(); i++) row[i] = *ar.as_const(asked[i]);
             out.rows.emplace(row, false);
             out.read_from(alt.start, row);
             continue;
         }
         saw_checks = saw_checks || checks_a_byte(kept);
         if (by_checks && !kept.empty()) {
-            if (const auto rows = rows_of_checks(trees, kept, true)) {
+            if (const auto rows = rows_of_checks(asked, kept, true)) {
                 // Another way to this jump can lead to another table.
-                if (table) note_table(trees.back());
+                if (table) note_table(asked.back());
                 for (const Row& r : *rows) {
                     out.rows.emplace(r, false);
                     out.read_from(alt.start, r);
@@ -1295,6 +1337,22 @@ Solved Analyzer::solve(const std::vector<E>& roots, const Conds& conds, const St
         alt.conds = std::move(kept);
         std::vector<E> order = syms;
         std::stable_sort(order.begin(), order.end(), [&](E a, E b) { return rank(alt, a) > rank(alt, b); });
+        // A read that is older than the place where paths meet comes after it. What the paths say
+        // about it, such as whether there was a carry, would mean nothing if it was gone by then.
+        const auto waits_for = [&](E read, E later) {
+            const Node r = ar.node(read), n = ar.node(later);
+            if (r.op != Op::Vol || (n.op != Op::Phi && n.op != Op::Out)) return false;
+            const uint32_t mine = ar.frame_of(r);
+            if (ar.frame_of(n) == mine) return is_older(r, n.op == Op::Phi ? n.a : sites[n.a].scope);
+            // What a caller had before a call is older than all that happens in it.
+            uint32_t at = alt.frames[ar.frame_of(n)].outer;
+            while (at != NOBODY && at != mine) at = alt.frames[at].outer;
+            return at == mine;
+        };
+        const auto next = std::find_if(order.begin(), order.end(), [&](E a) {
+            return std::none_of(order.begin(), order.end(), [&](E b) { return waits_for(a, b); });
+        });
+        if (next != order.end()) std::rotate(order.begin(), next, next + 1);
         bool expanded = false;
         for (const E s : order) {
             if (auto alts = expand(alt, s, all)) {
@@ -1305,6 +1363,8 @@ Solved Analyzer::solve(const std::vector<E>& roots, const Conds& conds, const St
             }
         }
         if (!expanded && !try_all(alt, syms, out)) leave(alt);
+        // What is known to be stored there will do then.
+        if (saw_pointer && numbers_will_do) break;
         if (most && out.rows.size() >= *most) {
             // Nothing that is left can add another one.
             for (auto& [_, unlimited] : out.rows) unlimited = unlimited || *most > 64;
@@ -1318,6 +1378,8 @@ Solved Analyzer::solve(const std::vector<E>& roots, const Conds& conds, const St
     if (!one_base) out.base.reset();
     out.assumed = assumed;
     out.half_changed = half_changed;
+    out.by_pointer = saw_pointer;
+    out.restless = saw_restless;
     out.halts = waiting().size();
     return out;
 }
@@ -1396,6 +1458,7 @@ bool Analyzer::try_all(const Alternative& alt, const std::vector<E>& syms, Solve
         return false;
     }
     const auto trees = alt.trees();
+    const auto asked = alt.asked();
     std::vector<std::vector<uint16_t>> choices;
     size_t product = 1;
     if (atoms.size() == 1) {
@@ -1428,10 +1491,11 @@ bool Analyzer::try_all(const Alternative& alt, const std::vector<E>& syms, Solve
             return v && (*v == 1) != c.second;
         });
         if (ruled_out) continue;
+        if (alt.checked && ar.eval_env(trees.back(), env) == 0) continue;
         Row row{};
         bool complete = true;
-        for (size_t i = 0; i < trees.size() && complete; i++) {
-            const auto x = ar.eval_env(trees[i], env);
+        for (size_t i = 0; i < asked.size() && complete; i++) {
+            const auto x = ar.eval_env(asked[i], env);
             complete = x.has_value();
             row[i] = x.value_or(0);
         }
@@ -1489,9 +1553,7 @@ std::optional<uint8_t> Analyzer::byte_near(Loc at, uint16_t k) const {
     const unsigned a = addr_of(at) + k;
     if (a > 0xFFFF) return std::nullopt;
     if (addr_of(at) >= 0x8000) {
-        const auto copied = ram_code.find(static_cast<uint16_t>(a));
-        if (copied == ram_code.end()) return std::nullopt;
-        return copied->second;
+        return likely_byte(static_cast<uint16_t>(a));
     }
     if (a >= 0x8000) return std::nullopt;
     return rom->byte(beside(at, static_cast<uint16_t>(a)));
@@ -1504,7 +1566,17 @@ bool Analyzer::leads_nowhere_bad(Loc start) const {
         const Loc at = todo.back();
         todo.pop_back();
         if (seen.size() > 300 || !seen.insert(at)) continue;
-        const auto i = decode(at, [&](uint16_t k) { return byte_near(at, k); });
+        auto i = decode(at, [&](uint16_t k) { return byte_near(at, k); });
+        if (!i && addr_of(at) >= 0x8000) {
+            // An operand that is filled in at run time.
+            const auto op = byte_near(at, 0);
+            if (!op || !ram_code.contains(static_cast<uint16_t>(addr_of(at) + 1))) return false;
+            i = Instr{at, *op, false, std::max<uint8_t>(length(*op), 1), 0};
+            const Flow::Kind kind = i->flow().kind;
+            if (kind != Flow::Next && kind != Flow::JumpIf) continue;
+            todo.push_back(beside(at, i->next_addr()));
+            continue;
+        }
         if (!i) return false;
         const Loc next = beside(at, i->next_addr());
         const Flow flow = i->flow();
@@ -1633,7 +1705,7 @@ Loc Analyzer::table_end(Loc start, bool high_first, JumpId id, bool own_bank, bo
     };
     const auto code_at = [&](Loc slot) { return code_starts(high_first ? slot - 1 : slot, high_first ? slot : slot + 1, id); };
     const Loc front = loc(bank_of(start), is_banked(start) ? 0x4001 : 0x151);
-    for (Loc slot = start - 2; first_seen && slot >= front && start - slot < 0x200; slot -= 2) {
+    for (Loc slot = start - 2; first_seen && start > front && slot >= front && start - slot < 0x200; slot -= 2) {
         if (code_at(slot) || !usable(slot)) break;
         ends_at(slot);
     }
@@ -2043,8 +2115,144 @@ size_t Analyzer::drop_half_cleared(Targets& out, const std::set<Loc>& nonsense) 
     return 0;
 }
 
+/// Whether so many different instructions could be around `at` that this is no code. Once it
+/// is, it stays that way, because no version is ever forgotten.
+bool Analyzer::is_changing_data(uint16_t at) const {
+    size_t more = 0;
+    std::optional<uint16_t> last;
+    const uint16_t from = static_cast<uint16_t>(at - AROUND);
+    for (auto x = version_ids.lower_bound({from, uint16_t{0}}); x != version_ids.end() && x->first.first <= uint32_t{at} + AROUND; ++x) {
+        if (last == x->first.first) more++;
+        last = x->first.first;
+    }
+    return more > MAX_VERSIONS_AROUND;
+}
+
+/// Whether control gets to an instruction in RAM without relying on a guess. That it is not
+/// certain which one it is makes its scope one, so the scope alone does not tell.
+bool Analyzer::is_certain_way(JumpId id) const {
+    const ScopeId s = jumps[id].scope;
+    if (certain.contains(s)) return true;
+    const auto first = std::find_if(sc[s].jumps.begin(), sc[s].jumps.end(), [&](JumpId x) { return jumps[x].kind == JumpKind::Code; });
+    return certain_ways.contains(s) && first != sc[s].jumps.end() && *first == id;
+}
+
+/// Which instructions can be at a place in RAM, going by the values that its first byte has on
+/// the ways there. If not all of those are known, the numbers that are stored there anywhere
+/// are the best guess.
+Found Analyzer::find_versions(JumpId id, const Solved& s) {
+    const bool second = jumps[id].second;
+    const uint16_t start = addr_of(jumps[id].loc), at = static_cast<uint16_t>(start + second);
+    const auto version_with = [&](uint8_t op) { return version(start, static_cast<uint16_t>(second ? 0xCB00 | op : op)); };
+    if (is_changing_data(start)) {
+        // Unless there is a routine that is only copied there once, among cells that are variables.
+        Targets out;
+        const auto likely = likely_byte(at);
+        const auto to = likely && *likely != 0 ? version_with(*likely) : std::nullopt;
+        if (to && opt.guess && is_certain_way(id)) out.emplace(*to, Proof::Guess);
+        return {std::move(out), true, false, false,
+                std::format("more than {} different instructions could be around here, which looks like data", MAX_VERSIONS_AROUND)};
+    }
+    const RamByte* known = stored_in(at);
+    const std::vector<uint8_t> numbers = known ? known->numbers : std::vector<uint8_t>{};
+    std::vector<uint8_t> guessed = known ? known->guessed : std::vector<uint8_t>{};
+    std::set<uint8_t> found;
+    for (const auto& [r, _] : s.rows) found.insert(static_cast<uint8_t>(r[0]));
+    // Memory that was cleared is no code.
+    if (!second && !contains(numbers, uint8_t{0})) found.erase(0);
+    // Without an end to it, what is stored there now would bring other code in each pass.
+    if (s.restless) found.clear();
+    bool all = !s.truncated && s.stuck.empty() && !s.assumed && !s.by_pointer && !s.restless && s.half_changed == 0 && !found.empty();
+    const bool only = known && !known->more && !numbers.empty();
+    if (all) std::erase_if(guessed, [&](uint8_t v) { return !found.contains(v); });
+    if (only) {
+        // Nothing else is ever stored here, except by code that is only a guess.
+        std::erase_if(found, [&](uint8_t v) { return !contains(numbers, v); });
+        if (!all || found.empty()) found.insert(numbers.begin(), numbers.end());
+        all = true;
+    }
+    // They have to go with the byte that this version of the code starts with.
+    std::set<uint8_t> fits;
+    for (const uint8_t v : found) {
+        if (goes_with(versions[version_of(jumps[id].loc)], at, v)) fits.insert(v);
+    }
+    if (!fits.empty()) found = std::move(fits);
+    std::string why;
+    const auto note = [&](const std::string& text) {
+        if (!why.empty()) why += "; ";
+        why += text;
+    };
+    if (!only && !s.stuck.empty()) {
+        std::string names;
+        int n = 0;
+        for (const E e : s.stuck) {
+            if (n++ == 4) break;
+            if (!names.empty()) names += ", ";
+            names += show(e);
+        }
+        note("depends on " + names);
+    }
+    if (s.restless) note("what is stored here kept changing");
+    else if (!only && s.truncated) note("too many combinations to try them all");
+    if (!only && s.half_changed != 0) note("what a handler can store here was not followed on all ways");
+    if (!only && s.by_pointer) {
+        note(numbers.empty() ? "stores through pointers can lead here" : "not only numbers are stored here");
+        if (!numbers.empty() || found.size() > 1) found.clear();
+    }
+    if (found.size() > MAX_VERSIONS) {
+        note(std::format("{} different bytes can be here", found.size()));
+        found.clear();
+        all = false;
+    }
+    if (!all) {
+        // What is stored as a number is more likely to be code than what is calculated.
+        if (found.size() + numbers.size() > MAX_VERSIONS) found.clear();
+        if (numbers.size() <= MAX_VERSIONS) found.insert(numbers.begin(), numbers.end());
+        else note(std::format("{} different numbers are stored here", numbers.size()));
+        // There can still be only one that was copied here. The others are a variable then.
+        const auto likely = likely_byte(at);
+        if (found.empty() && likely && *likely != 0 && is_certain_way(id)) found.insert(*likely);
+    }
+    if (found.size() > 1 && !is_certain_way(id)) {
+        // Code that is only a guess often leads into data. To follow what could be there would turn
+        // one mistake into many.
+        note(std::format("{} different instructions could be here, but the way here is a guess itself", found.size()));
+        found.clear();
+        all = false;
+    }
+    Targets out;
+    size_t bad = 0;
+    for (const uint8_t op : found) {
+        const auto to = version_with(op);
+        if (!to || (!second && length(op) == 0) || rejected.contains(*to)) {
+            bad++;
+            continue;
+        }
+        out.emplace(*to, Proof::Proven);
+    }
+    if (bad > 0) note(std::format("{} other bytes that can be here are no code", bad));
+    all = all && bad == 0;
+    // That does not make the others less certain, but it can be real code.
+    for (const uint8_t v : guessed) {
+        if (!opt.guess || !is_certain_way(id) || v == 0 || !goes_with(versions[version_of(jumps[id].loc)], at, v)) continue;
+        const auto to = version_with(v);
+        if (to && (second || length(v) != 0) && !rejected.contains(*to)) out.emplace(*to, Proof::Guess);
+    }
+    if (!all) {
+        for (auto& [_, proof] : out) proof = Proof::Guess;
+        if (!opt.guess) out.clear();
+        if (why.empty()) note("what is stored here is not known");
+    }
+    if (not_counted.contains(at)) {
+        note("code that is only a guess stores something else here");
+        all = false;
+    }
+    return {std::move(out), true, all, false, why.empty() ? std::nullopt : std::optional(std::move(why))};
+}
+
 /// Where an indirect jump can go, and why that list may be incomplete.
 Found Analyzer::find_targets(JumpId id, const Solved& s) {
+    if (jumps[id].kind == JumpKind::Code) return find_versions(id, s);
     Targets out;
     Table table;
     std::set<Loc> nonsense;
@@ -2073,7 +2281,21 @@ Found Analyzer::find_targets(JumpId id, const Solved& s) {
         return at->second;
     };
     bool behind = false;
+    // The two bytes of an address in RAM and the instruction have to go together.
+    const Jump& patched = jumps[id];
+    const auto cell_of = [&](E e) { return is_symbol(ar.node(e).op) ? ar.node(e).b : Key{NREG}; };
+    const Node word = ar.node(patched.dest);
+    const uint16_t at_low = static_cast<uint16_t>(addr_of(patched.loc) + 1), at_high = static_cast<uint16_t>(at_low + 1);
+    const bool in_ram = patched.kind == JumpKind::Vector && at_low > 0x8000 && at_low < 0xFFFE && word.op == Op::Concat &&
+                        cell_of(word.b) == plain_cell(at_low) && cell_of(word.a) == plain_cell(at_high);
+    const auto belongs = [&](const Row& r) {
+        const uint8_t low = static_cast<uint8_t>(r[0]), high = static_cast<uint8_t>(r[0] >> 8);
+        const auto& start = versions[version_of(patched.loc)];
+        return can_be_together(at_low, low, at_high, high) && goes_with(start, at_low, low) && goes_with(start, at_high, high);
+    };
+    const bool some_fit = in_ram && std::any_of(s.rows.begin(), s.rows.end(), [&](const auto& row) { return belongs(row.first); });
     for (const auto& [r, unlimited] : s.rows) {
+        if (some_fit && !belongs(r)) continue;
         const Loc to = loc(rom->effective_bank(r[1]), r[0]);
         if (r[2] == 0 && own_start >= 0x100 && own_start < 0x8000) {
             if (const auto& entries = own_table(r[1]); !entries.empty()) {
@@ -2137,7 +2359,7 @@ Found Analyzer::find_targets(JumpId id, const Solved& s) {
     const bool is_ret = jumps[id].kind == JumpKind::Ret;
     const size_t cleared = is_ret ? 0 : drop_half_cleared(out, nonsense);
     const size_t direct = out.size();
-    const bool incomplete = s.truncated || !s.stuck.empty();
+    const bool incomplete = s.truncated || !s.stuck.empty() || s.restless;
     bool unlimited = halves;
     for (const auto& [_, tos] : table) {
         for (const auto& t : tos) unlimited = unlimited || t.second;
@@ -2277,9 +2499,9 @@ Found Analyzer::find_targets(JumpId id, const Solved& s) {
     if (incomplete && s.base && *s.base >= 0x8000) {
         for (int n = 0; n < 0x100; n++) {
             const uint16_t at = static_cast<uint16_t>(*s.base + n * 2);
-            const auto lo = ram_code.find(at), hi = ram_code.find(static_cast<uint16_t>(high ? at - 1 : at + 1));
-            if (lo == ram_code.end() || hi == ram_code.end()) break;
-            const Loc to = loc(0, static_cast<uint16_t>(lo->second | hi->second << 8));
+            const auto lo = likely_byte(at), hi = likely_byte(static_cast<uint16_t>(high ? at - 1 : at + 1));
+            if (!lo || !hi) break;
+            const Loc to = loc(0, static_cast<uint16_t>(*lo | *hi << 8));
             if (in_switchable(addr_of(to)) || !plausible(to)) {
                 if (n == 0 || to == 0) continue;
                 break;
@@ -2290,10 +2512,15 @@ Found Analyzer::find_targets(JumpId id, const Solved& s) {
     unlimited = unlimited || read_on;
     bool cut = behind;
     std::optional<std::pair<Loc, Loc>> limit;  // first and last usable slot
+    size_t entries = 0;
+    const Targets without_table = out;
     for (const auto& [at, tos] : table) {
         if (!limit || at > limit->first + 0x200 || (at > limit->first && (s.bases.contains(addr_of(at)) || begins.contains(at)))) {
             const Loc known = tables.at(id).at;
-            const Loc start = begins.contains(at) ? at : !limit && at < known + 0x200 ? known : at;
+            Loc start = begins.contains(at) ? at : !limit && at < known + 0x200 ? known : at;
+            // If the index starts at 1, the program computes with an address in front of the
+            // table. A row in which a routine starts is none.
+            while (stride > 2 && routine_before(start, start + stride, id)) start += stride;
             limit = {start, stride == 2 ? end_of(start) : wide_table_end(start, stride, high, table, id)};
         }
         const auto [start, end] = *limit;
@@ -2301,14 +2528,21 @@ Found Analyzer::find_targets(JumpId id, const Solved& s) {
             cut = true;
             continue;
         }
+        bool code = false;
         for (const auto& [to, _] : tos) {
             if (plausible(to)) {
                 out.emplace(to, Proof::Proven);
+                code = true;
             } else {
                 cut = true;
             }
         }
+        entries += code;
     }
+    // If nothing says where a table starts and the address can be anything, the slots are all over
+    // the ROM. When most of them are no entries, the rest is luck, as above.
+    const bool anywhere = unlimited && incomplete && !s.base && s.bases.empty() && begins.empty() && entries * 2 < table.size();
+    if (anywhere) out = without_table;
     // Instructions do not overlap, so targets that do were not all meant.
     const bool jumble = overlap(out);
     if (jumble) out.clear();
@@ -2337,6 +2571,7 @@ Found Analyzer::find_targets(JumpId id, const Solved& s) {
     });
     const bool dropped = before > out.size();
     for (const Loc t : given_targets(id)) out.insert_or_assign(t, Proof::Proven);
+    if (const auto t = put_there(jumps[id])) out.insert_or_assign(*t, Proof::Proven);
     std::string why;
     const auto note = [&](const std::string& text) {
         if (!why.empty()) why += "; ";
@@ -2344,6 +2579,7 @@ Found Analyzer::find_targets(JumpId id, const Solved& s) {
     };
     if (s.assumed) note("assumes the interrupt arrives during a halt");
     if (s.half_guessed) note("code that is only a guess stores half an address here");
+    if (s.restless) note("what is stored here kept changing");
     uint8_t half_changed_by = s.half_changed;
     if (half_changed_by != 0) {
         // If everything that a single byte can make is there, no other value of it adds anything.
@@ -2374,7 +2610,8 @@ Found Analyzer::find_targets(JumpId id, const Solved& s) {
         note("depends on " + names);
     }
     if (s.truncated) note("too many combinations to try them all");
-    if (unlimited) note("nothing limits the table index");
+    if (anywhere) note(std::format("{} addresses it could be read from do not look like a table", table.size()));
+    else if (unlimited) note("nothing limits the table index");
     if (dropped) note("guessing is turned off");
     if (!jump_row.empty()) note("goes into a row of jump instructions, so what lies between them was left out");
     if (bad > 0 && jump_row.empty()) note(std::format("{} computed targets do not look like code", bad));

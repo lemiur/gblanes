@@ -36,7 +36,12 @@ then this one has gone its own way. The Rust version
 - takes a target that a caller hands over as a plain number for a guess, if other
   callers of the same jump are unclear;
 - doubts the targets of a jump in RAM if code that is only a guess stores half of its
-  address;
+  address, and lets any such store change what code is there;
+- takes code in RAM for certain although the program changes it: an operand that is filled in
+  later keeps the number that was there first, unless it is that of a `jp`, and where one of
+  several pieces of code is copied, none is followed (`operands`, `versions`, `rehook`,
+  `overlaid`, `overwritten`, `builtup`, `bitops`). It also mixes the halves of addresses that
+  are stored one after the other;
 - can take unrelated bytes of the ROM for a jump table that was copied to RAM
   (`kirby` at `00:2F33`, `harvestmoon` at `00:2077`);
 - does not have the corrections that came from playing listings in SameBoy: the
@@ -132,6 +137,12 @@ A frame also knows the call through whose end it was entered. At the start of th
 the search goes back to that call and to no other. Otherwise the two halves of an address
 that a helper works out, like `rst $08` in `Kid Dracula`, would come from different callers.
 
+Later values are replaced before earlier ones (`rank`), because a condition only counts while the
+address depends on what it is about. This includes a cell that an interrupt can change: if it was
+read before two paths met, or before the call that they are in, then the paths come first. They
+can say whether adding that number carried. If the read was replaced before that, the slots one and
+two pages further on would count for every index, too (`carries`).
+
 If the search for a jump's targets does not get to its end, it runs again with `by_checks`.
 A byte that was read through a pointer and then checked now counts as anything that passes
 the check, also where the check is only of use after a step back (`checked`).
@@ -163,6 +174,13 @@ If the index is not known, each table that the paths bring is read to its end (`
 The sets can lose which slot a value was read from, for example if the bank is not known. If such
 a table ends where code starts, only the values of its entries count (`secondpage`). That code
 must be there without any target of this jump (`code_without`).
+With an index that starts at 1, the program computes with an address in front of the table. If the
+rows have more than two bytes and a routine starts and ends in the first one, the table starts
+behind it (`routine_before`, `fromone`). If the code goes on there, the table is over.
+If nothing says where a table starts and the slot can be any address, slots are found all over the
+ROM, and one word in a few looks like the address of code. If that are less than half of them, they
+are left out like computed addresses that are mostly nonsense, and the jump says so (`luck`). As
+likely targets they led to code that was called certain, and to more jumps of the same kind.
 
 Each pass searches again, and what it finds is added to what is there. A first search knows less:
 a table can seem longer than it is, because the code behind it has not been found yet. A later one
@@ -229,7 +247,8 @@ handlers write as changed (`State::blurred`); after that, a cell keeps the value
 read first (`State::load`). If one way out of a handler restores a register, only code that
 is certain can say that another one does not (`Analyzer::loses`). A wrong target in a handler
 would otherwise make everything unknown wherever the program waits. The listing names such
-registers at the top.
+registers at the top. If it is not known where a handler returns to, it has no summary, and
+everything that it stores on any way counts (`openend`).
 
 What a routine stores counts as known where it was called (`apply_one`), but not if a handler or
 another task can have changed the cell before the routine came back (`aftercall`, `taskturns`).
@@ -391,6 +410,80 @@ all entries before that lead behind it (`Values::table_of`). This is no proof. A
 depends on it is marked (`Ranges::cut`): the listing says `at about`, and targets are likely at
 most. Loops and jumps can still work with it, because its values are not just a range.
 
+## Code in RAM
+
+`collect_ram_code` finds out what is ever stored in each byte of RAM that could be code
+(`RamByte`): the numbers, and whether there is anything else (`more`). The content of another
+such cell counts as what can be in there, so that a handler that is saved and put back stays
+known. `code_byte` says what an instruction is made of: what the way there has stored, or the
+only number there ever is. Nothing else is certain.
+
+What guessed code stores is collected apart from the rest. `find_real` finds the code that is
+reached without a guess, and `stored_code` runs twice, for that code and for all of it. A byte that
+real code has put a number into keeps what the first run found. The numbers that only the second one
+adds are in `RamByte::guessed`: they are followed, but only as guesses (the operand of a branch
+inside of a routine is not). If certain code has put exactly one address into a jump, that target
+stays, even if the search finds nothing (`put_there`). Who stored something else is in
+`not_counted`, and `Report::find_guessed_stores` names it. A store does not lose its say because the
+code before it depends on uncertain code in RAM: otherwise a store could make itself uncertain, and
+that would have no end (`behindcall`). An executed loop or call is judged by the copy of the code
+that it is in: the same address can be certain on one way and a guess on another. Tests: `picture`,
+`picturehook`.
+
+- If only the operand is not certain, it is an AST like any other (`walk_patched`). Jumps and
+  calls with such an operand are computed jumps (`JumpKind::Vector`). `keep_stored_together`
+  only leaves the addresses whose halves were stored together.
+- If the instruction itself is not certain, its byte is worked out like the target of a jump
+  (`opcode`, `JumpKind::Code`, `find_versions`), and so is the byte after the prefix `$CB`
+  (`bitops`). Each instruction it can be starts a *version*: a location in RAM has the number
+  of its version where one in ROM has its bank (`in_version`). The condition on the way there
+  says what the byte is. As the solver keeps it (`given_version`), the operand and the next
+  instructions come from the same piece of code.
+- What each executed copy left is remembered as a whole (`copied`). Two bytes that come from
+  different copies can only be there together if one of the copies did not get to the other
+  one's cell (`can_be_together`). Without that rule every mixture would be a version of its own
+  (`overlaid`).
+- A routine in RAM that several callers use is walked inside each of them if that says more,
+  because a caller has often just put the code there.
+- If it stays unknown, the scope is `unsure`. What follows is no longer in `certain`, and
+  neither is what comes after a call of a routine that only returns that way
+  (`find_unsure_returns`). Both ways to weigh code count that as a guess (`doubts`, `by_doubt`,
+  `unsure`).
+
+A loop that stores the same number in 16 or more cells in a row fills memory (`MAX_ALIKE`), and
+so do as many stores without a loop (`unrolled`). If a routine stores a register that its
+callers have set, their numbers count (`handed_numbers`, `handed`). So do numbers that are stored
+through a pointer, if it is known well enough where that leads (`by_pointer_in`, `aimed`).
+Of the address of some stores a whole byte is unknown, except perhaps for a few values that a
+comparison rules out: `ldh [c], a` in a sound driver, an array with an index that can be
+anything, or `ld [hl], a` where only `L` is known because `H` says which object it is. They
+would make all code in RAM uncertain. Like stores of which nothing is known, they are taken to
+miss it (`only_in_general`, `passed_by`), and the listing names one of them at the
+instruction. The same goes for a store whose possible addresses are partly in ROM or in the
+echo of the RAM (`has_false_addresses`): then not all of them are real, most often because a
+table was read past its end (`pastend`). It only counts where nothing else is known to be
+stored. An operand that was only ever cleared through a pointer is not certain to be zero:
+that is often the place for something that is filled in later (`RamByte::cleared`).
+
+False code can lead into a buffer whose data changes. So if control only gets to a place
+through a guess and several instructions could be there, none is followed: each would be more
+false code. If more than 24 other instructions could be within 32 bytes, the place is taken
+for data (`is_changing_data`), and only the most likely instruction is followed, as a guess.
+Not more than 16 instructions are followed at one address. If there are more, only the one
+that was copied there is, if that is a single one: the rest is a variable at the same place
+(`reused`). The listing gives the reason each time.
+
+What this does not do:
+
+- If a copy routine is called with one of several sources and lengths, chosen before a single
+  call, its loop is not executed, because the number of rounds is not known. Then nothing is
+  known about what was copied. Called from several places it is.
+- The same goes for a copy that is written out without a loop and called with several
+  addresses. Code that only gets to the RAM that way stays unknown.
+- Code that a program puts together instruction by instruction, with opcodes that are
+  calculated, stays unknown.
+- That a handler may run while a copy is in progress is not considered.
+
 ## How the analysis comes to an end
 
 Each pass can find new code, and new code can change what is known. The analysis is
@@ -431,7 +524,15 @@ going: they lead to more false code, with more jumps in it. These rules prevent 
   makes that code certain, and that code speaks against it. It stays, likely at most (`swing`). It used
   to stay with the mark it had last, and was called proven.
 - What code in RAM is decides which stores there are, and those what the code is. A byte of
-  it that has changed 12 times stays as it is, and the summary says so (`settle_ram_code`).
+  it that has changed more than 12 times counts as not certain from then on, whatever is stored
+  there (`settle_ram_code`, `RamByte::restless`, `restless`). At most the 16 numbers known by then are
+  followed, as guesses. A jump whose target depends on such a byte has no complete list. The
+  listing says so there and in the summary. Only changes to bytes that were used make the analysis
+  go on.
+- Which stores are only a guess can change with what is in RAM as well. After 12 changes
+  (`guessed_changes`) the numbers from guessed code stay as they are, and the byte keeps them.
+- Whether an instruction in RAM is certain can change six times, and so can whether a routine
+  returns for certain. After that they stay a guess (`Jump::revised`, `unsure_changes`).
 - One `ret` can run several routines in a row (`chain`), thousands of them if a list of addresses
   is used as the stack (`longchain`). They are followed one after the other in `tail_call`. A
   routine that leaves its own address on the stack comes back forever, though (`ownreturn`,

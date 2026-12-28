@@ -204,8 +204,11 @@ private:
         bits = 0;
         for (const Symbol& x : symbols) bits += x.bits;
     }
-    bool visit(E e) {
+    /// `above` trees wait for this one. They all take a step, so there is no need to go down a
+    /// deep tree to see that it has too many.
+    bool visit(E e, size_t above = 0) {
         if (find(e)) return true;
+        if (steps.size() + above >= MAX_TRIED_NODES) return false;
         const Node n = nodes[e];
         Step s{n.op, 0, 0, 0};
         if (n.op == Op::Const) {
@@ -219,7 +222,7 @@ private:
             const E kids[] = {n.a, n.b, n.c};
             uint16_t* const places[] = {&s.a, &s.b, &s.c};
             for (int i = 0; i < count; i++) {
-                if (!visit(kids[i])) return false;
+                if (!visit(kids[i], above + 1)) return false;
                 *places[i] = static_cast<uint16_t>(*find(kids[i]));
             }
         }

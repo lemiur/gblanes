@@ -223,6 +223,8 @@ struct Scope {
     std::vector<std::pair<size_t, State>> after_call;
     /// Operands of instructions in RAM that are filled in at run time.
     std::vector<std::pair<size_t, E>> computed;
+    /// It starts with an instruction in RAM that may be another one than is known.
+    bool unsure = false;
     FxSet<Key> reads;
     std::vector<std::pair<Key, E>> writes;
     /// What can happen between these.
@@ -270,6 +272,11 @@ struct Site {
     struct Run {
         State tried;
         std::optional<State> result;
+        /// Whether it stored anything besides numbers.
+        bool stored_unknown = false;
+        /// It has to be repeated when the call is walked again. Until then, what comes after the
+        /// call is what this run has left.
+        bool outdated = false;
     };
     std::optional<Run> run;
     /// How often that failed.
@@ -293,8 +300,11 @@ enum class JumpKind : uint8_t {
     /// A jump into `$4000-$7FFF` while the bank is unknown.
     BankedJump,
     BankedCall,
-    /// A `jp` instruction in RAM whose operand is computed.
+    /// A jump instruction in RAM whose operand is computed.
     Vector,
+    /// No jump: an instruction in RAM that is not certain. The address is its first byte, and
+    /// the targets are the instructions that can be there. See `Analyzer::versions`.
+    Code,
 };
 const char* name_of(JumpKind k);
 
@@ -331,6 +341,10 @@ struct Solved {
     bool rest_lost = false;
     /// Assumes interrupts arrive while the program waits for one.
     bool assumed = false;
+    /// Some values are from a store through a pointer. Which ones belong together is not known.
+    bool by_pointer = false;
+    /// It depends on code in RAM that kept changing (`RamByte::restless`).
+    bool restless = false;
     /// Code that is only a guess also stores half of the address. What that makes was
     /// left out.
     bool half_guessed = false;
@@ -438,6 +452,8 @@ struct Jump {
     size_t rest_until = 0;
     /// A return with a stack pointer that was itself loaded from somewhere.
     bool switched = false;
+    /// Which byte of the opcode is not certain (`JumpKind::Code`): the one after `$CB`.
+    bool second = false;
     /// What the registers hold there, if it is.
     Registers registers{};
 };
@@ -461,6 +477,31 @@ struct Lane {
     Loc start;
     std::optional<Loc> from;
     Cause cond;
+};
+
+/// What is stored in a byte of RAM anywhere in the program, if it is executed.
+struct RamByte {
+    /// All numbers, in ascending order. What only fills memory is left out: nothing jumps there
+    /// then. So zero is only one of them if it is part of something that was copied.
+    std::vector<uint8_t> numbers;
+    /// Those that something else than a run stores there (`Analyzer::copied`).
+    std::vector<uint8_t> alone;
+    /// Something that is no number is stored there as well.
+    bool more = false;
+    /// Zero is stored there by itself. That is no instruction, but it can be an operand.
+    bool zero = false;
+    /// Zero is stored there through a pointer, or was left there from clearing memory when code
+    /// was put together around it. That can be a place for an operand that is filled in later, so
+    /// it is not certain that it stays.
+    bool cleared = false;
+    /// Numbers that only guessed code stores there, where certain code has stored something.
+    std::vector<uint8_t> guessed;
+    /// The most likely one, for telling code from data.
+    std::optional<uint8_t> likely;
+    /// It was something else in too many passes (`Analyzer::MAX_CODE_CHANGES`). Then it is not
+    /// certain, and nothing here changes any more.
+    bool restless = false;
+    bool operator==(const RamByte&) const = default;
 };
 
 /// Values stored to each memory cell anywhere in the program.
@@ -572,14 +613,106 @@ public:
     FxMap<Loc, Reentry> reentries;
     uint32_t reentries_changed = 0;
     /// Bytes that code copied into RAM, once known.
-    std::map<uint16_t, uint8_t> ram_code;
-    /// How often each byte of it turned out to be another one.
-    std::map<uint16_t, uint8_t> ram_code_changes;
-    /// After that many it stays as it is.
+    std::map<uint16_t, RamByte> ram_code;
+    /// Stores through pointers that could hit code in RAM, but not much is known about the
+    /// address. They are taken to miss these cells.
+    std::map<Loc, PMap> passed_by;
+    /// What the other stores through pointers leave in cells that can hold code.
+    Volatile aimed;
+    /// Those bytes that something was concluded from.
+    mutable FxSet<uint16_t> code_used;
+    const RamByte* stored_in(uint16_t a) const {
+        code_used.insert(a);
+        const auto known = ram_code.find(a);
+        return known == ram_code.end() ? nullptr : &known->second;
+    }
+    /// How often each byte of it turned out to be another one, and only `RamByte::guessed`.
+    std::map<uint16_t, uint8_t> ram_code_changes, guessed_changes;
+    /// Stores in code that is only a guess: scopes that make them, and other places, which are
+    /// stores through pointers, runs, and calls that hand over the value.
+    struct Guessers {
+        std::set<ScopeId> scopes;
+        std::set<Loc> places;
+        void add(const Guessers& more) {
+            scopes.insert(more.scopes.begin(), more.scopes.end());
+            places.insert(more.places.begin(), more.places.end());
+        }
+    };
+    /// Those that store something else in a byte that certain code has put there. They do not
+    /// make it less certain.
+    std::map<uint16_t, Guessers> not_counted;
+    /// What `stored_code` finds.
+    struct StoredCode {
+        std::map<uint16_t, RamByte> bytes;
+        /// The bytes where more than zeros and what fills memory is stored.
+        std::set<uint16_t> known;
+        std::map<Loc, PMap> passed_by;
+        Volatile aimed;
+        std::map<uint16_t, Guessers> guessers;
+    };
+    /// When one that was used last changed, in walks.
+    uint64_t code_changed_at = 0;
+    /// An instruction that can be at an address in RAM where others can be as well. Code that
+    /// starts with it has its number in place of a bank (`in_version`). What follows keeps the
+    /// number until control comes to that address again, or leaves the RAM.
+    struct Version {
+        uint16_t at = 0;
+        /// The opcode. After the prefix `$CB` both bytes: `$CBC7` is `set 0, a`.
+        uint16_t op = 0;
+        /// Its number in the listing, where only those are counted that are left in the end.
+        uint16_t name = 0;
+        uint8_t first() const { return static_cast<uint8_t>(op > 0xFF ? op >> 8 : op); }
+        /// The last byte of the opcode, which is the one that was asked for, and where it is.
+        uint8_t last() const { return static_cast<uint8_t>(op); }
+        uint16_t last_at() const { return static_cast<uint16_t>(at + (op > 0xFF ? 1 : 0)); }
+    };
+    std::vector<Version> versions{Version{}};
+    std::map<std::pair<uint16_t, uint16_t>, uint16_t> version_ids;
+    /// What was found first at each place in RAM. Whatever else is there has a version of its
+    /// own, even if the way there says which one it is, so that the listing can tell them apart.
+    FxMap<Loc, uint16_t> first_found;
+    /// How many different instructions are followed at one address.
+    static constexpr size_t MAX_VERSIONS = 16;
+    /// If there are more within that many bytes, not counting the first one at each address, this
+    /// is no code but data that changes. The listing says so where control gets there.
+    static constexpr size_t MAX_VERSIONS_AROUND = 24;
+    static constexpr uint16_t AROUND = 32;
+    bool is_changing_data(uint16_t at) const;
+    /// What changed more often counts as not certain from then on.
     static constexpr uint8_t MAX_CODE_CHANGES = 12;
+    bool is_restless(Key k) const {
+        const auto known = ram_code.find(static_cast<uint16_t>(k));
+        return is_the_code(k) && known != ram_code.end() && known->second.restless;
+    }
+    /// An instruction in a routine, and the inlined copy it is in.
+    using Spot = std::pair<FuncId, Place>;
     /// Values stored while executing fixed loops.
     FxMap<Key, std::vector<uint8_t>> run_writes;
-    /// The same for adjacent cells, by the address of the first.
+    /// What such a loop, or a call that was executed, left in cells that can hold code.
+    struct RunCode {
+        FxSet<std::pair<Key, uint8_t>> numbers;
+        /// What is no number: a tree from before the run, the content of another cell, or
+        /// anything else.
+        FxSet<std::pair<Key, E>> values;
+        FxSet<std::pair<Key, uint16_t>> moved;
+        FxSet<Key> unknown;
+        /// Where it left a zero from clearing memory next to code that it stored there afterwards.
+        FxSet<Key> cleared;
+        bool empty() const { return numbers.empty() && values.empty() && moved.empty() && unknown.empty() && cleared.empty(); }
+        void add(const RunCode& more);
+    };
+    /// By the loop or the call. The same code can be certain on one way and a guess on another.
+    std::map<Spot, RunCode> run_code;
+    /// What each of those runs left in cells that can hold code, in order, with -1 for what is no
+    /// number. A run stores all of it, so what two of them left is only mixed if one did not get
+    /// to the other's cell.
+    std::set<std::vector<std::pair<uint16_t, int16_t>>> copied;
+    size_t copied_cells = 0;
+    /// More than that are not remembered, and then all bytes count as possible next to each other.
+    static constexpr size_t MAX_COPIED = size_t{1} << 23;
+    /// The words in adjacent cells that such loops stored, by the address of the first cell. No
+    /// more than this for each.
+    static constexpr size_t MAX_RUN_WORDS = 64;
     FxMap<Key, std::vector<uint16_t>> run_words;
     /// Addresses the program stores to RAM as a whole word.
     FxSet<uint16_t> stored_words;
@@ -616,10 +749,19 @@ public:
     /// that is certain, and contradicts itself. `Scope::dead` is not enough for that. What
     /// guessed code leads to can be real code whose callers were not found.
     FxSet<ScopeId> never_run;
+    /// The same, and those of which only the first instruction is a guess, not the way there.
+    FxSet<ScopeId> certain_ways;
+    /// What is certain as long as nothing but numbers is stored in code in RAM: see `find_real`.
+    FxSet<ScopeId> real;
+    /// Routines that only return if instructions in RAM are what they are taken to be.
+    FxSet<FuncId> unsure_returns;
+    FxMap<FuncId, uint8_t> unsure_changes;
     /// How little each scope can be relied on, and the best of that for each place
     /// in ROM where a scope starts.
     FxMap<ScopeId, uint32_t> doubt;
     FxMap<Loc, uint32_t> start_doubt;
+    /// Where the longest of the scopes that start there ends.
+    FxMap<Loc, Loc> start_end;
     std::optional<uint8_t> wram_bank = uint8_t{1};
     uint64_t walks = 0;
     /// Why the analysis ended before everything was settled, if it did.
@@ -728,6 +870,7 @@ public:
     /// are shown without its name.
     std::string show(E e, FuncId within = NOBODY) const;
     std::string routine_name(FuncId id) const;
+    std::string ram_name(Loc l) const;
 
     /// Whether to stop now: the time limit has passed or the disk is nearly full.
     bool out_of_time();
@@ -758,9 +901,6 @@ private:
         std::optional<Loc> next;
         E to = 0;
     };
-    /// An instruction in a routine, and the inlined copy it is in.
-    using Spot = std::pair<FuncId, Place>;
-
     /// One instruction can make several calls and jumps, one after the other. The number says
     /// which one it is.
     FxMap<std::pair<Spot, uint32_t>, SiteId> site_ids;
@@ -834,10 +974,34 @@ private:
     /// Whether it follows the words that a handler stores on different ways through it, and
     /// whether it has come across any.
     bool follow_ways = false, saw_ways = false;
+    /// Something that has to be true for the values that the solver is asked for, like a
+    /// condition, but it is followed back as well: what else is in RAM where a version of the
+    /// code starts. What is stored there together stays together.
+    std::optional<E> assumption;
+    /// The code in RAM that the solver is asked about, from the start of its version to the last
+    /// byte of the instruction. What a copy loop stores there counts as the numbers that it was
+    /// found to store, not as anything that its pointers can reach, and stores that are taken to
+    /// miss the code do not count (`passed_by`).
+    std::optional<std::pair<uint16_t, uint16_t>> about_code;
+    /// It is about which instruction is there, and some are known. If something else can be stored
+    /// there through a pointer as well, there is no need to find out what (`find_versions`).
+    bool numbers_will_do = false;
+    bool is_the_code(Key k) const {
+        const uint16_t a = static_cast<uint16_t>(k);
+        return about_code && is_mem(k) && a >= about_code->first && a <= about_code->second;
+    }
+    bool only_numbers(Key k) const;
+    bool counts_in(Key k, E e) const;
+    bool only_guessed(const Jump& j, Loc to) const;
+    std::optional<Loc> put_there(const Jump& j);
+    const Volatile& stored_by_pointer(Key k) const { return is_the_code(k) ? aimed : loose; }
+    std::vector<E> by_pointer_in(Key k) const;
+    std::optional<E> given_version(const Conds& conds);
     /// When it was last looked whether the drive has room.
     uint64_t checked_drive = UINT64_MAX;
     Deps deps;
-    bool assumed = false;
+    /// What the search came across so far: see `Solved`.
+    bool assumed = false, saw_pointer = false, saw_restless = false;
     uint8_t half_changed = 0;
     size_t max_steps = 1500;
     std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
@@ -867,10 +1031,28 @@ private:
     bool merge_parents(ScopeId s);
 
     // Walking
+    bool can_hold_code(unsigned a) const;
+    std::optional<uint8_t> code_byte(const State& st, Loc at, uint16_t n, Trace* trace = nullptr) const;
+    /// What is probably in a byte of RAM when it is executed.
+    std::optional<uint8_t> likely_byte(uint16_t a) const {
+        const auto known = ram_code.find(a);
+        return known == ram_code.end() ? std::nullopt : known->second.likely;
+    }
     std::optional<Instr> fetch(const State& st, Loc at, Trace* trace = nullptr);
     std::optional<Loc> land(Loc at, const State& st, uint16_t addr) const;
     bool walk(ScopeId sid);
     bool walk_patched(Walk& w, State& st);
+    std::optional<uint8_t> opcode(Walk& w, State& st, bool second = false);
+    JumpId note_jump(Walk& w, JumpKind kind, bool second = false);
+    bool starts_unsure(ScopeId s) const;
+    bool returns_unsurely(const std::vector<SiteId>& calls, Loc at) const;
+    bool find_unsure_returns();
+    void name_versions();
+    bool is_patched_jump(const Instr& i) const;
+    void note_patched(Walk& w, const State& st, const Instr& i);
+    bool is_other_version(Walk& w, State& st, uint16_t op);
+    std::optional<Loc> version(uint16_t at, uint16_t op);
+    bool goes_with(const Version& version, uint16_t at, uint8_t byte) const;
     bool step(Walk& w, State& st, const Instr& i);
     ScopeId scope_at(Walk& w, Ctx ctx, Loc at, EdgeKind kind, Cause cond);
     void edge(Walk& w, Ctx ctx, Loc to, EdgeKind kind, State st, Cause cond);
@@ -899,7 +1081,7 @@ private:
     bool by_hand(const Walk& w, const State& st, E back) const;
     void ret(Walk& w, State st, Cause cond);
     void note_stack(const State& st);
-    std::optional<State> call_to(Walk& w, State st, E dest, Loc next, Cause cond);
+    std::optional<State> call_to(Walk& w, State st, E dest, Loc next, Cause cond, JumpKind kind = JumpKind::BankedCall);
     std::optional<State> call(Walk& w, State st, uint16_t addr, Loc next, Cause cond);
     std::optional<State> enter_call(Walk& w, const State& st, const std::vector<Loc>& to, Loc next, Cause cond);
     std::optional<E> lost_address(const State& st) const;
@@ -941,6 +1123,9 @@ private:
         std::optional<Loc> from, to;
         uint32_t iterations = 0;
         bool stored_unknown = false;
+        /// What it left in cells that can hold code, and for which loops or calls that was noted.
+        std::shared_ptr<const RunCode> code;
+        std::vector<Spot> noted;
         Registers result;
         PMap stored, erased, blurred;
         /// What it read that is in the result, with names that say nothing yet about
@@ -984,12 +1169,17 @@ private:
         size_t stores;
     };
     bool one_more_is_the_same(FuncId id, const State& st, Loc from, Loc to, const Visit& last, Trace& trace, int depth);
-    bool note_run(const Log& log);
+    bool note_run(const Log& log, RunCode& code);
+    bool can_be_together(uint16_t a, uint8_t x, uint16_t b, uint8_t y) const;
 
     // Between passes
     void sweep();
-    std::map<uint16_t, uint8_t> collect_ram_code();
-    void settle_ram_code(std::map<uint16_t, uint8_t>& code);
+    FxSet<ScopeId> executed_in_full() const;
+    std::optional<std::vector<uint8_t>> handed_numbers(E e, std::vector<SiteId>* guessed = nullptr) const;
+    FxSet<ScopeId> find_real() const;
+    StoredCode stored_code(const StoredCode* sure) const;
+    std::map<uint16_t, RamByte> collect_ram_code();
+    void settle_ram_code(std::map<uint16_t, RamByte>& code, const Volatile& aimed_before);
     bool add_interrupts();
     bool loses(FuncId id, Key r) const;
     bool meets_interrupts(const Scope& s) const;
@@ -1014,6 +1204,7 @@ private:
     bool code_without(Loc from, Loc to, JumpId id) const;
     std::vector<ScopeId> out_of_step(const std::vector<ScopeId>& live) const;
     std::optional<uint32_t> code_starts(Loc from, Loc to, JumpId seen_by) const;
+    bool routine_before(Loc from, Loc at, JumpId seen_by) const;
     bool reject_bad_targets();
     bool weigh_targets();
     /// How often the targets of a jump were left out. They came back in between.
@@ -1105,6 +1296,8 @@ private:
     std::set<Loc> given_targets(JumpId id);
     size_t drop_half_cleared(Targets& out, const std::set<Loc>& nonsense) const;
     Found find_targets(JumpId id, const Solved& s);
+    bool is_certain_way(JumpId id) const;
+    Found find_versions(JumpId id, const Solved& s);
 };
 
 }  // namespace gblanes

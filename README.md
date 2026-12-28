@@ -59,6 +59,11 @@ characters is cut off with `…`.
 | `[$C000] = $03 + $05 (= $08)` | the AST, and its value if that is known |
 | `[HL_in] = $00, at $C000-$C0FF` | the addresses a pointer can have; `about` is an estimate, or depends on where a table seems to end, `anywhere` means that they are not known; `in steps of 8`: only every eighth of them |
 | `(if 00:0A36 did not change it)` | what was read is only right if the store at `00:0A36`, whose address is not known or seems to run past the end of work RAM, missed this cell |
+| `ld hl, <computed>` | code in RAM whose operand the program fills in; the AST says with what |
+| `(not certain that this is what is here: …)` | something that is not known may have been stored over this instruction in RAM; it and what follows are a guess |
+| `(code that is only a guess stores something else here: 01:59E2 …)` | the instruction in RAM is certain, unless that code really runs. What it would store is followed as a guess, if it is a number |
+| `L_RAM_C000_v2` | code at `$C000` where other code can be as well. Each version has a part of its own in the listing |
+| `one of 2 instructions that can be here: [$C000]_in = $C3` | in this version, that is what the cell held |
 | `(if interrupt handlers restore B)` | the program waits here for a handler that restores `B` on one way out, but on another one that is a guess it does not |
 | `[$C100-$C1FF]@00:015E` | a symbol for each of these cells |
 | `A_in` | value when the routine was entered |
@@ -230,6 +235,22 @@ Decisions worth knowing:
 - Code that resets the stack pointer and goes on somewhere else leaves its callers
   behind: that ends the lane, and where it goes is walked as a routine of its own.
 - An interrupt that only guessed code enables is walked, but counts as a guess.
+- Code in RAM is only certain if the way there stored it, or if nothing else is ever stored
+  there. If it can be one of several instructions, all of them are followed (up to 16), or
+  none if the way there is only a guess. If something is stored there that is not known, the
+  most likely one is followed as a guess, and so is what comes after it, also behind a call.
+  Long stretches of one number count as cleared memory, not as code. A store with an address
+  of which a whole byte is unknown is taken to miss the code, and so is one whose possible
+  addresses are partly in ROM. The listing says so at each instruction that relies on it.
+  Where so many different instructions could be that it looks like a buffer for data, only
+  the most likely one is followed, as a guess.
+- Code in RAM that certain code has put there stays certain if only guessed code stores something
+  else over it. Numbers from there are followed as guesses, but not in a branch inside of a routine,
+  and what is not known is left out.
+  This also holds for stores through pointers, copies and moved cells. The listing names the
+  stores at the instruction, and so does `guessed_stores` in the JSON. If only guessed code ever
+  stores there, all of it counts. One case is not told apart: an *address* that guessed code hands
+  to a certain routine, which then stores there, counts like any other.
 - Guessed code that stores half the address of a jump in RAM does not make its other
   targets less certain. What that half would make is left out, and the jump says so.
 

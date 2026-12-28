@@ -233,6 +233,17 @@ void trials_leave_nothing_behind() {
     }
 }
 
+/// A tree that is too deep to try every value is seen to be that without going down all of it.
+void deep_trees_need_no_deep_stack() {
+    Arena ar(std::make_shared<const Rom>(std::vector<uint8_t>(0x8000)));
+    E deep = ar.sym(Op::In, 0, reg::A, 0);
+    for (uint32_t n = 0; n < 200'000; n++) {
+        const E cell = ar.sym(Op::Hw, 0xFF04, n, 0);
+        deep = ar.bin(Op::Xor, deep, cell);
+    }
+    check(!ar.as_const(deep), "a tree of unknown values has become a number");
+}
+
 /// Arrays keep their contents and their place while they grow from memory into a
 /// file, and new elements are zero.
 void arrays_continue_on_disk() {
@@ -589,6 +600,7 @@ int main(int argc, char** argv) {
                       {"values_are_tried", values_are_tried},
                       {"trees_are_lazy", trees_are_lazy},
                       {"trials_leave_nothing_behind", trials_leave_nothing_behind},
+                      {"deep_trees_need_no_deep_stack", deep_trees_need_no_deep_stack},
                       {"arrays_continue_on_disk", arrays_continue_on_disk},
                       {"trie_behaves_like_a_map", trie_behaves_like_a_map},
                       {"banks_are_told_apart_in_blocks", banks_are_told_apart_in_blocks},

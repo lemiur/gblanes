@@ -18,7 +18,7 @@ import sys
 
 LINE = re.compile(r"    (\S.*?) +; ([0-9A-F]{2,3}|RAM):([0-9A-F]{4})(?:  (.*))?$")
 LABEL = re.compile(r"([A-Za-z_]\w*):$")
-AUTO = re.compile(r"\b(?:Sub|L)_([0-9A-F]{2,3}|RAM)_([0-9A-F]{4})\b")
+AUTO = re.compile(r"\b(?:Sub|L)_([0-9A-F]{2,3}|RAM)_([0-9A-F]{4})(?:_v[0-9]+)?\b")
 
 
 def read(path):
@@ -43,7 +43,7 @@ def read(path):
 
 def length(text):
     """How many bytes an instruction takes, from its text alone."""
-    op, _, args = text.partition(" ")
+    op, _, args = text.replace("<computed>", "$0000").partition(" ")
     if op in ("jr", "ldh"):
         return 1 if "[c]" in args else 2
     if op in ("jp", "call"):

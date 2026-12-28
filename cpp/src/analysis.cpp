@@ -59,7 +59,7 @@ const char* name_of(EdgeKind k) {
 }
 
 const char* name_of(JumpKind k) {
-    static constexpr const char* NAMES[] = {"Hl", "Ret", "BankedJump", "BankedCall", "Vector"};
+    static constexpr const char* NAMES[] = {"Hl", "Ret", "BankedJump", "BankedCall", "Vector", "Code"};
     return NAMES[static_cast<size_t>(k)];
 }
 
@@ -92,6 +92,8 @@ struct Analyzer::Walk {
     bool split = false;
     /// Something other than its edges is different from the last time.
     bool news = false;
+    /// It is not certain which instruction the first one is.
+    bool unsure = false;
     std::vector<Instr> instrs;
     std::vector<std::pair<size_t, State>> after_call;
     std::vector<std::pair<size_t, E>> computed;
@@ -409,6 +411,7 @@ void Analyzer::unwalk(ScopeId s) {
     Scope& x = sc[s];
     x.after_call.clear();
     x.computed.clear();
+    x.unsure = false;
     x.reads.clear();
     x.writes.clear();
     x.between = {};
@@ -629,34 +632,92 @@ bool Analyzer::merge_parents(ScopeId s) {
 
 // ----- Walking --------------------------------------------------------------
 
+/// Whether code can be in this part of the RAM.
+static bool holds_code(unsigned a) { return (a >= 0xA000 && a < 0xE000) || (a >= 0xFF80 && a < 0xFFFF); }
+
+/// The RAM cell whose content `n` is, if it is nothing else.
+static std::optional<uint16_t> content_of(const Node& n) {
+    const bool symbol = n.op == Op::In || n.op == Op::Phi || n.op == Op::Out || n.op == Op::Vol;
+    if (!symbol || !is_mem(n.b) || !holds_code(n.b & 0xFFFF)) return std::nullopt;
+    return static_cast<uint16_t>(n.b);
+}
+
+/// The same for this cartridge. The RAM of an MBC2 only has half of each byte.
+bool Analyzer::can_hold_code(unsigned a) const { return holds_code(a) && !rom->keeps_half(static_cast<uint16_t>(a)); }
+
+/// The byte `n` of the instruction at `at` in RAM when control comes there in state `st`, if
+/// that is certain: because of what the way there has stored, or because nothing else is ever
+/// stored there.
+std::optional<uint8_t> Analyzer::code_byte(const State& st, Loc at, uint16_t n, Trace* trace) const {
+    const unsigned to = addr_of(at) + n;
+    if (!can_hold_code(to)) return std::nullopt;
+    const Version& version = versions[version_of(at)];
+    if (version_of(at) != 0 && version.at == addr_of(at)) {
+        if (n == 0) return version.first();
+        if (version.last_at() == to) return version.last();
+    }
+    const uint16_t a = static_cast<uint16_t>(to);
+    const Key k = cell_in(st, a);
+    if (trace && !trace->written.contains(k) && trace->looked_at.insert(k)) {
+        trace->found.insert(k, st.mem.get(k).value_or(NOTHING));
+        if (st.blurred.contains(k)) trace->blurred.insert(k, {1, 0});
+    }
+    // A handler can store something there at any time, unless interrupts are off.
+    const bool shared = handlers.write(leads.banks, k) != 0 && !ar.is(st.r[reg::IME], 0);
+    if (const auto c = st.mem.get(k);
+        c && c->kind == 0 && !shared && !st.is_blurred(leads, k) && !st.may_be_hit(ar, leads, k)) {
+        if (const auto v = ar.number(c->id)) return static_cast<uint8_t>(*v);
+    }
+    const RamByte* known = stored_in(a);
+    if (!known || known->more) return std::nullopt;
+    const auto& numbers = known->numbers;
+    // The first byte, and the second one after a prefix.
+    const auto first = n == 0 ? std::nullopt : code_byte(st, at, 0);
+    const bool opcode = n == 0 || first == 0xCB;
+    // Another instruction, or another routine that is hooked in here with `jp` or `call`, is worth
+    // following even if only guessed code stores it. That is no reason to doubt this one: see
+    // `find_versions` and `put_there`. A branch inside of a routine, like the end of a loop, only
+    // goes where certain code says.
+    if (!known->guessed.empty() && (opcode || first == 0xC3 || first == 0xCD)) return std::nullopt;
+    if ((known->zero || known->cleared) && !opcode) {
+        return numbers.empty() && !known->cleared ? std::optional(uint8_t{0}) : std::nullopt;
+    }
+    return numbers.size() == 1 ? std::optional(numbers[0]) : std::nullopt;
+}
+
+/// The instruction at `at`, if it is certain what it is.
 std::optional<Instr> Analyzer::fetch(const State& st, Loc at, Trace* trace) {
     const uint16_t addr = addr_of(at);
     return decode(at, [&](uint16_t n) -> std::optional<uint8_t> {
+        if (addr >= 0x8000) return code_byte(st, at, n, trace);
         const unsigned a = addr + n;
-        if (addr < 0x8000) {
-            if (a >= 0x8000) return std::nullopt;
-            return rom->byte(beside(at, static_cast<uint16_t>(a), st.bank(ar)));
-        }
-        if (!((a >= 0xA000 && a < 0xE000) || (a >= 0xFF80 && a < 0xFFFF))) return std::nullopt;
-        const uint16_t cell = static_cast<uint16_t>(a);
-        if (rom->keeps_half(cell)) return std::nullopt;
-        const Key k = cell_in(st, cell);
-        if (trace && !trace->written.contains(k) && trace->looked_at.insert(k)) {
-            trace->found.insert(k, st.mem.get(k).value_or(NOTHING));
-            if (st.blurred.contains(k)) trace->blurred.insert(k, {1, 0});
-        }
-        if (const auto c = st.mem.get(k); c && c->kind == 0) {
-            if (const auto v = ar.number(c->id)) return static_cast<uint8_t>(*v);
-        }
-        const auto copied = ram_code.find(cell);
-        if (copied == ram_code.end()) return std::nullopt;
-        return copied->second;
+        if (a >= 0x8000) return std::nullopt;
+        return rom->byte(beside(at, static_cast<uint16_t>(a), st.bank(ar)));
     });
+}
+
+/// The code at `at` that starts with the instruction `op`, where there can be others. Nothing
+/// if there is no number left for it.
+std::optional<Loc> Analyzer::version(uint16_t at, uint16_t op) {
+    // A location that says when something was read has no room for more.
+    constexpr size_t MAX_NUMBER = 0x3FFF;
+    const auto known = version_ids.find({at, op});
+    if (known != version_ids.end()) return in_version(known->second, at);
+    if (versions.size() > MAX_NUMBER) return std::nullopt;
+    const uint16_t id = static_cast<uint16_t>(versions.size());
+    versions.push_back({at, op});
+    version_ids.emplace(std::pair(at, op), id);
+    return in_version(id, at);
 }
 
 /// Where a jump from `at` to `addr` lands, unless that depends on an unknown
 /// bank.
 std::optional<Loc> Analyzer::land(Loc at, const State& st, uint16_t addr) const {
+    if (addr >= 0x8000) {
+        // Where a version starts, it can be another one the next time.
+        const uint16_t version = version_of(at);
+        return in_version(versions[version].at == addr ? uint16_t{0} : version, addr);
+    }
     if (!in_switchable(addr)) return loc(0, addr);
     if (is_banked(at)) return loc(bank_of(at), addr);
     const auto b = st.bank(ar);
@@ -679,6 +740,7 @@ bool Analyzer::walk(ScopeId sid) {
     State st = *sc[sid].entry;
     settled_by_calls.clear();
     Walk w{.f = id, .sid = sid, .ctx = sc[sid].ctx, .at = start, .dead = sc[sid].dead, .conds = sc[sid].conds};
+    w.unsure = starts_unsure(sid);
     while (true) {
         if (w.at != start || !w.instrs.empty()) {
             if (is_ours(w, w.ctx, w.at)) {
@@ -695,6 +757,8 @@ bool Analyzer::walk(ScopeId sid) {
         w.entered = {};
         w.chained = w.linked = 0;
         const auto i = fetch(st, w.at);
+        if (i && is_other_version(w, st, i->cb ? static_cast<uint16_t>(0xCB00 | i->op) : i->op)) break;
+        if (i && is_patched_jump(*i)) note_patched(w, st, *i);
         if (!(i ? step(w, st, *i) : walk_patched(w, st))) break;
     }
     for (const SiteId s : old_sites) {
@@ -731,6 +795,7 @@ bool Analyzer::walk(ScopeId sid) {
     x.instrs = std::move(w.instrs);
     x.after_call = std::move(w.after_call);
     x.computed = std::move(w.computed);
+    x.unsure = w.unsure;
     x.reads = {};
     x.reads.insert_all(w.log.reads);
     x.writes = std::move(w.log.writes);
@@ -765,58 +830,218 @@ bool Analyzer::walk(ScopeId sid) {
     return w.news || w.split || old != x.succ || old_sites != x.sites;
 }
 
-/// Go past code in RAM that is not known completely. Such code is often patched:
-/// the opcode is known, but the operand is computed. Returns whether the walk
-/// goes on at `w.at`.
-bool Analyzer::walk_patched(Walk& w, State& st) {
+/// The number of the computed jump at `w.at`, or of an instruction there that is not certain.
+/// One instruction can be both.
+JumpId Analyzer::note_jump(Walk& w, JumpKind kind, bool second) {
+    constexpr uint32_t CODE = 0x1000;
+    const auto step = static_cast<uint32_t>(std::count_if(w.jumps.begin(), w.jumps.end(), [&](JumpId x) {
+        return jumps[x].loc == w.at && jumps[x].kind != JumpKind::Code;
+    }));
+    const JumpId id = jump_ids.get_or({{w.f, {w.ctx, w.at}}, kind == JumpKind::Code ? CODE + second : step}, [&] {
+        Jump j{};
+        j.func = w.f;
+        j.loc = w.at;
+        jumps.push_back(std::move(j));
+        copies[w.at].push_back(static_cast<JumpId>(jumps.size() - 1));
+        return static_cast<JumpId>(jumps.size() - 1);
+    });
+    jumps[id].kind = kind;
+    jumps[id].second = second;
+    jumps[id].scope = w.sid;
+    return id;
+}
+
+/// Whether the version of the code that scope `s` starts with is only a guess.
+bool Analyzer::starts_unsure(ScopeId s) const {
+    const Loc start = sc[s].loc;
+    if (version_of(start) == 0 || versions[version_of(start)].at != addr_of(start)) return false;
+    return std::any_of(sc[s].parents.begin(), sc[s].parents.end(), [&](ScopeId p) {
+        return std::any_of(sc[p].jumps.begin(), sc[p].jumps.end(), [&](JumpId id) {
+            const auto to = jumps[id].targets.find(start);
+            return jumps[id].kind == JumpKind::Code && to != jumps[id].targets.end() && to->second == Proof::Guess;
+        });
+    });
+}
+
+/// Which instruction is at `w.at` in RAM, where that is not certain. If it can only be one, the
+/// walk goes on with it. If it can be several, the walk ends here, and each of them is a scope
+/// of its own. The condition says what is in memory then, so that the bytes after it are from
+/// the same version. With `second`, this is about the byte after the prefix `$CB`.
+std::optional<uint8_t> Analyzer::opcode(Walk& w, State& st, bool second) {
+    const uint16_t a = static_cast<uint16_t>(addr_of(w.at) + second);
     w.end = {End::NoCode};
-    const uint16_t a = addr_of(w.at);
-    if (rom->keeps_half(a)) return false;
-    uint8_t op = 0;
-    std::optional<uint16_t> stored;
-    if (const auto c = st.mem.get(cell_in(st, a)); c && c->kind == 0) stored = ar.number(c->id);
-    if (stored) {
-        op = static_cast<uint8_t>(*stored);
-    } else if (const auto copied = ram_code.find(a); copied != ram_code.end()) {
-        op = copied->second;
+    if (!can_hold_code(a)) return std::nullopt;
+    const RamByte* known = stored_in(a);
+    const auto only = known && known->numbers.size() == 1 ? std::optional(known->numbers[0]) : std::nullopt;
+    // After something that is not certain, nothing is. So the best guess will do.
+    if (w.unsure && only) return only;
+    Env here = env(w.f, w.sid, w.at, w.log);
+    const E addr = ar.k(a);
+    const E byte = ar.eval(st.read8(here, addr));
+    if (const auto v = ar.as_const(byte)) return static_cast<uint8_t>(*v);
+    const JumpId id = note_jump(w, JumpKind::Code, second);
+    Jump& j = jumps[id];
+    j.dest = byte;
+    j.bank = ar.k(0);
+    j.conds = w.conds;
+    if (!j.solved && only && opt.guess && !is_changing_data(addr_of(w.at))) {
+        // Until it is worked out. Otherwise every instruction would take a pass.
+        const auto op = static_cast<uint16_t>(second ? 0xCB00 | *only : *only);
+        if (const auto to = version(addr_of(w.at), op)) j.targets = {{*to, Proof::Guess}};
     }
-    const uint8_t len = length(op);
-    if (a < 0x8000 || len < 2 || op == 0xCB) return false;
+    if (j.targets.size() == 1) {
+        const auto [to, proof] = *j.targets.begin();
+        if (proof == Proof::Guess && !w.unsure) {
+            if (!w.instrs.empty()) {
+                // What is certain ends here.
+                w.end = {End::Edges};
+                edge(w, w.ctx, w.at, EdgeKind::Fall, std::move(st), std::nullopt);
+                return std::nullopt;
+            }
+            w.unsure = true;
+        }
+        w.jumps.push_back(id);
+        return versions[version_of(to)].last();
+    }
+    w.jumps.push_back(id);
+    const Targets targets = j.targets;
+    if (!targets.empty()) w.end = {End::Edges};
+    for (const auto& [to, _] : targets) {
+        const E op = ar.k(versions[version_of(to)].last());
+        const E difference = ar.bin(Op::Sub, byte, op);
+        const E same = ar.un(Op::IsZero, difference);
+        edge(w, w.ctx, to, EdgeKind::Indirect, st, std::pair(same, true));
+    }
+    return std::nullopt;
+}
+
+/// Whether another instruction than `op` was found at `w.at` before. Then the walk goes on in
+/// the version that starts with this one.
+bool Analyzer::is_other_version(Walk& w, State& st, uint16_t op) {
+    if (addr_of(w.at) < 0x8000 || first_found.get_or(w.at, [&] { return op; }) == op) return false;
+    const auto to = version(addr_of(w.at), op);
+    if (!to || *to == w.at) return false;
+    w.end = {End::Edges};
+    edge(w, w.ctx, *to, EdgeKind::Jump, std::move(st), std::nullopt);
+    return true;
+}
+
+/// Whether something else than the address in it is ever stored in a jump or a call in RAM.
+bool Analyzer::is_patched_jump(const Instr& i) const {
+    if (i.addr() < 0x8000 || i.cb || i.len < 2 || i.flow().kind == Flow::Next) return false;
+    for (uint16_t n = 1; n < i.len; n++) {
+        const RamByte* x = stored_in(static_cast<uint16_t>(i.addr() + n));
+        if (x && (x->more || x->numbers.size() > 1 || !x->guessed.empty() || x->cleared || (x->zero && !x->numbers.empty()))) return true;
+    }
+    return false;
+}
+
+/// The way to such a jump says where it leads this time. List it with the computed ones, so that
+/// the targets of all copies are seen together.
+void Analyzer::note_patched(Walk& w, const State& st, const Instr& i) {
+    const uint16_t addr = i.flow().to;
+    const auto to = land(w.at, st, addr);
+    if (!to) return;
+    const JumpId id = note_jump(w, JumpKind::Vector);
+    Jump& j = jumps[id];
+    j.dest = ar.k(addr);
+    j.bank = ar.eval(st.bank_expr(ar));
+    j.conds = w.conds;
+    j.targets = {{*to, Proof::Proven}};
+    j.latest = j.targets;
+    j.withheld.clear();
+    j.problem.reset();
+    j.complete = true;
+    w.jumps.push_back(id);
+}
+
+/// Go past an instruction in RAM of which not every byte is certain. Such code is often
+/// patched: the opcode is known, but the operand is computed. Returns whether the walk goes
+/// on at `w.at`.
+bool Analyzer::walk_patched(Walk& w, State& st) {
+    if (addr_of(w.at) < 0x8000) {
+        w.end = {End::NoCode};
+        return false;
+    }
+    auto op = code_byte(st, w.at, 0);
+    if (!op) op = opcode(w, st);
+    if (!op) return false;
+    auto second = *op == 0xCB ? code_byte(st, w.at, 1) : std::nullopt;
+    if (*op == 0xCB && !second) second = opcode(w, st, true);
+    if (*op == 0xCB && !second) return false;
+    if (is_other_version(w, st, static_cast<uint16_t>(second ? 0xCB00 | *second : *op))) return false;
     Instr i;
     i.loc = w.at;
-    i.op = op;
-    i.len = len;
-    w.instrs.push_back(i);
-    f[w.f].owner.insert({w.ctx, w.at}, w.sid);
-    E lo = ar.k(static_cast<uint16_t>(a + 1));
-    E hi = ar.k(static_cast<uint16_t>(a + 2));
+    i.op = second.value_or(*op);
+    i.cb = second.has_value();
+    i.len = second ? uint8_t{2} : std::max<uint8_t>(length(*op), 1);
+    bool known = true;
+    for (uint16_t n = 1; !second && n < i.len; n++) {
+        const auto x = code_byte(st, w.at, n);
+        known = known && x;
+        if (known) i.imm = static_cast<uint16_t>(i.imm | *x << (n == 1 ? 0 : 8));
+    }
+    if (known) {
+        w.end = {End::Edges};
+        if (is_patched_jump(i)) note_patched(w, st, i);
+        return step(w, st, i);
+    }
+    i.imm = 0;
+    E lo = ar.k(static_cast<uint16_t>(i.addr() + 1));
+    E hi = ar.k(static_cast<uint16_t>(i.addr() + 2));
     Env here = env(w.f, w.sid, w.at, w.log);
     lo = st.read8(here, lo);
-    hi = len == 3 ? st.read8(here, hi) : ar.k(0);
+    hi = i.len == 3 ? st.read8(here, hi) : ar.k(0);
     const E operand = ar.make(Op::Concat, hi, lo);
-    const size_t n = w.instrs.size() - 1;
+    const Flow flow = i.flow();
+    const Loc next = beside(w.at, i.next_addr());
+    const size_t n = w.instrs.size();
+    w.instrs.push_back(i);
+    f[w.f].owner.insert({w.ctx, w.at}, w.sid);
     w.computed.emplace_back(n, operand);
-    const Loc next = loc(0, i.next_addr());
-    switch (i.flow().kind) {
+    // Where it goes. The operand of `jr` is the distance.
+    const auto target = [&] {
+        if (i.len == 3) return operand;
+        const E sign = ar.k(0x80);
+        const E flipped = ar.make(Op::Xor, lo, sign);
+        const E zero = ar.k(0);
+        const E wide = ar.make(Op::Concat, zero, flipped);
+        const E from = ar.k(static_cast<uint16_t>(addr_of(next) - 0x80));
+        return ar.make(Op::Add16, wide, from);
+    };
+    const Cause cond = flow.conditional() ? Cause(st.condition(ar, flow.cond)) : std::nullopt;
+    w.end = {End::Edges};
+    switch (flow.kind) {
         case Flow::Next:
             here.operand = operand;
             st.exec(here, i);
             break;
-        case Flow::Jump:
-            if (len == 3) transfer(w, st, operand, JumpKind::Vector, std::nullopt);
+        case Flow::Jump: transfer(w, st, target(), JumpKind::Vector, std::nullopt); return false;
+        case Flow::JumpIf:
+            transfer(w, st, target(), JumpKind::Vector, cond);
+            edge(w, w.ctx, next, EdgeKind::Fall, std::move(st), opposite(cond));
             return false;
         case Flow::Call: {
-            auto after = call_to(w, std::move(st), operand, next, std::nullopt);
+            auto after = call_to(w, std::move(st), operand, next, std::nullopt, JumpKind::Vector);
             if (!after) return false;
             w.log.cut();
             enter_again(*after, w.f, w.ctx, next);
+            if (returns_unsurely(w.sites, w.at)) {
+                edge(w, w.ctx, next, EdgeKind::AfterCall, std::move(*after), std::nullopt);
+                return false;
+            }
             w.after_call.emplace_back(n, *after);
             st = std::move(*after);
             break;
         }
+        case Flow::CallIf:
+            if (auto after = call_to(w, st, operand, next, cond, JumpKind::Vector)) {
+                edge(w, w.ctx, next, EdgeKind::AfterCall, std::move(*after), cond);
+            }
+            edge(w, w.ctx, next, EdgeKind::Fall, std::move(st), opposite(cond));
+            return false;
         default: return false;
     }
-    w.end = {End::Edges};
     w.at = next;
     return true;
 }
@@ -858,6 +1083,12 @@ bool Analyzer::step(Walk& w, State& st, const Instr& i) {
             if (!after) return false;
             w.log.cut();
             enter_again(*after, w.f, w.ctx, next);
+            if (returns_unsurely(w.sites, w.at)) {
+                // What is certain ends here.
+                w.end = {End::Edges};
+                edge(w, w.ctx, next, EdgeKind::AfterCall, std::move(*after), std::nullopt);
+                return false;
+            }
             w.after_call.emplace_back(w.instrs.size() - 1, *after);
             st = std::move(*after);
             w.at = next;
@@ -1195,6 +1426,7 @@ void Analyzer::arrive(Walk& w, State st, E v, Cause cond, bool trusted) {
             const Loc site = frames[ctx].site;
             const bool near = static_cast<uint16_t>(addr_of(site) + 3 - a) <= 2;
             if (near && is_banked(site)) to = loc(bank_of(site), a);
+            if (near && version_of(site) != 0) to = in_version(version_of(site), a);
         }
         if (!to) to = land(w.at, st, a);
         if (to && (trusted || follows_call(*to) || follows_dispatch(w, *to))) {
@@ -1223,9 +1455,7 @@ std::optional<uint8_t> Analyzer::byte_before(Loc at, uint16_t back) const {
     if (addr_of(at) < back) return std::nullopt;
     const uint16_t a = static_cast<uint16_t>(addr_of(at) - back);
     if (a < 0x8000) return rom->byte(loc(bank_of(at), a));
-    const auto copied = ram_code.find(a);
-    if (copied == ram_code.end()) return std::nullopt;
-    return copied->second;
+    return likely_byte(a);
 }
 
 /// Whether the instruction before `at` is a call, so that `at` is where that
@@ -1345,13 +1575,13 @@ std::optional<State> Analyzer::enter_call(Walk& w, const State& st, const std::v
 }
 
 /// Call an address held in an AST.
-std::optional<State> Analyzer::call_to(Walk& w, State st, E dest, Loc next, Cause cond) {
+std::optional<State> Analyzer::call_to(Walk& w, State st, E dest, Loc next, Cause cond, JumpKind kind) {
     const E hi = ar.k(addr_of(next) >> 8);
     const E lo = ar.k(addr_of(next) & 0xFF);
     Env here = env(w.f, w.sid, w.at, w.log);
     st.push(here, hi, lo);
     note_stack(st);
-    const auto targets = indirect(w, st, dest, JumpKind::BankedCall, cond);
+    const auto targets = indirect(w, st, dest, kind, cond);
     if (targets.empty()) return std::nullopt;
     return enter_call(w, st, targets, next, cond);
 }
@@ -1395,29 +1625,19 @@ void Analyzer::copy_targets(JumpId id) {
 std::vector<Loc> Analyzer::indirect(Walk& w, const State& st, E dest, JumpKind kind, Cause cond) {
     dest = ar.eval(dest);
     const E bank = ar.eval(st.bank_expr(ar));
-    const auto step = static_cast<uint32_t>(
-        std::count_if(w.jumps.begin(), w.jumps.end(), [&](JumpId x) { return jumps[x].loc == w.at; }));
-    const JumpId id = jump_ids.get_or({{w.f, {w.ctx, w.at}}, step}, [&] {
-        Jump j{};
-        j.func = w.f;
-        j.loc = w.at;
-        jumps.push_back(std::move(j));
-        copies[w.at].push_back(static_cast<JumpId>(jumps.size() - 1));
-        return static_cast<JumpId>(jumps.size() - 1);
-    });
+    const JumpId id = note_jump(w, kind);
     std::optional<Loc> now;
     if (const auto a = ar.as_const(dest)) now = land(w.at, st, *a);
     bool fine = false;
     if (now) {
         if (addr_of(*now) >= 0x8000) {
-            const auto i = fetch(st, *now);
-            fine = i && i->op != 0 && i->op != 0xFF;
+            const auto op = code_byte(st, *now, 0);
+            const RamByte* stored = stored_in(addr_of(*now));
+            fine = op ? *op != 0 && *op != 0xFF : stored && (stored->more || !stored->numbers.empty());
         }
         fine = fine || plausible(*now);
     }
     Jump& j = jumps[id];
-    j.scope = w.sid;
-    j.kind = kind;
     const auto stack = ar.base_offset(st.r[reg::SP]).first;
     j.switched = kind == JumpKind::Ret && stack && !ar.is_stack_addr(*stack);
     if (j.switched) j.registers = st.r;
@@ -2324,23 +2544,26 @@ void Analyzer::use_fixed_loops(Walk& w) {
 /// Execute a call to a looping routine outright, if everything it depends on is
 /// known. This is what makes `CopyData`-style helpers precise.
 std::optional<State> Analyzer::run_call(SiteId site, const std::vector<FuncId>& callees, Back back) {
-    if (callees.size() != 1) return std::nullopt;
-    Func& g = f[callees[0]];
-    if (!g.has_loop || !g.summary) return std::nullopt;
     Site& s = sites[site];
-    if (s.run && s.run->tried == s.state) return s.run->result;
+    const bool looping = callees.size() == 1 && f[callees[0]].has_loop && f[callees[0]].summary;
+    if (looping && s.run && !s.run->outdated && s.run->tried == s.state) return s.run->result;
+    s.run.reset();
+    if (!looping) return std::nullopt;
+    Func& g = f[callees[0]];
     if (s.failures >= 3 || (g.ran_in_vain >= 12 && g.ran * 4 < g.ran_in_vain)) return std::nullopt;
     const E to = back.next ? ar.k(addr_of(*back.next)) : back.to;
     std::optional<State> result;
     const Spot where{s.func, {sc[s.scope].ctx, s.loc}};
+    bool stored_unknown = false;
     if (auto r = run(s.func, s.state, g.entry, Stop{nullptr, to}, where, false)) {
         result = std::move(r->state);
+        stored_unknown = r->stored_unknown;
         g.ran++;
     } else {
         s.failures++;
         g.ran_in_vain++;
     }
-    s.run = Site::Run{s.state, result};
+    s.run = Site::Run{s.state, result, stored_unknown};
     return result;
 }
 
@@ -2383,13 +2606,20 @@ std::optional<Analyzer::Ran> Analyzer::run(FuncId id, const State& st, Loc at, c
     if (stop.leaves) {
         for (const Loc l : *stop.leaves) task.code += (l + 1) * 0x9E37'79B9'7F4A'7C15ull;
     }
+    // Somebody else may do the same. That counts for each of them.
+    const auto note_code = [&](Memo& m) {
+        if (!m.code || contains(m.noted, where)) return;
+        m.noted.push_back(where);
+        run_code[where].add(*m.code);
+    };
     auto pointers_now = behind_pointers(st);
     auto& memos = done_before[task];
     for (size_t i = memos.size(); i-- > 0;) {
         if (!applies(memos[i], st, pointers_now)) continue;
         std::rotate(memos.begin() + static_cast<ptrdiff_t>(i), memos.begin() + static_cast<ptrdiff_t>(i) + 1, memos.end());
-        const Memo& m = memos.back();
+        Memo& m = memos.back();
         if (!m.to) return std::nullopt;
+        note_code(m);
         Ran again{*m.from, *m.to, st, m.iterations, m.stored_unknown};
         for (Key r = 0; r < NREG; r++) {
             if (read_at_once(r) || ((m.trace.needed | m.trace.changed) >> r & 1) != 0) again.state.r[r] = m.result[r];
@@ -2419,7 +2649,10 @@ std::optional<Analyzer::Ran> Analyzer::run(FuncId id, const State& st, Loc at, c
         Log log;
         r = run_from(id, st, at, stop, log, memo.trace);
         if (r) {
-            r->stored_unknown = note_run(log);
+            RunCode code;
+            r->stored_unknown = note_run(log, code);
+            if (!code.empty()) memo.code = std::make_shared<const RunCode>(std::move(code));
+            note_code(memo);
             st.mem.diff(r->state.mem, [&](Key k, int size, auto, PMap::Maybe now) {
                 if (!now) return gone.push_back({k, size, {}});
                 if (!is_sym(k)) return changes.push_back({k, size, *now});
@@ -2682,7 +2915,8 @@ std::optional<Analyzer::Ran> Analyzer::run_from(FuncId id, State st, Loc at, con
                                                 Trace& trace, int depth) {
     const Loc start = at;
     FxMap<std::pair<Loc, uint32_t>, Visit> visits;
-    std::vector<E> stack;
+    /// Where each call returns to.
+    std::vector<std::pair<E, Loc>> stack;
     uint32_t iterations = 0;
     std::optional<std::pair<Loc, State>> checkpoint;
     uint32_t backs = 0, limit = 1;
@@ -2769,7 +3003,7 @@ std::optional<Analyzer::Ran> Analyzer::run_from(FuncId id, State st, Loc at, con
             const E lo = ar.k(back & 0xFF);
             st.push(here, hi, lo);
             note_stack(st);
-            stack.push_back(ar.k(back));
+            stack.emplace_back(ar.k(back), next);
             to = land(at, st, flow.to);
         }
         bool done = false;
@@ -2777,11 +3011,11 @@ std::optional<Analyzer::Ran> Analyzer::run_from(FuncId id, State st, Loc at, con
             const auto own = log.touched_return;
             const E v = ar.eval(st.pop(here));
             if (!stack.empty()) {
-                const E want = stack.back();
+                const auto [want, caller] = stack.back();
                 stack.pop_back();
                 const auto a = ar.as_const(v);
                 if (v != want || !a) return std::nullopt;
-                to = land(at, st, *a);
+                to = version_of(caller) != 0 ? std::optional(caller) : land(at, st, *a);
             } else if (stop.returns) {
                 if (v != *stop.returns) return std::nullopt;
                 log.touched_return = own;
@@ -2824,15 +3058,33 @@ std::optional<Analyzer::Ran> Analyzer::run_from(FuncId id, State st, Loc at, con
     return std::nullopt;
 }
 
-/// Remember the numbers that a run stored. Returns whether it stored anything
-/// else.
-bool Analyzer::note_run(const Log& log) {
+/// So many neighboring cells with the same number are no code: something fills memory.
+constexpr size_t MAX_ALIKE = 16;
+
+void Analyzer::RunCode::add(const RunCode& more) {
+    numbers.insert_all(more.numbers);
+    values.insert_all(more.values);
+    moved.insert_all(more.moved);
+    unknown.insert_all(more.unknown);
+    cleared.insert_all(more.cleared);
+}
+
+/// Remember the numbers that a run stored, and in `code` what it left in cells that can hold
+/// code. Returns whether it stored anything else than numbers.
+bool Analyzer::note_run(const Log& log, RunCode& code) {
     bool unknown = !log.wild_values.empty();
     const auto last = FxMap<Key, E>::collect(log.writes);
     for (const auto& [k, e] : last) {
         const auto v = ar.number(e);
         if (!v) {
             unknown = true;
+            if (!is_mem(k) || !can_hold_code(k & 0xFFFF)) continue;
+            // Trees that the run has made are gone afterwards.
+            const E now = ar.eval(e);
+            if (!ar.made_on_trial(e)) code.values.insert({k, e});
+            else if (!ar.made_on_trial(now)) code.values.insert({k, now});
+            else if (const auto from = content_of(ar.node(now))) code.moved.insert({k, *from});
+            else code.unknown.insert(k);
             continue;
         }
         const E* above = last.get(k + 1);
@@ -2840,14 +3092,82 @@ bool Analyzer::note_run(const Log& log) {
             const uint16_t word = static_cast<uint16_t>(*hi << 8 | *v);
             if (word != 0) {
                 auto& seen = run_words[k];
-                if (seen.size() < 64 && !contains(seen, word)) seen.push_back(word);
+                if (seen.size() < MAX_RUN_WORDS && !contains(seen, word)) seen.push_back(word);
             }
         }
         auto& seen = run_writes[k];
         const uint8_t byte = static_cast<uint8_t>(*v);
         if (!contains(seen, byte)) seen.push_back(byte);
     }
+    // The same for code in RAM, without what only fills memory: many times the same number, or a
+    // few zeros with nothing else around them.
+    std::vector<std::pair<Key, uint8_t>> cells;
+    for (const auto& [k, e] : last) {
+        const auto v = is_mem(k) && can_hold_code(k & 0xFFFF) ? ar.number(e) : std::nullopt;
+        if (v) cells.emplace_back(k, static_cast<uint8_t>(*v));
+    }
+    std::sort(cells.begin(), cells.end());
+    // Code that is put together in cleared memory: what is still zero is not filled in yet.
+    FxSet<Key> were_zero, built;
+    for (const auto& [k, e] : log.writes) {
+        const auto v = ar.number(e);
+        if (v == 0) were_zero.insert(k);
+        else if (were_zero.contains(k)) built.insert(k);
+    }
+    const auto joined = [&](size_t n) { return n > 0 && n < cells.size() && cells[n - 1].first + 1 == cells[n].first; };
+    for (size_t from = 0, to = 0; from < cells.size(); from = to) {
+        const uint8_t v = cells[from].second;
+        for (to = from + 1; joined(to) && cells[to].second == v;) to++;
+        if (to - from >= MAX_ALIKE || (v == 0 && !joined(from) && !joined(to))) continue;
+        if (v == 0 && ((joined(from) && built.contains(cells[from - 1].first)) || (joined(to) && built.contains(cells[to].first)))) {
+            for (size_t n = from; n < to; n++) code.cleared.insert(cells[n].first);
+            continue;
+        }
+        for (size_t n = from; n < to; n++) code.numbers.insert({cells[n].first, v});
+    }
+    if (!code.numbers.empty() && copied_cells <= MAX_COPIED) {
+        std::vector<std::pair<uint16_t, int16_t>> all;
+        for (const auto& [k, e] : last) {
+            if (!is_mem(k) || !can_hold_code(k & 0xFFFF) || leads.banks.switched(k)) continue;
+            const auto v = ar.number(e);
+            all.emplace_back(static_cast<uint16_t>(k), v ? static_cast<int16_t>(*v & 0xFF) : int16_t{-1});
+        }
+        std::sort(all.begin(), all.end());
+        const size_t n = all.size();
+        if (copied.insert(std::move(all)).second) copied_cells += n;
+    }
     return unknown;
+}
+
+/// Whether `byte` can be at `at` when `version` is the code there.
+bool Analyzer::goes_with(const Version& version, uint16_t at, uint8_t byte) const {
+    return version.at == 0 || (can_be_together(version.at, version.first(), at, byte) &&
+                               can_be_together(version.last_at(), version.last(), at, byte));
+}
+
+/// Whether `x` can be at `a` in RAM while `y` is at `b`. If both were copied there, one of the
+/// copies was the last one, and has left nothing of the other where it stored something itself.
+bool Analyzer::can_be_together(uint16_t a, uint8_t x, uint16_t b, uint8_t y) const {
+    if (copied_cells > MAX_COPIED || leads.banks.switched(a) || leads.banks.switched(b)) return true;
+    const auto alone = [&](uint16_t at, uint8_t v) {
+        const RamByte* known = stored_in(at);
+        return !known || contains(known->alone, v) || contains(known->guessed, v);
+    };
+    if (alone(a, x) || alone(b, y)) return true;
+    bool some_x = false, some_y = false;
+    for (const auto& run : copied) {
+        const auto at = [&](uint16_t to) -> std::optional<int16_t> {
+            const auto i = std::lower_bound(run.begin(), run.end(), std::pair(to, int16_t{-1}));
+            return i != run.end() && i->first == to ? std::optional(i->second) : std::nullopt;
+        };
+        const auto here = at(a), there = at(b);
+        if (here == x && (!there || there == y)) return true;
+        if (there == y && !here) return true;
+        some_x = some_x || here == x;
+        some_y = some_y || there == y;
+    }
+    // Where one of them comes from is not known.
+    return !some_x || !some_y;
 }
 
 // ----- Between passes -------------------------------------------------------
@@ -2895,72 +3215,482 @@ std::vector<ScopeId> Analyzer::live_scopes() const {
     return out;
 }
 
-/// Bytes stored to RAM that could be code: prefer what copy loops stored, and
-/// ignore clearing to zero if anything else was stored too. A cell that received
-/// several values is left out; only the state on the path that executes it can
-/// tell which one is there.
-std::map<uint16_t, uint8_t> Analyzer::collect_ram_code() {
-    struct Bytes {
-        std::vector<uint8_t> vals;
-        bool copied = false;
-    };
-    std::map<uint16_t, Bytes> seen;
-    for (const auto& [k, vals] : run_writes) {
-        // Clearing memory does not count as copying code there.
-        const bool copied = std::any_of(vals.begin(), vals.end(), [](uint8_t v) { return v != 0; });
-        seen.insert_or_assign(static_cast<uint16_t>(k), Bytes{vals, copied});
+/// The scopes whose stores through pointers are all known from executing them: those of a
+/// loop that was run, and those of a routine that is run at each call.
+FxSet<ScopeId> Analyzer::executed_in_full() const {
+    FxSet<ScopeId> done;
+    for (const ScopeId h : live_scopes()) {
+        const Loop* lp = sc[h].loop.get();
+        if (!lp || !lp->fixed || lp->fixed->stored_unknown) continue;
+        for (const ScopeId s : lp->body) done.insert(s);
     }
-    for (const ScopeId s : live_scopes()) {
-        for (const auto& [k, e] : sc[s].writes) {
-            if ((k & 0xFFFF) < 0xA000) continue;
-            if (const auto v = ar.number(e)) {
-                Bytes& x = seen[static_cast<uint16_t>(k)];
-                const uint8_t byte = static_cast<uint8_t>(*v);
-                if (!x.copied && !contains(x.vals, byte)) x.vals.push_back(byte);
-            }
+    // A routine that is only called from such code is part of it.
+    for (bool more = true; more;) {
+        more = false;
+        for (const Func& x : f) {
+            if (x.retired || x.kind.tag != Kind::Routine || x.callers.empty() || done.contains(x.first())) continue;
+            const bool all = std::all_of(x.callers.begin(), x.callers.end(), [&](SiteId id) {
+                const Site& site = sites[id];
+                return done.contains(site.scope) || (site.run && site.run->result && !site.run->stored_unknown);
+            });
+            if (!all) continue;
+            for (const ScopeId s : x.scopes) done.insert(s);
+            more = true;
         }
     }
-    std::map<uint16_t, uint8_t> out;
-    for (const auto& [a, x] : seen) {
-        if (!((a >= 0xA000 && a < 0xE000) || (a >= 0xFF80 && a < 0xFFFF)) || rom->keeps_half(a)) continue;
-        uint8_t code = 0;
-        int others = 0;
-        for (const uint8_t v : x.vals) {
-            if (v != 0 && others++ == 0) code = v;
+    return done;
+}
+
+/// The parts of what a pointer can reach that say nothing about a single cell: all of it if a
+/// whole byte of the address or more is unknown, also if that is the high one or if a few values
+/// of it are ruled out by comparisons, and long stretches if they are all filled with the same
+/// number.
+static Ranges only_in_general(const Ranges& reach, bool number) {
+    constexpr uint32_t PAGE = 0x100, RULED_OUT = 0x10, MANY_PAGES = 0x40;
+    if (reach.size() >= PAGE - RULED_OUT) return reach;
+    Ranges out;
+    std::array<uint32_t, PAGE> pages{};
+    for (const auto& r : reach.runs()) {
+        for (uint32_t a = std::max<uint32_t>(r.first, 0x8000); a <= r.last; a++) pages[a % PAGE]++;
+    }
+    for (const auto& r : reach.runs()) {
+        const bool fills = number && r.size() >= MAX_ALIKE;
+        for (uint32_t a = std::max<uint32_t>(r.first, 0x8000); a <= r.last; a++) {
+            if (fills || pages[a % PAGE] >= MANY_PAGES) out.add(static_cast<uint16_t>(a), static_cast<uint16_t>(a));
         }
-        // A handler in RAM is often a jump that is replaced by a plain return while
-        // it is not wanted. Following the jump covers both.
-        constexpr uint8_t JP = 0xC3, EI = 0xFB, RET = 0xC9, RETI = 0xD9;
-        const bool hook = contains(x.vals, JP) && std::all_of(x.vals.begin(), x.vals.end(), [](uint8_t v) {
-            return v == JP || v == EI || v == RET || v == RETI || v == 0;
-        });
-        if (others <= 1 || hook) out.emplace_hint(out.end(), a, hook ? JP : code);
     }
     return out;
 }
 
-/// What is found out about code in RAM decides which stores there are, and those what the
-/// code is. A byte that keeps changing stays as it is after a while, so that this ends.
-void Analyzer::settle_ram_code(std::map<uint16_t, uint8_t>& code) {
-    const auto changed = [&](uint16_t a) {
-        uint8_t& n = ram_code_changes[a];
-        if (n <= MAX_CODE_CHANGES) n++;
-        return n > MAX_CODE_CHANGES;
-    };
-    for (auto x = code.begin(); x != code.end();) {
-        const auto old = ram_code.find(x->first);
-        if (old != ram_code.end() ? old->second == x->second || !changed(x->first)
-                                  : !ram_code_changes.contains(x->first) || !changed(x->first)) {
-            ++x;
-        } else if (old != ram_code.end()) {
-            x->second = old->second;
-            ++x;
-        } else {
-            x = code.erase(x);
+/// The numbers that `e` can be, if it is one or what the callers of a routine hand over in a
+/// register. Nothing if it can be anything else. With `guessed`, calls that are not certain are
+/// left out and listed there, if there are others.
+std::optional<std::vector<uint8_t>> Analyzer::handed_numbers(E e, std::vector<SiteId>* guessed) const {
+    std::vector<uint8_t> out;
+    FxSet<E> seen;
+    std::vector<E> todo{e};
+    while (!todo.empty()) {
+        const E x = ar.eval(todo.back());
+        todo.pop_back();
+        if (!seen.insert(x)) continue;
+        if (const auto v = ar.number(x)) {
+            out.push_back(static_cast<uint8_t>(*v));
+            continue;
+        }
+        const Node n = ar.node(x);
+        if (n.op != Op::In || n.b >= NREG || f[n.a].kind.tag != Kind::Routine || f[n.a].callers.empty()) return std::nullopt;
+        const auto& callers = f[n.a].callers;
+        const auto is_real = [&](SiteId s) { return real.contains(sites[s].scope); };
+        const bool some = guessed && std::any_of(callers.begin(), callers.end(), is_real);
+        for (const SiteId s : callers) {
+            if (some && !is_real(s)) guessed->push_back(s);
+            else todo.push_back(sites[s].state.r[n.b]);
         }
     }
-    for (const auto& [a, byte] : ram_code) {
-        if (!code.contains(a) && changed(a)) code.emplace(a, byte);
+    sort_unique(out);
+    return out;
+}
+
+/// The stores that put the same into many cells in a row, as a loop does that fills memory.
+static std::set<std::pair<Key, E>> fills(const std::vector<std::pair<Key, E>>& writes) {
+    std::set<std::pair<Key, E>> out;
+    if (writes.size() < MAX_ALIKE) return out;
+    std::vector<std::pair<E, Key>> sorted;
+    for (const auto& [k, e] : writes) {
+        if (is_mem(k)) sorted.emplace_back(e, k);
+    }
+    sort_unique(sorted);
+    for (size_t from = 0; from < sorted.size();) {
+        size_t to = from + 1;
+        while (to < sorted.size() && sorted[to].first == sorted[from].first && sorted[to].second == sorted[to - 1].second + 1) to++;
+        for (size_t i = from; to - from >= MAX_ALIKE && i < to; i++) out.emplace(sorted[i].second, sorted[i].first);
+        from = to;
+    }
+    return out;
+}
+
+/// Whether some of these addresses are in ROM or in the echo of the RAM. Nobody stores anything
+/// there on purpose when others are in RAM, so not all of them are real: most often a table was
+/// read past its end.
+static bool has_false_addresses(const Ranges& reach) {
+    const auto& runs = reach.runs();
+    return std::any_of(runs.begin(), runs.end(), [](const auto& r) { return r.first < 0x8000 || (r.first < 0xFE00 && r.last >= 0xE000); });
+}
+
+/// The code that is certain if nothing else is ever in RAM than what is followed there. A store in
+/// other code does not speak against code in RAM. Whether that is certain makes no difference here:
+/// a store that is only reached behind a call of it would otherwise count as long as it does not.
+FxSet<ScopeId> Analyzer::find_real() const {
+    const auto by_guess = [&](ScopeId s, Loc from, Loc to) {
+        for (const JumpId id : sc[s].jumps) {
+            const Jump& j = jumps[id];
+            const auto t = j.targets.find(to);
+            if (j.loc != from || t == j.targets.end()) continue;
+            if (j.kind != JumpKind::Code) return t->second == Proof::Guess;
+            const Version& version = versions[version_of(to)];
+            const auto known = ram_code.find(version.last_at());
+            return known != ram_code.end() && contains(known->second.guessed, version.last());
+        }
+        return false;
+    };
+    FxSet<ScopeId> out;
+    std::vector<ScopeId> todo;
+    for (const Func& x : f) {
+        if (x.kind.tag != Kind::Routine && !x.guess) todo.push_back(x.first());
+    }
+    while (!todo.empty()) {
+        const ScopeId s = todo.back();
+        todo.pop_back();
+        const Scope& x = sc[s];
+        if (!x.entry || x.loc == EXIT || !out.insert(s)) continue;
+        for (const Edge& e : x.succ) {
+            if (!e.dead && !by_guess(s, e.from, sc[e.to].loc)) todo.push_back(e.to);
+        }
+        for (const SiteId site : x.sites) {
+            for (const FuncId g : sites[site].callees) {
+                if (!by_guess(s, sites[site].loc, f[g].entry)) todo.push_back(f[g].first());
+            }
+        }
+    }
+    return out;
+}
+
+/// What is stored in each byte of RAM that could be code. A store through a pointer counts if it
+/// is known well enough where that leads. Of the others the listing says that it takes them to
+/// miss the code (`passed_by`). First this is about the stores that are certain, and then, with
+/// what these have put there as `sure`, about all of them.
+Analyzer::StoredCode Analyzer::stored_code(const StoredCode* sure) const {
+    struct Bytes {
+        /// By a loop that copies, by a loop that only fills memory, and by itself.
+        std::vector<uint8_t> copied, filled, stored;
+        /// The cells whose content is moved here.
+        std::set<uint16_t> moved;
+    };
+    StoredCode found;
+    auto& out = found.bytes;
+    std::map<uint16_t, Bytes> seen;
+    const auto add = [](std::vector<uint8_t>& to, uint8_t v) {
+        if (v == 0 || contains(to, v)) return false;
+        to.push_back(v);
+        return true;
+    };
+    // A guess stores `v` there, or something that is no number.
+    const auto blame = [&](uint16_t a, std::optional<uint8_t> v, const Guessers& who) {
+        const auto x = sure->bytes.find(a);
+        const bool same = v && x != sure->bytes.end() &&
+                          (contains(x->second.numbers, *v) || (*v == 0 && (x->second.zero || x->second.cleared)));
+        if (!same) found.guessers[a].add(who);
+    };
+    // Those runs whose code is still there, and whether that is real.
+    std::map<Spot, bool> runs;
+    FxSet<Loc> places;
+    for (const auto& [at, _] : run_code) places.insert(at.second.second);
+    for (const ScopeId s : live_scopes()) {
+        const auto look = [&](Loc at) {
+            if (!places.contains(at)) return;
+            const Spot here{sc[s].func, {sc[s].ctx, at}};
+            if (run_code.contains(here)) runs[here] |= real.contains(s);
+        };
+        look(sc[s].loc);
+        for (const Instr& i : sc[s].instrs) look(i.loc);
+    }
+    for (const auto& [k, vals] : run_writes) {
+        const uint16_t a = static_cast<uint16_t>(k);
+        if (!can_hold_code(a)) continue;
+        out[a];
+        for (const uint8_t v : vals) add(seen[a].filled, v);
+    }
+    // `who` is given if it is a guess.
+    const auto store = [&](uint16_t a, E e, const Guessers* who, bool by_pointer_too = false) {
+        std::vector<SiteId> guessed;
+        auto numbers = handed_numbers(e, &guessed);
+        if (sure && !guessed.empty()) {
+            for (const SiteId s : guessed) {
+                const auto handed = handed_numbers(sites[s].state.r[ar.node(ar.eval(e)).b]);
+                const Guessers here{{}, {sites[s].loc}};
+                if (!handed) blame(a, std::nullopt, here);
+                for (const uint8_t v : handed.value_or(std::vector<uint8_t>{})) blame(a, v, here);
+            }
+            numbers = handed_numbers(e);
+        }
+        if (numbers) {
+            for (const uint8_t v : *numbers) {
+                add(seen[a].stored, v);
+                if (v == 0) (by_pointer_too ? out[a].cleared : out[a].zero) = true;
+                if (who) blame(a, v, *who);
+            }
+            return;
+        }
+        if (const auto from = content_of(ar.node(ar.eval(e)))) {
+            out[a];
+            if (*from == a) return;
+            seen[a].moved.insert(*from);
+        } else {
+            out[a].more = true;
+        }
+        if (who) blame(a, std::nullopt, *who);
+    };
+    for (const auto& [from, counts] : runs) {
+        const RunCode& run = run_code.at(from);
+        const bool guess = !counts;
+        if (guess && !sure) continue;
+        const Guessers here{{}, {from.second.second}};
+        const Guessers* who = guess ? &here : nullptr;
+        for (const auto& [k, v] : run.numbers) {
+            const uint16_t a = static_cast<uint16_t>(k);
+            add(seen[a].copied, v);
+            if (v == 0 && !contains(out[a].numbers, uint8_t{0})) out[a].numbers.push_back(0);
+            if (who) blame(a, v, here);
+        }
+        for (const Key k : run.cleared) {
+            out[static_cast<uint16_t>(k)].cleared = true;
+            if (who) blame(static_cast<uint16_t>(k), uint8_t{0}, here);
+        }
+        for (const auto& [k, e] : run.values) store(static_cast<uint16_t>(k), e, who);
+        for (const auto& [k, cell] : run.moved) {
+            const uint16_t a = static_cast<uint16_t>(k);
+            out[a];
+            if (cell == a) continue;
+            seen[a].moved.insert(cell);
+            if (who) blame(a, std::nullopt, here);
+        }
+        for (const Key k : run.unknown) {
+            out[static_cast<uint16_t>(k)].more = true;
+            if (who) blame(static_cast<uint16_t>(k), std::nullopt, here);
+        }
+    }
+    /// A store through a pointer to these cells.
+    struct Hit {
+        std::vector<uint16_t> cells;
+        E value;
+        /// If it is a guess.
+        std::optional<Guessers> who = std::nullopt;
+    };
+    const auto hit = [&](const Hit& x) {
+        for (const uint16_t a : x.cells) {
+            store(a, x.value, x.who ? &*x.who : nullptr, true);
+            auto& vals = found.aimed[plain_cell(a)];
+            const E e = ar.eval(x.value);
+            if (!contains(vals, e)) vals.push_back(e);
+        }
+    };
+    // Where the address `addr` comes from if it is the operand of an instruction in RAM.
+    const auto own_operand = [&](ScopeId s, E addr) {
+        std::vector<uint16_t> cells;
+        for (const auto& [n, operand] : sc[s].computed) {
+            const Instr& i = sc[s].instrs[n];
+            if (i.op != 0xE0 && i.op != 0xEA && i.op != 0x08) continue;
+            const E page = ar.k(0xFF);
+            const E to = ar.eval(i.op == 0xE0 ? ar.make(Op::Concat, page, operand) : operand);
+            if (to != addr) continue;
+            for (uint16_t k = 1; k < i.len; k++) cells.push_back(static_cast<uint16_t>(i.addr() + k));
+        }
+        return cells;
+    };
+    std::vector<std::pair<std::vector<uint16_t>, Hit>> by_itself;
+    /// Stores with addresses that are not all real.
+    struct Doubtful {
+        ScopeId scope;
+        E addr, value;
+        std::vector<Key> cells;
+        std::optional<Guessers> who;
+    };
+    std::vector<Doubtful> doubtful;
+    const auto misses_these = [&](ScopeId s, E addr, const PMap& cells) {
+        for (const auto& [at, to] : sc[s].wild) {
+            if (to == addr && !cells.empty()) found.passed_by[at].overlay(cells);
+        }
+    };
+    const auto executed = executed_in_full();
+    for (const ScopeId s : live_scopes()) {
+        const bool guess = !real.contains(s);
+        if (executed.contains(s) || (guess && !sure)) continue;
+        const Guessers mine{{s}, {}};
+        const auto filled = fills(sc[s].writes);
+        for (const auto& [k, e] : sc[s].writes) {
+            if (is_mem(k) && can_hold_code(k & 0xFFFF) && !filled.contains({k, e})) store(static_cast<uint16_t>(k), e, guess ? &mine : nullptr);
+        }
+        for (const auto& [addr, e] : sc[s].wild_values) {
+            const Pointer* p = pointers.get({s, addr});
+            if (!p || !p->narrow || p->only) continue;
+            const Ranges missed = only_in_general(p->reach, handed_numbers(e).has_value());
+            const bool some_false = has_false_addresses(p->reach);
+            std::optional<Guessers> who;
+            if (guess) {
+                who.emplace();
+                for (const auto& [at, to] : sc[s].wild) {
+                    if (to == addr) who->places.insert(at);
+                }
+            }
+            Hit x{{}, e, who};
+            Doubtful y{s, addr, e, {}, who};
+            PMap misses;
+            p->cells.each([&](Key k, int size, Content) {
+                for (Key n = 0; n < Key{1} << size; n++) {
+                    const uint16_t a = static_cast<uint16_t>(k + n);
+                    if (!can_hold_code(a)) continue;
+                    if (missed.contains(a)) misses.insert(k + n, {1, 0});
+                    else if (some_false) y.cells.push_back(k + n);
+                    else x.cells.push_back(a);
+                }
+            });
+            misses_these(s, addr, misses);
+            if (!y.cells.empty()) doubtful.push_back(std::move(y));
+            if (auto from = own_operand(s, addr); !from.empty()) {
+                by_itself.emplace_back(std::move(from), std::move(x));
+            } else {
+                hit(x);
+            }
+        }
+    }
+    // Such a store only counts where nothing else is known to be stored.
+    std::set<uint16_t> known;
+    for (const auto& [a, x] : seen) {
+        if (!x.copied.empty() || !x.stored.empty()) known.insert(a);
+    }
+    for (const Doubtful& y : doubtful) {
+        Hit x{{}, y.value, y.who};
+        PMap misses;
+        for (const Key k : y.cells) {
+            const uint16_t a = static_cast<uint16_t>(k);
+            if (known.contains(a)) misses.insert(k, {1, 0});
+            else x.cells.push_back(a);
+        }
+        misses_these(y.scope, y.addr, misses);
+        hit(x);
+    }
+    for (bool more = true; more;) {
+        more = false;
+        // A handler that is put back later was stored somewhere else until then.
+        for (auto& [a, x] : seen) {
+            for (const uint16_t from : x.moved) {
+                const auto source = seen.find(from);
+                const RamByte& y = out[from];
+                RamByte& to = out[a];
+                if (source != seen.end() && source->second.copied.size() + source->second.stored.size() > MAX_VERSIONS) {
+                    // That is a buffer for other things as well.
+                    more = more || !to.more;
+                    to.more = true;
+                } else if (source != seen.end()) {
+                    for (const uint8_t v : source->second.copied) more = add(x.stored, v) || more;
+                    for (const uint8_t v : source->second.stored) more = add(x.stored, v) || more;
+                }
+                more = more || (y.more && !to.more) || (y.zero && !to.zero) || (y.cleared && !to.cleared);
+                to.more = to.more || y.more;
+                to.zero = to.zero || y.zero;
+                to.cleared = to.cleared || y.cleared;
+                if (const auto who = found.guessers.find(from); who != found.guessers.end()) {
+                    Guessers& mine = found.guessers[a];
+                    const size_t before = mine.scopes.size() + mine.places.size();
+                    mine.add(who->second);
+                    more = more || mine.scopes.size() + mine.places.size() != before;
+                }
+            }
+        }
+        // Code in RAM that stores something at an address which is a part of it does not change
+        // itself, unless something else can change that address.
+        std::erase_if(by_itself, [&](const auto& x) {
+            const bool open = std::any_of(x.first.begin(), x.first.end(), [&](uint16_t a) { return out[a].more; });
+            if (open) hit(x.second);
+            more = more || open;
+            return open;
+        });
+    }
+    for (auto& [a, x] : seen) {
+        // A handler in RAM is often a jump that is replaced by a plain return while it is
+        // not wanted.
+        constexpr uint8_t JP = 0xC3, EI = 0xFB, RET = 0xC9, RETI = 0xD9;
+        const auto& best = !x.copied.empty() ? x.copied : !x.filled.empty() ? x.filled : x.stored;
+        const bool hook = contains(best, JP) && std::all_of(best.begin(), best.end(), [](uint8_t v) {
+            return v == JP || v == EI || v == RET || v == RETI;
+        });
+        RamByte& y = out[a];
+        if (best.size() <= 1 || hook) y.likely = hook ? JP : best.empty() ? uint8_t{0} : best[0];
+        if (!x.copied.empty() || !x.stored.empty() || !y.numbers.empty()) found.known.insert(a);
+        y.numbers.insert(y.numbers.end(), x.copied.begin(), x.copied.end());
+        for (const uint8_t v : x.stored) add(y.numbers, v);
+        y.alone = x.stored;
+        if (y.zero || y.cleared) y.alone.push_back(0);
+        std::sort(y.alone.begin(), y.alone.end());
+        std::sort(y.numbers.begin(), y.numbers.end());
+    }
+    for (auto& [a, x] : out) {
+        if (!seen.contains(a) && !x.more) x.likely = uint8_t{0};
+    }
+    return found;
+}
+
+/// Where certain code has put a number, and nothing that is unknown, that is what is there. What
+/// guessed code stores over it does not make it less certain. It is only followed as a guess, if
+/// it is a number, and the listing names it (`not_counted`). Everywhere else all stores count.
+std::map<uint16_t, RamByte> Analyzer::collect_ram_code() {
+    real = find_real();
+    const StoredCode sure = stored_code(nullptr);
+    StoredCode all = stored_code(&sure);
+    not_counted.clear();
+    for (const uint16_t a : sure.known) {
+        const RamByte& mine = sure.bytes.at(a);
+        const auto who = all.guessers.find(a);
+        if (mine.more || who == all.guessers.end()) continue;
+        RamByte& x = all.bytes[a];
+        std::vector<uint8_t> guessed;
+        std::set_difference(x.numbers.begin(), x.numbers.end(), mine.numbers.begin(), mine.numbers.end(), std::back_inserter(guessed));
+        x = mine;
+        if (x.numbers.size() + guessed.size() <= MAX_VERSIONS) x.guessed = std::move(guessed);
+        const Key k = plain_cell(a);
+        if (const auto* vals = sure.aimed.get(k)) all.aimed.insert(k, *vals);
+        else all.aimed.erase(k);
+        not_counted.emplace(a, std::move(who->second));
+    }
+    passed_by = std::move(all.passed_by);
+    aimed = std::move(all.aimed);
+    return std::move(all.bytes);
+}
+
+/// What is found out about code in RAM decides which stores there are, and those what the
+/// code is. If a byte keeps changing, it counts as not certain after a while, whatever is stored
+/// there. As nothing about it changes any more then, this ends.
+void Analyzer::settle_ram_code(std::map<uint16_t, RamByte>& code, const Volatile& aimed_before) {
+    std::set<uint16_t> all;
+    for (const auto& [a, _] : code) all.insert(a);
+    for (const auto& [a, _] : ram_code) all.insert(a);
+    for (const uint16_t a : all) {
+        const auto now = code.find(a), before = ram_code.find(a);
+        if (before != ram_code.end() && before->second.restless) {
+            code[a] = before->second;
+            continue;
+        }
+        const auto* aimed_then = aimed_before.get(plain_cell(a));
+        const auto* aimed_now = aimed.get(plain_cell(a));
+        // The same for what is only a guess. That stops on its own, and takes nothing with it.
+        if (now != code.end() && before != ram_code.end() && now->second.guessed != before->second.guessed) {
+            uint8_t& changes = guessed_changes[a];
+            if (changes < MAX_CODE_CHANGES) changes++;
+            else now->second.guessed = before->second.guessed;
+        }
+        const auto but_guesses = [](RamByte x) {
+            x.guessed.clear();
+            return x;
+        };
+        const bool same = now != code.end() && before != ram_code.end() && but_guesses(now->second) == but_guesses(before->second) &&
+                          (aimed_then ? *aimed_then : std::vector<E>{}) == (aimed_now ? *aimed_now : std::vector<E>{});
+        // The first time is no change.
+        if (same || (before == ram_code.end() && !ram_code_changes.contains(a))) {
+            ram_code_changes.try_emplace(a, uint8_t{0});
+            continue;
+        }
+        if (++ram_code_changes[a] <= MAX_CODE_CHANGES) continue;
+        // More rounds would not make it certain. A few numbers can still be worth following.
+        RamByte& x = code[a];
+        if (before != ram_code.end()) {
+            const RamByte& old = before->second;
+            x.numbers.insert(x.numbers.end(), old.numbers.begin(), old.numbers.end());
+            sort_unique(x.numbers);
+            if (old.likely) x.likely = old.likely;
+        }
+        if (x.numbers.size() > MAX_VERSIONS) x.numbers.clear();
+        x.alone = x.numbers;
+        x.more = x.restless = true;
     }
 }
 
@@ -2981,10 +3711,25 @@ void Analyzer::run_passes(const std::function<void(const Analyzer&)>& progress) 
         changed |= find_tail_calls();
         changed |= rescan();
         changed |= watch_tasks();
+        const Volatile aimed_before = aimed;
         auto code = collect_ram_code();
-        settle_ram_code(code);
-        if (code != ram_code) {
-            ram_code = std::move(code);
+        settle_ram_code(code, aimed_before);
+        const auto what = [](const std::map<uint16_t, RamByte>& all, uint16_t a) {
+            const auto x = all.find(a);
+            return x == all.end() ? std::nullopt : std::optional(x->second);
+        };
+        const auto aimed_at = [&](const Volatile& all, uint16_t a) {
+            const auto known = code.find(a);
+            const bool settled = known == code.end() || !known->second.restless;
+            const auto* vals = settled ? all.get(plain_cell(a)) : nullptr;
+            return vals ? *vals : std::vector<E>{};
+        };
+        const bool matters = std::any_of(code_used.begin(), code_used.end(), [&](uint16_t a) {
+            return what(code, a) != what(ram_code, a) || aimed_at(aimed, a) != aimed_at(aimed_before, a);
+        });
+        ram_code = std::move(code);
+        if (matters) {
+            code_changed_at = ++walks;
             done_before.clear();
             for (const ScopeId s : live_scopes()) {
                 if (addr_of(sc[s].loc) >= 0x8000) rewalk(s);
@@ -2993,6 +3738,7 @@ void Analyzer::run_passes(const std::function<void(const Analyzer&)>& progress) 
         changed |= reject_bad_targets();
         rested = false;
         changed |= resolve_jumps();
+        changed |= find_unsure_returns();
         while (simplify()) {
             // One symbol less can make others unnecessary.
             changed = true;
@@ -3025,11 +3771,28 @@ void Analyzer::run_passes(const std::function<void(const Analyzer&)>& progress) 
     for (const auto& [x, _] : calls_off_ram()) stack_lost.push_back(sites[x].loc);
     std::sort(stack_lost.begin(), stack_lost.end());
     stack_lost.erase(std::unique(stack_lost.begin(), stack_lost.end()), stack_lost.end());
+    name_versions();
+}
+
+void Analyzer::name_versions() {
+    std::set<uint16_t> used;
+    for (const ScopeId s : live_scopes()) {
+        used.insert(version_of(sc[s].loc));
+        for (const JumpId id : sc[s].jumps) {
+            if (jumps[id].kind != JumpKind::Code) continue;
+            for (const auto& [to, _] : jumps[id].targets) used.insert(version_of(to));
+        }
+    }
+    used.erase(uint16_t{0});
+    uint16_t name = 0;
+    for (const uint16_t v : used) versions[v].name = ++name;
 }
 
 /// Results of executing code outright may be out of date.
 void Analyzer::forget_runs() {
-    for (Site& s : sites) s.run.reset();
+    for (Site& s : sites) {
+        if (s.run) s.run->outdated = true;
+    }
     ran_past.clear();
     done_before.clear();
 }
@@ -3171,6 +3934,43 @@ bool Analyzer::add_interrupts() {
             }
         });
     }
+    // If it is not known where a handler returns to, it can still have come back to what it
+    // interrupted. Then everything that it stores on any way counts.
+    uint8_t open = 0;
+    for (const Func& x : f) {
+        if (x.kind.tag != Kind::Interrupt || x.summary) continue;
+        const bool ends = std::any_of(x.scopes.begin(), x.scopes.end(), [&](ScopeId s) {
+            const End::Tag end = sc[s].end.tag;
+            return sc[s].entry && !sc[s].dead && (end == End::Unbalanced || end == End::Unresolved);
+        });
+        if (ends) open |= static_cast<uint8_t>(1u << x.kind.n);
+    }
+    const auto run_by = open != 0 ? run_by_handlers() : FxMap<ScopeId, uint8_t>{};
+    for (const auto& [s, all] : run_by) {
+        const uint8_t who = all & open;
+        if (who == 0) continue;
+        const auto writes = [&](Key k) {
+            fresh_handlers.writers[leads.banks.any(k)] |= who;
+            for (size_t n = 0; n < fresh_handlers.cells.size(); n++) {
+                if ((who >> n & 1) != 0) fresh_handlers.cells[n].insert(leads.banks.any(k), {1, 0});
+            }
+        };
+        for (const auto& [k, e] : sc[s].writes) {
+            if (!is_mem(k)) continue;
+            writes(k);
+            now[k].push_back(ar.eval(e));
+        }
+        for (const auto& [addr, _] : sc[s].wild_values) {
+            const PMap* cells = leads.of(addr);
+            if (!cells) continue;
+            cells->each([&](Key k, int size, Content) {
+                for (Key n = 0; n < Key{1} << size; n++) {
+                    writes(k + n);
+                    if (const auto* more = loose.get(k + n)) now[k + n].insert(now[k + n].end(), more->begin(), more->end());
+                }
+            });
+        }
+    }
     for (auto& [k, vals] : now) vol.insert(k, std::move(vals));
     return use_handlers(std::move(fresh_handlers)) || changed;
 }
@@ -3237,6 +4037,28 @@ bool Analyzer::use_handlers(Handlers now) {
     return true;
 }
 
+/// Whether `e` can be in a cell, if that is code in RAM of which only numbers are known. Anything
+/// else is from code that is only a guess, and left out (`not_counted`).
+bool Analyzer::counts_in(Key k, E e) const {
+    return !only_numbers(k) || handed_numbers(e) || content_of(ar.node(ar.eval(e)));
+}
+
+/// What stores through pointers leave in a cell. If all that is ever stored in a byte of code is
+/// known as numbers, these are the ones that such stores can put there.
+std::vector<E> Analyzer::by_pointer_in(Key k) const {
+    const auto* vals = stored_by_pointer(k).get(k);
+    if (!vals || !only_numbers(k)) return vals ? *vals : std::vector<E>{};
+    std::vector<E> out;
+    for (const E e : *vals) {
+        const auto handed = handed_numbers(e);
+        const RamByte& known = *stored_in(static_cast<uint16_t>(k));
+        for (const uint8_t v : handed ? *handed : known.numbers) {
+            if (!contains(known.guessed, v)) out.push_back(ar.k(v));
+        }
+    }
+    return out;
+}
+
 std::vector<E> Analyzer::also_stored(Key k, uint32_t when) const {
     std::vector<E> out;
     const auto add = [&](const Volatile& from, Key x) {
@@ -3249,7 +4071,8 @@ std::vector<E> Analyzer::also_stored(Key k, uint32_t when) const {
     // Interrupts are not always a reason.
     for (const Key x : all) {
         if (!ar.only_pointers(when)) add(vol, x);
-        add(loose, x);
+        const auto more = by_pointer_in(x);
+        out.insert(out.end(), more.begin(), more.end());
         // Other code can have run since, and not only through a pointer.
         add(in_tasks, x);
     }
@@ -3291,9 +4114,56 @@ bool Analyzer::find_wram_bank() {
     return true;
 }
 
+/// Whether control only comes back from the call at `at`, one of `calls`, if instructions in RAM
+/// are what they are taken to be.
+bool Analyzer::returns_unsurely(const std::vector<SiteId>& calls, Loc at) const {
+    if (unsure_returns.empty()) return false;
+    const auto site = std::find_if(calls.begin(), calls.end(), [&](SiteId x) { return sites[x].loc == at; });
+    if (site == calls.end()) return false;
+    const Site& x = sites[*site];
+    // It was executed, with code that is certain.
+    if (x.run && x.run->result) return false;
+    return !x.callees.empty() && std::all_of(x.callees.begin(), x.callees.end(), [&](FuncId g) { return unsure_returns.contains(g); });
+}
+
+/// Find the routines that only return that way. Returns whether that changes anything.
+bool Analyzer::find_unsure_returns() {
+    FxSet<FuncId> now;
+    for (FuncId id = 0; id < f.size(); id++) {
+        const Func& x = f[id];
+        if (x.retired || x.kind.tag != Kind::Routine) continue;
+        bool sure = false, doubtful = false;
+        FxSet<ScopeId> seen;
+        std::vector<ScopeId> todo{x.first()};
+        while (!todo.empty() && !sure) {
+            const ScopeId s = todo.back();
+            todo.pop_back();
+            if (sc[s].loc == EXIT) sure = true;
+            if (sc[s].unsure) doubtful = true;
+            if (sure || !sc[s].entry || sc[s].unsure || !seen.insert(s)) continue;
+            for (const Edge& e : sc[s].succ) {
+                if (e.kind == EdgeKind::AfterCall && returns_unsurely(sc[s].sites, e.from)) doubtful = true;
+                else if (!e.dead) todo.push_back(e.to);
+            }
+        }
+        // What keeps changing stays a guess, so that this ends.
+        const uint8_t* changes = unsure_changes.get(id);
+        if ((!sure && doubtful) || (changes && *changes >= 6)) now.insert(id);
+    }
+    bool changed = false;
+    for (FuncId id = 0; id < f.size(); id++) {
+        if (now.contains(id) == unsure_returns.contains(id)) continue;
+        unsure_changes[id]++;
+        for (const SiteId x : f[id].callers) rewalk(sites[x].scope);
+        changed = changed || !f[id].callers.empty();
+    }
+    unsure_returns = std::move(now);
+    return changed;
+}
+
 /// Follow the program from its entry points without taking guesses.
 void Analyzer::find_certain() {
-    FxSet<ScopeId> seen;
+    FxSet<ScopeId> seen, ways;
     std::vector<ScopeId> todo;
     for (const Func& x : f) {
         if (x.kind.tag != Kind::Routine && !x.guess) todo.push_back(x.first());
@@ -3302,9 +4172,12 @@ void Analyzer::find_certain() {
         const ScopeId s = todo.back();
         todo.pop_back();
         const Scope& x = sc[s];
-        if (!x.entry || x.loc == EXIT || !seen.insert(s)) continue;
+        if (!x.entry || x.loc == EXIT) continue;
+        ways.insert(s);
+        if (x.unsure || !seen.insert(s)) continue;
         for (const Edge& e : x.succ) {
-            if (!e.dead && !guessed(s, e.from, sc[e.to].loc)) todo.push_back(e.to);
+            const bool back = e.kind == EdgeKind::AfterCall && returns_unsurely(x.sites, e.from);
+            if (!e.dead && !back && !guessed(s, e.from, sc[e.to].loc)) todo.push_back(e.to);
         }
         for (const SiteId site : x.sites) {
             for (const FuncId g : sites[site].callees) {
@@ -3313,6 +4186,7 @@ void Analyzer::find_certain() {
         }
     }
     certain = std::move(seen);
+    certain_ways = std::move(ways);
 }
 
 /// Conditions that contradict each other only say something about the code behind them if
@@ -3323,7 +4197,8 @@ void Analyzer::find_never_run() {
     std::vector<ScopeId> todo;
     const auto follow = [&](ScopeId s, bool only_guesses) {
         for (const Edge& e : sc[s].succ) {
-            if (!only_guesses || guessed(s, e.from, sc[e.to].loc)) todo.push_back(e.to);
+            const bool back = e.kind == EdgeKind::AfterCall && returns_unsurely(sc[s].sites, e.from);
+            if (!only_guesses || back || guessed(s, e.from, sc[e.to].loc)) todo.push_back(e.to);
         }
         for (const SiteId site : sc[s].sites) {
             for (const FuncId g : sites[site].callees) {
@@ -3335,7 +4210,11 @@ void Analyzer::find_never_run() {
         if (x.guess) todo.push_back(x.first());
     }
     const auto live = live_scopes();
-    for (const ScopeId s : live) follow(s, true);
+    for (const ScopeId s : live) {
+        // An instruction in RAM that is not certain is a guess as well.
+        if (sc[s].unsure) todo.push_back(s);
+        follow(s, true);
+    }
     while (!todo.empty()) {
         const ScopeId s = todo.back();
         todo.pop_back();
@@ -3463,12 +4342,16 @@ FxMap<ScopeId, uint32_t> Analyzer::doubts() const {
         const Scope& x = sc[s];
         if (!x.entry || x.loc == EXIT || out.contains(s)) continue;
         out.insert(s, n);
-        const auto follow = [&](Loc from, ScopeId to, Loc at) {
+        const auto follow = [&](Loc from, ScopeId to, Loc at, bool back = false) {
             const Proof p = proof_of(s, from, at);
-            const uint32_t next = n + (p == Proof::Guess ? GUESS : p == Proof::Likely && n % GUESS + 1 < GUESS ? 1 : 0);
+            // Code that something may have changed is one guess, not one for each instruction.
+            const bool guess = p == Proof::Guess || ((sc[to].unsure || back) && !x.unsure);
+            const uint32_t next = n + (guess ? GUESS : p == Proof::Likely && n % GUESS + 1 < GUESS ? 1 : 0);
             if (!out.contains(to)) todo[next].push_back(to);
         };
-        for (const Edge& e : x.succ) follow(e.from, e.to, sc[e.to].loc);
+        for (const Edge& e : x.succ) {
+            follow(e.from, e.to, sc[e.to].loc, e.kind == EdgeKind::AfterCall && returns_unsurely(x.sites, e.from));
+        }
         for (const SiteId site : x.sites) {
             for (const FuncId g : sites[site].callees) follow(sites[site].loc, f[g].first(), f[g].entry);
         }
@@ -3526,11 +4409,15 @@ bool Analyzer::reject_bad_targets() {
     const auto live = live_scopes();
     doubt = doubts();
     start_doubt.clear();
+    start_end.clear();
     for (const ScopeId s : live) {
         const uint32_t* mine = doubt.get(s);
         if (!mine || sc[s].dead || addr_of(sc[s].loc) >= 0x8000) continue;
         uint32_t& best = start_doubt.get_or(sc[s].loc, [&] { return *mine; });
         best = std::min(best, *mine);
+        const auto& code = sc[s].instrs;
+        Loc& end = start_end.get_or(sc[s].loc, [&] { return sc[s].loc; });
+        if (!code.empty()) end = std::max(end, code.back().loc + code.back().len);
     }
     FxSet<ScopeId> bad;
     std::vector<ScopeId> todo;
@@ -3660,7 +4547,9 @@ Analyzer::Weighed Analyzer::by_doubt(std::optional<Loc> without) const {
             const Scope& x = sc[s];
             const auto follow = [&](Loc from, ScopeId to, Loc at) {
                 if (from == without) return;
-                const Proof p = proof_of(s, from, at);
+                // As in `doubts`. What comes after a call of code that is not certain has to wait
+                // for the end of it anyway.
+                const Proof p = sc[to].unsure && !x.unsure ? Proof::Guess : proof_of(s, from, at);
                 if (p == Proof::Likely && more > n && addr_of(at) < 0x8000) {
                     for (const JumpId id : x.jumps) {
                         if (jumps[id].loc == from && jumps[id].targets.contains(at)) todo[more].weigh.push_back({to, id, at});
@@ -3801,17 +4690,19 @@ std::vector<JumpId> Analyzer::live_jumps() const {
 /// The computed jump or call at an instruction of a scope, if it is one.
 const Jump* Analyzer::jump_at(ScopeId s, Loc at) const {
     for (const JumpId id : sc[s].jumps) {
-        if (jumps[id].loc == at) return &jumps[id];
+        if (jumps[id].loc == at && jumps[id].kind != JumpKind::Code) return &jumps[id];
     }
     return nullptr;
 }
 
 /// How certain it is that the instruction at `from` leads to `to`.
 Proof Analyzer::proof_of(ScopeId s, Loc from, Loc to) const {
-    const Jump* j = jump_at(s, from);
-    if (!j) return Proof::Proven;
-    const auto t = j->targets.find(to);
-    return t == j->targets.end() ? Proof::Proven : t->second;
+    for (const JumpId id : sc[s].jumps) {
+        if (jumps[id].loc != from) continue;
+        const auto t = jumps[id].targets.find(to);
+        if (t != jumps[id].targets.end()) return t->second;
+    }
+    return Proof::Proven;
 }
 
 /// The doubt about code that starts somewhere from `from` to `to`, if it can be
@@ -3825,6 +4716,18 @@ std::optional<uint32_t> Analyzer::code_starts(Loc from, Loc to, JumpId seen_by) 
         if (known && *known <= *mine && (!best || *known < *best)) best = *known;
     }
     return best;
+}
+
+/// Whether code that is no guess starts somewhere from `from` on and is over before `at`. If it
+/// went on there, it would be what ends a table.
+bool Analyzer::routine_before(Loc from, Loc at, JumpId seen_by) const {
+    const auto code = code_starts(from, at - 1, seen_by);
+    if (!code || *code >= GUESS || code_starts(at, at + 1, seen_by)) return false;
+    for (Loc x = from; x < at; x++) {
+        const Loc* end = start_end.get(x);
+        if (end && *end > at) return false;
+    }
+    return true;
 }
 
 /// Whether code starts somewhere from `from` to `to` that is there without any target of this
@@ -4092,6 +4995,8 @@ bool Analyzer::review_targets() {
     bool changed = false;
     for (const JumpId id : live_jumps()) {
         Jump& j = jumps[id];
+        // For an instruction in RAM every search does that, and what keeps changing is a guess.
+        if (j.kind == JumpKind::Code) continue;
         for (auto t = j.targets.begin(); t != j.targets.end();) {
             const auto [to, listed] = *t;
             if (listed == Proof::Witnessed) {
@@ -4317,6 +5222,10 @@ void Analyzer::keep_stored_together(JumpId id, Solved& solved) const {
     const Jump& j = jumps[id];
     const uint16_t at = addr_of(j.loc);
     if (j.kind != JumpKind::Vector || at < 0x8000 || at > 0xFFFC) return;
+    const auto& instrs = sc[j.scope].instrs;
+    const auto here = std::find_if(instrs.begin(), instrs.end(), [&](const Instr& i) { return i.loc == j.loc; });
+    if (here == instrs.end() || here->len != 3) return;
+    const uint8_t code = here->op;
     std::array<Key, 3> cells;
     for (uint16_t n = 0; n < 3; n++) cells[n] = plain_cell(static_cast<uint16_t>(at + n));
     for (size_t n = 1; n < 3; n++) {
@@ -4327,11 +5236,13 @@ void Analyzer::keep_stored_together(JumpId id, Solved& solved) const {
     std::array<std::set<uint16_t>, 2> all, alone;
     bool half_guessed = false;
     using Stored = std::array<std::optional<E>, 3>;
-    // Returns false if one of the halves can be anything.
-    const auto note = [&](const Stored& stored, bool guess) {
+    // Returns false if one of the halves can be anything. `later` is the instruction that is
+    // stored there next, if it is.
+    const auto note = [&](const Stored& stored, bool guess, std::optional<E> later) {
         if (!stored[1] && !stored[2]) return true;
         const auto op = stored[0] ? ar.number(*stored[0]) : std::nullopt;
-        if (op && *op != 0xC3) return true;
+        const auto then = later ? ar.number(*later) : std::nullopt;
+        if (op && *op != code && (!later || (then && *then != code))) return true;
         std::array<std::optional<uint16_t>, 2> half;
         for (size_t n = 0; n < 2; n++) {
             if (!stored[n + 1]) continue;
@@ -4339,9 +5250,9 @@ void Analyzer::keep_stored_together(JumpId id, Solved& solved) const {
             // Restoring what was there before adds nothing.
             const Node x = ar.node(ar.eval(*stored[n + 1]));
             const bool restored = x.op == Op::In && x.b == cells[n + 1];
-            // Half an address from code that is only a guess is no reason to doubt
-            // the ones that the rest of the program stores. It is only mentioned.
-            if (guess && !stored[2 - n] && !restored) {
+            // Half an address from code that is only a guess, or one that is not known, is no
+            // reason to doubt the ones that the rest of the program stores. It is only mentioned.
+            if (guess && !restored && (!stored[2 - n] || !half[n])) {
                 half_guessed = true;
                 return true;
             }
@@ -4355,20 +5266,19 @@ void Analyzer::keep_stored_together(JumpId id, Solved& solved) const {
     };
     for (const ScopeId s : live_scopes()) {
         Stored stored;
-        const uint32_t* unsure = doubt.get(s);
-        const bool guess = unsure && *unsure >= GUESS;
+        const bool guess = !real.contains(s);
         for (const auto& [k, e] : sc[s].writes) {
             for (size_t n = 0; n < 3; n++) {
                 if (k != cells[n]) continue;
                 // The next version begins where something is stored again.
                 if (stored[n]) {
-                    if (!note(stored, guess)) return;
+                    if (!note(stored, guess, n == 0 ? std::optional(e) : std::nullopt)) return;
                     stored = {};
                 }
                 stored[n] = e;
             }
         }
-        if (!note(stored, guess)) return;
+        if (!note(stored, guess, std::nullopt)) return;
     }
     if (whole.empty()) return;
     for (const uint16_t lo : alone[0]) {
@@ -4379,6 +5289,64 @@ void Analyzer::keep_stored_together(JumpId id, Solved& solved) const {
     }
     std::erase_if(solved.rows, [&](const auto& row) { return !whole.contains(row.first[0]); });
     solved.half_guessed = half_guessed;
+}
+
+/// Whether only guessed code stores the address `to` in the jump `j` in RAM, or half of it.
+bool Analyzer::only_guessed(const Jump& j, Loc to) const {
+    const uint16_t at = addr_of(j.loc);
+    if (j.kind != JumpKind::Vector || at < 0x8000 || at > 0xFFFC) return false;
+    const auto& instrs = sc[j.scope].instrs;
+    const auto here = std::find_if(instrs.begin(), instrs.end(), [&](const Instr& i) { return i.loc == j.loc; });
+    if (here == instrs.end() || here->len != 3) return false;
+    const auto by_guess = [&](uint16_t a, unsigned v) {
+        const RamByte* known = stored_in(a);
+        return known && contains(known->guessed, static_cast<uint8_t>(v));
+    };
+    return by_guess(static_cast<uint16_t>(at + 1), addr_of(to) & 0xFF) || by_guess(static_cast<uint16_t>(at + 2), addr_of(to) >> 8);
+}
+
+/// Where the jump `j` in RAM leads if it is up to certain code, and that has put only one address
+/// there. This holds whatever a guess adds, and even if the search does not get to its end.
+std::optional<Loc> Analyzer::put_there(const Jump& j) {
+    const uint16_t at = addr_of(j.loc);
+    if (j.kind != JumpKind::Vector || at < 0x8000 || at > 0xFFFC) return std::nullopt;
+    const auto& instrs = sc[j.scope].instrs;
+    const auto here = std::find_if(instrs.begin(), instrs.end(), [&](const Instr& i) { return i.loc == j.loc; });
+    if (here == instrs.end() || here->len != 3) return std::nullopt;
+    unsigned to = 0;
+    bool guessed = false;
+    for (const uint16_t n : {uint16_t{1}, uint16_t{2}}) {
+        const RamByte* known = stored_in(static_cast<uint16_t>(at + n));
+        if (!known || known->more || known->zero || known->cleared || known->numbers.size() != 1) return std::nullopt;
+        to |= known->numbers[0] << 8 * (n - 1);
+        guessed = guessed || !known->guessed.empty();
+    }
+    // Otherwise the instruction itself is certain.
+    if (!guessed) return std::nullopt;
+    const uint16_t addr = static_cast<uint16_t>(to);
+    const auto regs = ar.as_const(ar.eval(j.bank));
+    if (in_switchable(addr) && !regs) return std::nullopt;
+    const Loc t = loc(in_switchable(addr) ? rom->effective_bank(*regs) : uint16_t{0}, addr);
+    return plausible(t) ? std::optional(t) : std::nullopt;
+}
+
+/// The conditions that say which version of the code in RAM this is, as one.
+std::optional<E> Analyzer::given_version(const Conds& conds) {
+    std::optional<E> all;
+    for (const auto& [c, want] : conds) {
+        const auto needs = ar.symbols(c);
+        const bool version = want && !needs.empty() && std::all_of(needs.begin(), needs.end(), [&](E s) {
+            const Key k = ar.node(s).b;
+            const auto starts = [&](uint16_t at, uint16_t op) {
+                const auto x = version_ids.lower_bound({at, op});
+                return x != version_ids.end() && x->first.first == at;
+            };
+            const uint16_t at = static_cast<uint16_t>(k);
+            return ar.node(s).op != Op::Hw && is_mem(k) && (starts(at, 0) || starts(static_cast<uint16_t>(at - 1), 0xCB00));
+        });
+        if (version) all = all ? ar.bin(Op::And, *all, c) : c;
+    }
+    return all;
 }
 
 bool Analyzer::resolve_jumps() {
@@ -4399,13 +5367,19 @@ bool Analyzer::resolve_jumps() {
         // A small helper that jumps where its caller says is clearer when walked
         // separately for each caller.
         const JumpKind kind = jumps[id].kind;
-        const bool steered = kind != JumpKind::Ret && kind != JumpKind::Vector && sc[scope].ctx == 0;
+        const bool steered = kind != JumpKind::Ret && sc[scope].ctx == 0;
+        // The caller of code in RAM often has just put it there, or a part of it.
+        const bool in_ram = kind == JumpKind::Vector || kind == JumpKind::Code;
         if (steered && certain.contains(scope) && f[func].kind.tag == Kind::Routine && !f[func].inlined &&
             f[func].owner.size() <= 64) {
             const auto syms = ar.symbols(fixed ? bank : dest);
+            const uint16_t at = addr_of(jumps[id].loc);
             const bool asks_caller = std::any_of(syms.begin(), syms.end(), [&](E s) {
-                const Node n = ar.node(s);
-                return n.op == Op::In && n.a == func && n.b < NREG;
+                Node n = ar.node(s);
+                if (!in_ram) return n.op == Op::In && n.a == func && n.b < NREG;
+                if (n.op == Op::Vol) n = ar.node(n.a);
+                return n.op == Op::In && n.a == func && is_mem(n.b) && static_cast<uint16_t>(n.b - at) < 3 &&
+                       f[func].callers.size() > 1;
             });
             if (asks_caller) {
                 set_inline(func, jumps[id].loc);
@@ -4415,7 +5389,7 @@ bool Analyzer::resolve_jumps() {
         }
         auto cached = std::exchange(jumps[id].solved, nullptr);
         const bool same = cached && cached->dest == dest && cached->bank == bank && cached->conds == jumps[id].conds;
-        const bool outdated = !same || !still_valid(*cached, all);
+        const bool outdated = !same || !still_valid(*cached, all) || (in_ram && cached->at < code_changed_at);
         // What takes long and keeps giving the same answer can wait. Before the
         // analysis ends, nothing is left out.
         const bool rest = same && outdated && jumps[id].hard && !no_rest && passes < jumps[id].rest_until;
@@ -4429,7 +5403,18 @@ bool Analyzer::resolve_jumps() {
                 // `follow_pointers`.
                 result.truncated = true;
             } else {
+                if (in_ram) {
+                    const uint16_t at = static_cast<uint16_t>(addr_of(jumps[id].loc) + jumps[id].second);
+                    const uint16_t start = versions[version_of(jumps[id].loc)].at;
+                    about_code = {start != 0 && start < at ? start : at, static_cast<uint16_t>(at + 2)};
+                    const RamByte* known = stored_in(at);
+                    numbers_will_do = kind == JumpKind::Code && known && !known->numbers.empty();
+                }
+                assumption = in_ram ? given_version(jumps[id].conds) : std::nullopt;
                 result = solve_target(dest, bank, jumps[id].conds, all, jumps[id].hard, func);
+                assumption.reset();
+                about_code.reset();
+                numbers_will_do = false;
             }
             keep_stored_together(id, result);
             jumps[id].hard = jumps[id].hard || result.truncated;
@@ -4438,6 +5423,9 @@ bool Analyzer::resolve_jumps() {
         }
         const bool by_sets = cached->result.truncated && jumps[id].by_sets;
         Found found = find_targets(id, by_sets ? *jumps[id].by_sets : cached->result);
+        for (auto& [to, proof] : found.targets) {
+            if (only_guessed(jumps[id], to)) proof = Proof::Guess;
+        }
         Jump& j = jumps[id];
         j.solved = std::move(cached);
         j.latest.clear();
@@ -4454,7 +5442,11 @@ bool Analyzer::resolve_jumps() {
         const bool was_solved = outdated && !rest;
         // Later passes know more table boundaries, so guesses can be withdrawn;
         // stop doing so if that does not converge.
-        if (found.complete) j.keep_only(found.targets);
+        if (j.kind == JumpKind::Code && is_changing_data(addr_of(j.loc))) {
+            std::erase_if(j.targets, [&](const auto& t) { return !found.targets.contains(t.first); });
+        } else if (found.complete) {
+            j.keep_only(found.targets);
+        }
         for (const auto& [to, proof] : found.targets) {
             const Proof mark = j.keeps_changing(to) ? std::max(proof, Jump::UNCONFIRMED) : proof;
             if (mark != Proof::Guess || opt.guess) j.targets.insert_or_assign(to, mark);
@@ -4462,7 +5454,26 @@ bool Analyzer::resolve_jumps() {
         }
         add_witnessed(j);
         say_withheld(j);
-        const bool fresh = !same_keys(old, j.targets);
+        if (j.kind == JumpKind::Code && !old.empty() && !j.targets.empty()) {
+            // It can turn out to be certain and then not any more, but not forever.
+            const auto sure = [](const Targets& all) {
+                return std::none_of(all.begin(), all.end(), [](const auto& t) { return t.second == Proof::Guess; });
+            };
+            if (j.revised < Jump::MAX_REVISED && sure(old) != sure(j.targets)) j.revised++;
+            if (j.revised >= Jump::MAX_REVISED) {
+                for (auto& [_, proof] : j.targets) proof = Proof::Guess;
+                if (!opt.guess) j.targets.clear();
+                j.complete = false;
+                if (!j.problem) j.problem = "it kept changing";
+            }
+        }
+        // Code that is certain is walked in one piece, and code that is not begins a scope.
+        const bool fresh = j.kind == JumpKind::Code ? old != j.targets : !same_keys(old, j.targets);
+        if (fresh && j.kind == JumpKind::Code) {
+            for (const Edge& e : sc[scope].succ) {
+                if (e.from == j.loc) rewalk(e.to);
+            }
+        }
         if (fresh) {
             changed = true;
             rewalk(scope);

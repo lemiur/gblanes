@@ -124,9 +124,10 @@ repeat, `_long@`).
 3. `find_certain`, `add_interrupts`, `find_wram_bank`, `find_certain` again,
    `inline_stack_tricks`, `follow_stacks_off_ram`, `find_routine_at_38`, `find_tail_calls`,
    `rescan`, `watch_tasks`.
-4. `collect_ram_code` and `settle_ram_code`: which bytes in RAM are code.
+4. `collect_ram_code` and `settle_ram_code`: which bytes are stored where code in RAM could be.
 5. `reject_bad_targets` takes out targets that lead into nonsense.
-6. `resolve_jumps` works out the computed jumps.
+6. `resolve_jumps` works out the computed jumps, and which instructions can be in RAM
+   (`JumpKind::Code`). `find_unsure_returns` says where that leaves the callers.
 7. `simplify` turns symbols that only stand for one value back into it, followed by `settle`,
    until there are none left.
 8. Only if nothing has changed so far: `resolve_jumps` for the jumps that were left to rest, then
@@ -230,6 +231,8 @@ Functions that look at the structure of a tree expect an evaluated one, so call 
 | wrong or estimated address | `find_pointers`, `Values::reach`, `around_loop`, `through_loop` |
 | unknown addresses in a large game | `MAX_WORK` and `MANY_SETS` in `values.cpp`. The summary says if one was reached |
 | a list is called complete and is not | the end of `find_targets`, `keep_stored_together`; for an address in two cells `words`, `find_mixed` and `both_halves` |
+| code in RAM is missing or `not certain` | `collect_ram_code`: is `more` set, and by which store? Then `opcode`, `find_versions` |
+| `code that is only a guess stores something else here`, or it should say so | `find_real`: how is that code reached? Then `stored_code`, `not_counted` |
 | `never` or `never runs`, but it happens | `under`, `Arena::possible`; is it the same reading, copy or round? Is a way there missing? |
 
 ## Build and test

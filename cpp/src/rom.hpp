@@ -23,9 +23,15 @@ constexpr uint16_t addr_of(Loc l) { return static_cast<uint16_t>(l); }
 constexpr uint16_t bank_of(Loc l) { return static_cast<uint16_t>(l >> 16); }
 constexpr bool is_banked(Loc l) { return in_switchable(addr_of(l)); }
 
+/// Code in RAM can be a different one every time. Then the place of the bank has a number for
+/// what is there: see `Analyzer::versions`. 0 means whatever is there.
+constexpr Loc in_version(uint16_t version, uint16_t addr) { return static_cast<Loc>(version) << 16 | addr; }
+constexpr uint16_t version_of(Loc l) { return addr_of(l) >= 0x8000 ? bank_of(l) : uint16_t{0}; }
+
 /// The location of `addr` as seen from code at `from`, when `mapped` is in the
 /// switchable area. Code there only ever sees its own bank.
 constexpr Loc beside(Loc from, uint16_t addr, std::optional<uint16_t> mapped = std::nullopt) {
+    if (addr >= 0x8000) return in_version(version_of(from), addr);
     return loc(is_banked(from) ? bank_of(from) : mapped.value_or(1), addr);
 }
 

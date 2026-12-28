@@ -1071,7 +1071,14 @@ void State::exec_plain(Env& env, const Instr& i) {
         case 0xFA: r[A] = load(env, ar.eval(imm)); return;
         case 0xE8: case 0xF8: {
             const auto sp = r[SP];
-            const auto res = offset(ar, sp, i.offset());
+            auto res = offset(ar, sp, i.offset());
+            if (env.operand) {
+                // The same for a distance that is not known: a signed byte.
+                const auto sign = ar.k(0x80), none = ar.k(0);
+                const auto flipped = ar.make(Op::Xor, ar.make(Op::Lo, imm), sign);
+                const auto wide = ar.make(Op::Concat, none, flipped);
+                res = offset(ar, ar.make(Op::Add16, sp, wide), 0xFF80);
+            }
             const auto low = ar.make(Op::Lo, sp);
             const auto zero = ar.k(0);
             const auto h = ar.make(Op::HalfAdd, low, imm, zero);

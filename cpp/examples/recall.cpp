@@ -602,6 +602,9 @@ void compare_values(const std::map<Loc, Hit>& hits, Analyzer& a) {
     }
 }
 
+/// A place in RAM, whichever version of the code is there.
+Loc plain(Loc l) { return addr_of(l) >= 0x8000 ? in_version(0, addr_of(l)) : l; }
+
 /// Compare the lists of targets with where jumps went. With `WITNESSES=file`, write that to
 /// a file for `gblanes --witnesses`.
 void compare_jumps(const std::map<Loc, Hit>& hits, Analyzer& a) {
@@ -613,8 +616,10 @@ void compare_jumps(const std::map<Loc, Hit>& hits, Analyzer& a) {
     std::set<ScopeId> listed;
     for (const JumpId id : a.live_jumps()) {
         const Jump& j = a.jumps[id];
+        if (j.kind == JumpKind::Code) continue;
         listed.insert(j.scope);
-        List& x = lists[j.loc];
+        // In RAM there can be several versions of the code.
+        List& x = lists[plain(j.loc)];
         for (const auto& [to, _] : j.targets) x.targets.insert(to);
         // A target in a bank that does not matter can be listed in another one.
         x.complete = x.complete && j.complete;
@@ -623,12 +628,12 @@ void compare_jumps(const std::map<Loc, Hit>& hits, Analyzer& a) {
     for (const ScopeId s : a.live_scopes()) {
         const Scope& scope = a.sc[s];
         if (listed.contains(s) || scope.instrs.empty()) continue;
-        const auto x = lists.find(scope.instrs.back().loc);
+        const auto x = lists.find(plain(scope.instrs.back().loc));
         if (x == lists.end()) continue;
         for (const Edge& e : scope.succ) {
             const Loc to = a.sc[e.to].loc;
             if (to == EXIT) x->second.complete = false;
-            else x->second.targets.insert(to);
+            else x->second.targets.insert(plain(to));
         }
     }
     std::ofstream file;

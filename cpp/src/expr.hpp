@@ -345,6 +345,8 @@ public:
     /// Start a computation most of whose trees will not be needed afterwards.
     void begin_trial();
     bool on_trial() const { return trial.has_value(); }
+    /// Whether `e` can be gone when that computation ends.
+    bool made_on_trial(E e) const { return trial && e >= *trial; }
     /// End it. Of the trees made since, only what `roots` consist of is kept.
     /// Returns their new numbers.
     FxMap<E, E> end_trial(const std::vector<E>& roots);

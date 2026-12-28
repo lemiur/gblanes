@@ -573,7 +573,8 @@ struct Listing {
         std::ifstream in(path);
         for (string addr, bytes, kind; in >> addr >> bytes >> kind;) {
             const auto line = lines.find(at(0, static_cast<uint32_t>(std::stoul(addr, nullptr, 16))));
-            if (line == lines.end()) continue;
+            // Of several versions of the code, only the first one is compared.
+            if (line == lines.end() || !line->second.bytes.empty()) continue;
             for (size_t i = 0; i < bytes.size(); i += 2) {
                 line->second.bytes.push_back(static_cast<uint8_t>(std::stoul(bytes.substr(i, 2), nullptr, 16)));
             }
