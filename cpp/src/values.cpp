@@ -354,8 +354,13 @@ std::optional<Values::Atom> Values::atom(E e) const {
     }
 }
 
-/// The word that two symbols are the halves of, if they are two cells with one number.
+/// What two symbols are the halves of, if that is one number: a word in RAM or a long value.
 std::optional<Values::Atom> Values::word_of(const Node& hi, const Node& lo) const {
+    // What became too long is still one number, not two halves.
+    if (hi.op == Op::Long && lo.op == Op::Long) {
+        const Node high = ar.node(hi.c), low = ar.node(lo.c);
+        if (high.op == Op::Hi && low.op == Op::Lo && high.a == low.a) return Atom{Atom::Tree, high.a};
+    }
     if (!is_cell(hi) || !is_cell(lo)) return std::nullopt;
     const bool up = hi.b == lo.b + 1, down = lo.b == hi.b + 1;
     const Node& first = up ? lo : hi;
@@ -1644,7 +1649,7 @@ const std::vector<Values::Index>& Values::tables_of(E e) {
 /// but not for reads.
 std::optional<Set> Values::each_value(Atom user, E e) {
     const size_t weight = ar.weight(e);
-    if (weight > MAX_PIECE || ar.bits(e) <= 8 || atom(e)) return std::nullopt;
+    if (ar.bits(e) <= 8 || atom(e)) return std::nullopt;
     const auto unknowns = atoms(std::span(&e, 1));
     if (unknowns.empty() || unknowns.size() > 3) return std::nullopt;
     std::vector<Set> choices;
@@ -1656,6 +1661,9 @@ std::optional<Set> Values::each_value(Atom user, E e) {
         estimated = estimated || choices.back()->estimated;
     }
     if (product > MAX_REACHES) return std::nullopt;
+    // A larger tree takes no longer than elsewhere if it depends on little. Its halves often do
+    // on the same byte, and each alone would make addresses that do not exist.
+    if (weight > MAX_PIECE && times(product, weight) > MAX_PRODUCT * MAX_NODES) return std::nullopt;
     std::vector<std::vector<uint16_t>> values;
     for (const Set& s : choices) values.push_back(s->list());
     std::vector<uint16_t> results;

@@ -118,7 +118,8 @@ Decisions worth knowing:
   passed by if another round would leave the same behind, and otherwise treated like
   any loop whose number of rounds is not known.
 - What an unresolved jump leads to is missing. If a routine contains one, it can also return
-  in a way that was not found. The listing says so above it (`open_at` in the JSON), and what a
+  in a way that was not found. A jump table without a known limit for its index counts as solved here
+  if all its slots hold code. The listing says so above it (`open_at` in the JSON), and what a
   call of it leaves in the registers and in the cells that it is known to change is not certain:
   it is written as `A_after@00:0165`. Other cells that it changes in a way that was not found are
   not known. Apart from that, values, addresses, `always` and

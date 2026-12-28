@@ -1264,6 +1264,8 @@ Solved Analyzer::solve(const std::vector<E>& roots, const Conds& conds, const St
     half_changed = 0;
     // If all depends on one byte, this is how many different rows there can be.
     std::optional<size_t> most;
+    // What a condition is about. The ways of a search have most conditions in common.
+    FxMap<E, std::vector<E>> about;
     while (!todo.empty()) {
         // What these two find only counts if nothing is left open. That can only still change if
         // all depends on one byte.
@@ -1294,7 +1296,7 @@ Solved Analyzer::solve(const std::vector<E>& roots, const Conds& conds, const St
             if (const auto k = ar.as_const(e)) {
                 possible = possible && (*k == 1) == v;
             } else if (ar.weight(e) <= MAX_COND) {
-                const auto needs = ar.symbols(e);
+                const auto& needs = about.get_or(e, [&] { return ar.symbols(e); });
                 if (std::all_of(needs.begin(), needs.end(), [&](E s) { return contains(syms, s); })) {
                     kept.emplace_back(e, v);
                 }
@@ -2315,7 +2317,7 @@ Found Analyzer::find_versions(JumpId id, const Solved& s) {
         const auto likely = likely_byte(at);
         const auto to = likely && *likely != 0 ? version_with(*likely) : std::nullopt;
         if (to && opt.guess && is_certain_way(id)) out.emplace(*to, Proof::Guess);
-        return {std::move(out), true, false, false,
+        return {std::move(out), true, false, false, false,
                 std::format("more than {} different instructions could be around here, which looks like data", MAX_VERSIONS_AROUND)};
     }
     const RamByte* known = stored_in(at);
@@ -2412,7 +2414,7 @@ Found Analyzer::find_versions(JumpId id, const Solved& s) {
         note("code that is only a guess stores something else here");
         all = false;
     }
-    return {std::move(out), true, all, false, why.empty() ? std::nullopt : std::optional(std::move(why))};
+    return {std::move(out), true, all, false, false, why.empty() ? std::nullopt : std::optional(std::move(why))};
 }
 
 /// Where an indirect jump can go, and why that list may be incomplete.
@@ -2699,6 +2701,8 @@ Found Analyzer::find_targets(JumpId id, const Solved& s, std::optional<uint16_t>
     }
     unlimited = unlimited || read_on;
     bool cut = behind;
+    // A slot within the table that holds no code, not only one behind its end.
+    bool holes = false;
     std::optional<std::pair<Loc, Loc>> limit;  // first and last usable slot
     size_t entries = 0;
     const Targets without_table = out;
@@ -2722,7 +2726,7 @@ Found Analyzer::find_targets(JumpId id, const Solved& s, std::optional<uint16_t>
                 out.emplace(to, Proof::Proven);
                 code = true;
             } else {
-                cut = true;
+                cut = holes = true;
             }
         }
         entries += code;
@@ -2823,7 +2827,11 @@ Found Analyzer::find_targets(JumpId id, const Solved& s, std::optional<uint16_t>
     const bool all = !incomplete && !one_bank && bad == 0 && !cut && !unlimited && !dropped && !jumble && !baseless && !unsure && jump_row.empty() &&
                      !s.half_guessed && half_changed_by == 0 && !s.assumed;
     const bool fits = !incomplete && !one_bank && bad == 0 && !cut && !dropped && !jumble && !baseless && !unsure && !out.empty();
-    return {std::move(out), !incomplete && !one_bank, all, fits, why.empty() ? std::nullopt : std::optional(std::move(why))};
+    // Everything that a note above says speaks against it, except for the index.
+    const bool only_index = !incomplete && !one_bank && unlimited && !halves && !anywhere && !holes && bad == 0 && !dropped && !jumble &&
+                            !baseless && !unsure && !other_banks && jump_row.empty() && !s.half_guessed && half_changed_by == 0 &&
+                            !s.assumed && !out.empty();
+    return {std::move(out), !incomplete && !one_bank, all, fits, only_index, why.empty() ? std::nullopt : std::optional(std::move(why))};
 }
 
 }  // namespace gblanes

@@ -443,6 +443,9 @@ struct Found {
     bool all;
     /// The same, except that nothing may limit the index.
     bool fits;
+    /// Not all of them are, but only because nothing limits the index of a table. All slots that
+    /// it can get to hold code, up to the end of the table.
+    bool only_index;
     std::optional<std::string> problem;
 };
 
@@ -458,6 +461,8 @@ struct Jump {
     std::optional<std::string> problem;
     /// Every value the address can have was found, and all of them are targets.
     bool complete = false;
+    /// See `Found::only_index`.
+    bool only_index = false;
     /// How often targets were taken out because a later search did not find them, and how often
     /// that was this target.
     uint8_t revised = 0;
@@ -489,6 +494,13 @@ struct Jump {
     }
     bool is_outdated(const Targets::value_type& target) const {
         return target.second != Proof::Witnessed && !latest.contains(target.first);
+    }
+    /// Whether no way on is missing. A table that is taken to end where its slots stop to hold code
+    /// is taken as a whole: its targets count as code that needs no guess, too.
+    bool is_whole() const {
+        return complete || (only_index && withheld.empty() && std::all_of(targets.begin(), targets.end(), [&](const auto& t) {
+            return (t.second == Proof::Proven || t.second == Proof::Likely) && !is_outdated(t) && !keeps_changing(t.first);
+        }));
     }
     /// The values it was found to take, and what that was derived from.
     struct Cached {

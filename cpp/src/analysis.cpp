@@ -4605,7 +4605,7 @@ std::optional<Loc> Analyzer::open_end(ScopeId s, const std::map<FuncId, Loc>& op
     const Scope& x = sc[s];
     const Loc last = x.instrs.empty() ? x.loc : x.instrs.back().loc;
     for (const JumpId j : x.jumps) {
-        if (!jumps[j].complete && !ar.as_const(jumps[j].dest)) return jumps[j].loc;
+        if (!jumps[j].is_whole() && !ar.as_const(jumps[j].dest)) return jumps[j].loc;
     }
     switch (x.end.tag) {
         case End::Unresolved: case End::GaveUp: case End::NoCode: case End::Unbalanced: return last;
@@ -5631,6 +5631,7 @@ bool Analyzer::follow_pointers() {
         j.targets.insert(found.targets.begin(), found.targets.end());
         if (!solved.truncated || one_bank) j.problem = std::move(found.problem);
         j.complete = found.all;
+        j.only_index = found.only_index;
         add_witnessed(j);
         say_withheld(j);
         if (gone > 0 || j.targets.size() > n) {
@@ -6121,6 +6122,7 @@ bool Analyzer::resolve_jumps() {
         keep_out(j, found);
         j.problem = std::move(found.problem);
         j.complete = found.all;
+        j.only_index = found.only_index;
         const auto same_keys = [](const Targets& a, const Targets& b) {
             return std::equal(a.begin(), a.end(), b.begin(), b.end(),
                               [](const auto& x, const auto& y) { return x.first == y.first; });

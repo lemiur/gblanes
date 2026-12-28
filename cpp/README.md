@@ -398,7 +398,9 @@ about what its callers find afterwards. `find_open_ends` looks for these routine
 changes any more, and `doubt_results` makes `Vol` symbols of what a call of one leaves (`lostway`).
 A `ret` that seems to take a saved register from the stack counts as well, and so do a list of
 targets that is not complete, unknown code in RAM, and a call from which no way back was found
-although there may be one (`lostends`).
+although there may be one (`lostends`). A table is no such list if nothing but the index has no limit,
+and every slot that it can get to holds code, up to the end of the table (`Jump::is_whole`,
+`openindex`): it is taken as a whole, as its `Likely` targets are taken for code.
 The search for targets still tries what was found, but no list that rests on it is `complete`
 (`AFTER_CALL`), and an address made from it is an estimate. Before, a routine whose second way out
 was behind a `push bc; ret` that no search could solve returned without carry in all its callers. A
@@ -425,6 +427,13 @@ everything stored in it after all, and what is far up the stack of a routine tha
 call itself is unknown. Both are right, just less exact, and the summary says how many
 there are. It also says so if that was only in an earlier pass, because the targets that a
 jump got there stay, but are likely at most.
+
+The halves of a value that is too long to repeat (`H_long`, `L_long`) are one number as well
+(`Values::word_of`), and a long address that depends on little is computed for each value of
+that (`Values::each_value`). Taken apart, they make addresses that do not exist: a store to one
+of 16 slots seemed to reach the code in RAM that leads to it, so that this code was uncertain, the
+store with it, and then the code certain again, until the limit for bytes that keep changing
+(`longhalves`, `longknown`).
 
 Two cells that are stored together are also looked up as one word, so that the halves of
 two addresses are not mixed. A store that hits only one of them still counts:
