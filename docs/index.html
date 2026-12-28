@@ -64,22 +64,23 @@ footer{border-top:1px solid var(--line);color:var(--mute);font-size:15px;padding
 <h2>Where it stands</h2>
 <p>Games are played with random buttons in an emulator, and every instruction that runs is looked up in the listing. This is how much of that code the listing contains:</p>
 <div class="bars">
-<div><span>25 December, 3 pm</span><i style="--v:80.9%" data-v="80.9%"></i></div>
-<div><span>25 December, 4 pm</span><i style="--v:80.9%" data-v="80.9%"></i></div>
-<div><span>26 December, noon</span><i style="--v:87.5%" data-v="87.5%"></i></div>
+<div><span>25 December, 3 pm</span><i style="--v:84.8%" data-v="84.8%"></i></div>
+<div><span>25 December, 4 pm</span><i style="--v:84.8%" data-v="84.8%"></i></div>
+<div><span>26 December, noon</span><i style="--v:89.1%" data-v="89.1%"></i></div>
+<div><span>28 December</span><i style="--v:94.5%" data-v="94.5%"></i></div>
 </div>
-<p>All three versions were given the same 36 ROMs, part of a random sample of 120 from a set of 1,606. The rest of the sample is still running. Between the first two, five errors were corrected. That made claims more reliable, but found no additional code.</p>
+<p>All four versions were given the same 120 ROMs, a random sample from a set of 1,606. The numbers are for the 102 that each of them finished within the time limit of the test, which was 40 minutes at most. Between the first two, five errors were corrected. That made claims more reliable, but found hardly any additional code.</p>
 <div class="nums">
-<div><b>23 of 36</b>sample ROMs with every executed instruction found, up from 19</div>
-<div><b>4 of 36</b>with less than half of it found, down from 7</div>
-<div><b>13</b>errors found since 25 December in which a listing claimed something false. All are fixed, each with a test</div>
-<div><b>69</b>tests, which pass with two compilers and give identical listings</div>
+<div><b>76 of 102</b>sample ROMs with every executed instruction found, up from 59</div>
+<div><b>4 of 102</b>with less than half of it found, down from 8</div>
+<div><b>226</b>wrong register values in these ROMs, down from 1,664. Each is one register at one instruction that held something else than the listing says</div>
+<div><b>190</b>tests, which pass with two compilers</div>
 </div>
 </section></div>
 
 <section class="in" id="timeline">
 <h2>Timeline</h2>
-<p>Four days in December 2026. Two terms appear again and again. A <b>computed jump</b> goes to an address that the program works out while it runs, so the code alone does not show where. A <b>pointer</b> is such an address for loading or storing data.</p>
+<p>Six days in December 2026. Two terms appear again and again. A <b>computed jump</b> goes to an address that the program works out while it runs, so the code alone does not show where. A <b>pointer</b> is such an address for loading or storing data.</p>
 <ol class="tl">
 <li><div class="when"><b>23 December</b>night</div><div class="what">
 <h3>A first version in Rust</h3>
@@ -141,9 +142,19 @@ footer{border-top:1px solid var(--line);color:var(--mute);font-size:15px;padding
 <dl class="ch"><dt><i>Another Bible</i></dt><dd>2,711</dd><span>→</span><dd class="a">0</dd><dt><i>The Game of Harmony</i></dt><dd>834</dd><span>→</span><dd class="a">2</dd><dt><i>Aero Star</i></dt><dd>659</dd><span>→</span><dd class="a">0</dd><dt>All 36 sample ROMs</dt><dd>13,620</dd><span>→</span><dd class="a">8,924</dd></dl></div>
 </div></li>
 
-<li class="now"><div class="when"><b>26 December</b>midday</div><div class="what">
-<h3>Now: the final comparison is running</h3>
-<p>The current version is going through the 17 games and the 120 sample ROMs. After that, its listings are played in SameBoy again. The numbers on this page are the state at midday and will be updated.</p>
+<li><div class="when"><b>26–27 December</b>afternoon to evening</div><div class="what">
+<h3>What a listing calls certain has to be true</h3>
+<p>Every kind of claim was questioned once more, with small programs that try to make it false. Some lists of jump targets were called complete although a target was missing, for example where an interrupt can change one half of an address. Two pieces of hardware were described wrongly: the memory in some cartridges only keeps half of each byte, and the console’s work memory can be reached at a second address.</p>
+<div class="got"><p>All but one of these errors are fixed, each with a test. Still open: an address made of the halves of two others can be called proven. Where something cannot be known, the listing now says so more often.</p></div>
+</div></li>
+
+<li class="now"><div class="when"><b>27–28 December</b>night</div><div class="what">
+<h3>Returns, stacks and code in RAM</h3>
+<p>Many games use <code>ret</code> for more than coming back: to switch between tasks, to call a routine in another bank, or as a jump. If several paths share such a <code>ret</code>, gblanes now goes back to where they met and follows each of them. Code that a program copies to RAM and changes there is followed in up to 16 versions, and it is only called certain where nothing else can be stored.</p>
+<div class="got"><p>Executed instructions that are missing from the listing:</p>
+<dl class="ch"><dt><i>Monster Max</i></dt><dd>6,691</dd><span>→</span><dd class="a">259</dd><dt><i>DuckTales</i></dt><dd>2,337</dd><span>→</span><dd class="a">0</dd><dt><i>Tintin: Prisoners of the Sun</i></dt><dd>827</dd><span>→</span><dd class="a">237</dd><dt>All 102 sample ROMs</dt><dd>23,272</dd><span>→</span><dd class="a">11,743</dd></dl>
+<p style="margin-top:10px">Since noon on 26 December, wrong register values in these 102 ROMs went down from 911 to 226, and wrong addresses from 167 to 41.</p>
+<p style="margin-top:10px">The price is time. Half of the sample was done within 200 seconds, but 11 ROMs were not after 40 minutes. Four of these were run without a limit, and took between 49 and 111 minutes.</p></div>
 </div></li>
 </ol>
 </section>
@@ -151,9 +162,9 @@ footer{border-top:1px solid var(--line);color:var(--mute);font-size:15px;padding
 <div class="tint"><section class="in">
 <h2>What does not work yet</h2>
 <div class="lim">
-<div><h3>Games with their own script language</h3><p>Some games contain an interpreter for scripts. Where it jumps depends on data that gblanes does not understand as a program. In <i>Harvest Moon</i>, 554 of 3,116 executed instructions are missing. The version before missed 479.</p></div>
-<div><h3>Code that replaces other code in RAM</h3><p>gblanes keeps only one image of the code in RAM. A test ROM for the processor that loads one test after another to the same place is therefore described wrongly in part.</p></div>
-<div><h3>Growing listings</h3><p>The analysis of <i>Link’s Awakening</i> is about twice as large as the day before. Whether all of the additional code is real has not been established.</p></div>
+<div><h3>Games with their own script language</h3><p>Some games contain an interpreter for scripts. Where it jumps depends on data that gblanes does not understand as a program. In <i>Harvest Moon</i>, up to a fifth of the executed instructions are missing: 624 of 3,088 in one run.</p></div>
+<div><h3>Code that is unpacked</h3><p>If a program computes the code that it puts into RAM, for example by unpacking it, gblanes often does not know what is there. Everything behind it is missing then. In <i>The Legend of Prince Valiant</i> that is 1,201 of 5,907 executed instructions.</p></div>
+<div><h3>Growing listings</h3><p>The listings of the sample are about 15% larger than on 26 December. Whether all of the additional code is real has not been established.</p></div>
 <div><h3>Limits of the measurements</h3><p>Random buttons rarely get far into a game. Code that never ran in the emulator was not compared, so these numbers can disprove a listing, but not prove it.</p></div>
 </div>
 </section></div>
