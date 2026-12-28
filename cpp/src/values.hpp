@@ -177,6 +177,7 @@ private:
     Ranges changed_halves(Atom word);
     bool set(Atom x, const Set& s);
 
+    bool is_estimate(E e) const;
     bool are_halves(E hi, E lo) const;
     std::optional<Atom> atom(E e) const;
     std::optional<Atom> word_of(const Node& hi, const Node& lo) const;

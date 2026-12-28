@@ -4,6 +4,7 @@
 #include <format>
 #include <iterator>
 #include <string_view>
+#include <variant>
 
 namespace gblanes {
 
@@ -152,9 +153,15 @@ struct Joined {
             if (t.second == Proof::Witnessed || !j.keeps_changing(t.first)) steady.insert(t.first);
         }
     }
-    /// Why some targets of `j` may be missing or wrong.
-    std::optional<std::string> problem(const Jump& j) const {
-        std::string why = j.problem.value_or("");
+    /// A return that leads there for certain, without a jump that had to be solved.
+    void add(Loc to) {
+        targets.insert_or_assign(to, Proof::Proven);
+        up_to_date.insert(to);
+        steady.insert(to);
+    }
+    /// Why some targets may be missing or wrong, with what `j` says about it itself.
+    std::optional<std::string> problem(const Jump* j) const {
+        std::string why = j ? j->problem.value_or("") : "";
         const auto note = [&](size_t n, const std::string& what) {
             if (n > 0) why += std::format("{}{} {}", why.empty() ? "" : "; ", n, what);
         };
@@ -192,6 +199,15 @@ std::optional<std::pair<std::string, std::string>> split_only(const std::string&
     }
     if (!at) return std::nullopt;
     return std::pair(text.substr(0, *at), text.substr(*at + separator.size()));
+}
+
+/// Whether a word is what `push` saves: a pair of registers as they were when the routine was
+/// entered, or one with the flags.
+bool is_saved(const Arena& ar, E word) {
+    const Node n = ar.node(word);
+    if (n.op != Op::Concat) return false;
+    const Node hi = ar.node(n.a), lo = ar.node(n.b);
+    return lo.op == Op::PackF || (hi.op == Op::In && lo.op == Op::In && hi.b < NREG && lo.b == hi.b + 1);
 }
 
 /// Cut a text off after 120 characters.
@@ -287,6 +303,7 @@ std::string Analyzer::symbol_name(const Node& n, const std::string& key, FuncId 
             return key + "_after@" + show_loc(s.loc) + (s.step > 0 ? "#" + std::to_string(s.step + 1) : "");
         }
         case Op::Vol:
+            if (n.b < NREG && left_by_open_call(n)) return key + "_after@" + ar.show_when(n.c);
             if (n.b < NREG && switches_at(ar.at_of(n.c)).empty()) return key + "_irq@" + ar.show_when(n.c);
             return key + (ar.at_of(n.c) == SOMEWHERE ? "_now" : "_now@" + ar.show_when(n.c));
         case Op::Long: return key + "_long@" + show_loc(n.a);
@@ -548,6 +565,7 @@ Report::Report(Analyzer& analyzer) : a(analyzer), live(analyzer.live_scopes()), 
     }
     std::sort(places.begin(), places.end());
     find_assumptions();
+    find_stack_stores();
     find_waits(analyzer);
     find_guessed_stores();
 }
@@ -629,7 +647,14 @@ std::optional<Report::WayOut> Report::way_out(ScopeId s) const {
 std::optional<std::string> Report::end_text(ScopeId s) const {
     const End end = a.sc[s].end;
     switch (end.tag) {
-        case End::Edges: return std::nullopt;
+        case End::Edges:
+            if (const auto& x = a.sc[s].returns; x && !a.all_returns_known(*x, a.sc[s].func)) {
+                return "not all places that it returns to are known";
+            }
+            if (end.partly) {
+                return "on other paths it returns to something not known as a return address: either they are never taken, or code is missing there";
+            }
+            return std::nullopt;
         case End::NeverReturns:
             if (const auto out = way_out(s)) {
                 return "no way back from the routine called here was found; " +
@@ -647,7 +672,14 @@ std::optional<std::string> Report::end_text(ScopeId s) const {
             return "code in RAM that was never seen being written";
         case End::Restart: return "leaves its callers behind and starts over at " + show_loc(end.to);
         case End::Unresolved: return "destination unknown";
-        case End::Unbalanced: return "what is on top of the stack does not look like a return address, so this return was not followed";
+        case End::Unbalanced: {
+            std::string value = a.show(end.value, a.sc[s].func);
+            shorten(value);
+            if (is_saved(a.ar, end.value)) {
+                return "returns to " + value + ", which looks like a saved register: taken for a path that never runs";
+            }
+            return "returns to " + value + ", not known as a return address: either never taken, or code is missing there";
+        }
         case End::GaveUp: return "did not settle; results here are incomplete";
     }
     return std::nullopt;
@@ -828,7 +860,9 @@ void Report::disassembly(std::ostream& to) const {
             for (const FuncId g : a.sites[x].callees) unknown(a.f[g].first());
         }
         if (n + 1 == sc.instrs.size()) {
-            if (const auto end = end_text(s)) put(out, "    ; lane ends: {}\n", *end);
+            // After a `ret` with a condition the scope goes on.
+            const bool goes_on = std::any_of(sc.succ.begin(), sc.succ.end(), [](const Edge& e) { return e.kind == EdgeKind::Fall; });
+            if (const auto end = end_text(s)) put(out, "    ; {}: {}\n", goes_on ? "if it returns" : "lane ends", *end);
             for (const Edge& e : sc.succ) {
                 if (!e.dead) unknown(e.to);
             }
@@ -868,6 +902,9 @@ void Report::scope_header(std::string& out, ScopeId s, Loc l, std::optional<Func
         if (func.inline_why) {
             put(out, "; depends on its caller at {} (return address or jump target): walked inside each caller\n",
                 show_loc(*func.inline_why));
+        }
+        if (const auto open = a.open_ends.find(*routine); open != a.open_ends.end()) {
+            put(out, "; can also return in a way that was not found: see {}\n", show_loc(open->second));
         }
         int shown = 0;
         if (func.kind.tag == Kind::Routine) {
@@ -1025,7 +1062,14 @@ Report::Written Report::results(FuncId id) const {
 std::vector<Report::Run> Report::cell_results(FuncId id) const {
     const auto& sum = a.f[id].summary;
     if (!sum) return {};
-    return runs(sum->mem, {&sum->mem});
+    // What a call in here has left there is not certain: see `Analyzer::find_open_ends`.
+    PMap known = sum->mem;
+    a.open_cells.each([&](Key k, int size, Content) {
+        for (Key n = 0; n < Key{1} << size; n++) {
+            if (a.f[id].blurred.contains(k + n)) known.erase(k + n);
+        }
+    });
+    return runs(known, {&known});
 }
 
 /// What a routine's callers pass to it, as far as any code reads it. Cells that they
@@ -1101,6 +1145,26 @@ void Report::find_guessed_stores() {
                 guessed_stores[i.loc].insert(all.begin(), all.end());
             }
         }
+    }
+}
+
+/// Stores through pointers that can reach the return addresses on the stack, going by the
+/// addresses they can have. The analysis takes it that they do not: a program that wrote over
+/// them would not get far. Those with an unknown address are not among them.
+void Report::find_stack_stores() {
+    std::vector<uint16_t> stack;
+    a.call_stack.each([&](Key k, int size, Content) {
+        for (Key n = 0; n < Key{1} << size; n++) stack.push_back(static_cast<uint16_t>(k + n));
+    });
+    FxSet<Loc> pushes;
+    for (const ScopeId s : live) {
+        for (const Instr& i : a.sc[s].instrs) {
+            if (i.is_push() || i.flow().kind != Flow::Next) pushes.insert(i.loc);
+        }
+    }
+    for (const auto& [l, lead] : leads) {
+        if (!lead.writes || lead.unknown || pushes.contains(l)) continue;
+        if (std::any_of(stack.begin(), stack.end(), [&](uint16_t x) { return lead.reach.contains(x); })) stack_stores.push_back(l);
     }
 }
 
@@ -1302,6 +1366,28 @@ bool Report::copies_differ(ScopeId s, size_t n) const {
     });
 }
 
+/// Where a `ret` leads if that is known without solving a jump, and is not right behind the call
+/// that it ends: the routine has put another address in the place of its return address.
+std::vector<Loc> Report::leaves_for(ScopeId s, size_t n) const {
+    const Scope& sc = a.sc[s];
+    std::vector<Loc> out;
+    const uint8_t op = sc.instrs[n].op;
+    if (sc.instrs[n].cb || (op != 0xC9 && op != 0xD9 && (op & 0xE7) != 0xC0)) return out;
+    for (const Edge& e : sc.succ) {
+        const Loc to = a.sc[e.to].loc;
+        if (e.kind != EdgeKind::Jump || e.dead || e.from != sc.instrs[n].loc || to == EXIT) continue;
+        bool behind_call = false;
+        for (Ctx ctx = sc.ctx; ctx != 0 && !behind_call; ctx = a.frames[ctx].parent) {
+            const Loc site = a.frames[ctx].site;
+            const bool near = static_cast<uint16_t>(addr_of(site) + 3 - addr_of(to)) <= 2;
+            behind_call = near && (!is_banked(site) || !is_banked(to) || bank_of(site) == bank_of(to));
+        }
+        if (!behind_call) out.push_back(to);
+    }
+    sort_unique(out);
+    return out;
+}
+
 std::string Report::instr_note(ScopeId s, size_t n) const {
     const Scope& sc = a.sc[s];
     const Kept& fx = effects_of(s, n);
@@ -1338,23 +1424,42 @@ std::string Report::instr_note(ScopeId s, size_t n) const {
         if (j.kind != JumpKind::Code || j.loc != sc.instrs[n].loc || j.complete || sure) continue;
         part("(not certain that this is what is here: " + j.problem.value_or("it was not worked out") + ")");
     }
-    const auto mine = std::find_if(sc.jumps.begin(), sc.jumps.end(), [&](JumpId x) {
-        return a.jumps[x].loc == sc.instrs[n].loc && a.jumps[x].kind != JumpKind::Code;
-    });
-    if (mine == sc.jumps.end()) return out;
-    const Jump& j = a.jumps[*mine];
+    const Loc at = sc.instrs[n].loc;
+    const auto mine = std::find_if(sc.jumps.begin(), sc.jumps.end(), [&](JumpId x) { return a.jumps[x].loc == at && a.jumps[x].kind != JumpKind::Code; });
     // Inlined code jumps somewhere else for each caller; list them all.
     Joined all;
     int copies = 0, unknown = 0;
-    auto x = std::partition_point(jumps.begin(), jumps.end(), [&](JumpId y) { return a.jumps[y].loc < j.loc; });
-    for (; x != jumps.end() && a.jumps[*x].loc == j.loc; ++x) {
+    auto x = std::partition_point(jumps.begin(), jumps.end(), [&](JumpId y) { return a.jumps[y].loc < at; });
+    for (; x != jumps.end() && a.jumps[*x].loc == at; ++x) {
         all.add(a.jumps[*x]);
         unknown += a.jumps[*x].targets.empty();
         copies++;
     }
+    // In some copies a `ret` can lead elsewhere, and in others it simply returns.
+    const Flow::Kind flow = sc.instrs[n].flow().kind;
+    const bool is_ret = flow == Flow::Ret || flow == Flow::RetIf || flow == Flow::Reti;
+    int others = 0;
+    for (const auto& [_, copy, i] : copies_of(at)) {
+        const auto ways = leaves_for(copy, i);
+        for (const Loc to : ways) all.add(to);
+        // One with a jump that was solved is counted already.
+        const auto& solved = a.sc[copy].jumps;
+        if (std::any_of(solved.begin(), solved.end(), [&](JumpId y) { return a.jumps[y].loc == at && a.jumps[y].kind != JumpKind::Code; })) continue;
+        copies += !ways.empty();
+        others += is_ret && ways.empty();
+    }
+    if (mine == sc.jumps.end()) {
+        // A return like any other, at least here.
+        const auto ways = leaves_for(s, n);
+        if (!ways.empty()) part("to " + join(ways, " ", show_loc));
+        if (copies == 0 || (copies == 1 && !ways.empty())) return out;
+    }
+    const Jump* const jump = mine == sc.jumps.end() ? nullptr : &a.jumps[*mine];
     // The way here says what the operand is, and there is no other way.
-    if (j.kind == JumpKind::Vector && a.ar.as_const(j.dest) && copies == 1) return out;
-    if (j.kind != JumpKind::BankedCall && j.kind != JumpKind::BankedJump) part("to " + a.show(j.dest, sc.func));
+    if (jump && jump->kind == JumpKind::Vector && a.ar.as_const(jump->dest) && copies == 1) return out;
+    if (jump && jump->kind != JumpKind::BankedCall && jump->kind != JumpKind::BankedJump) {
+        part("to " + a.show(jump->dest, sc.func));
+    }
     const Targets& targets = all.targets;
     const std::string leads_to = join(first_few(targets, 24), " ", [](const auto& t) {
         return show_loc(t.first) + (t.second == Proof::Proven   ? ""
@@ -1363,12 +1468,15 @@ std::string Report::instr_note(ScopeId s, size_t n) const {
                                                                 : "!");
     });
     if (copies > 1) {
-        part(std::format("in all {} copies: {}", copies, targets.empty() ? "unknown" : leads_to));
+        const std::string which = others > 0 ? std::format("{} of {}", copies, copies + others) : std::format("all {}", copies);
+        part(std::format("in {} copies: {}", which, targets.empty() ? "unknown" : leads_to));
         if (unknown > 0 && !targets.empty()) put(out, " and unknown in {}", unknown);
-    } else if (!targets.empty() && !a.ar.as_const(j.dest)) {
+    } else if (!jump) {
+        part("in another copy to " + (targets.empty() ? "an unknown place" : leads_to));
+    } else if (targets.size() > 1 || (!targets.empty() && !a.ar.as_const(jump->dest))) {
         part("= " + leads_to);
     }
-    if (const auto problem = all.problem(j)) part("(" + *problem + ")");
+    if (const auto problem = all.problem(jump)) part("(" + *problem + ")");
     return out;
 }
 
@@ -1586,11 +1694,12 @@ void Report::json(std::ostream& to) const {
             if (!left.empty()) left += ',';
             left += quote(name(r)) + ":" + quote(run_text(r, r.contents[0], id, id));
         }
+        const auto open = a.open_ends.find(id);
         put(o,
-            "{{\"id\":{},\"name\":{},\"entry\":{},\"kind\":\"{}\",\"returns\":{},\"inlined\":{},"
+            "{{\"id\":{},\"name\":{},\"entry\":{},\"kind\":\"{}\",\"returns\":{},\"open_at\":{},\"inlined\":{},"
             "\"called_from\":{},\"inputs\":{},\"results\":{{{}}},\"scopes\":{}}}",
             id, quote(a.routine_name(id)), place(func.entry), name_of(func.kind), func.summary.has_value(),
-            func.inlined, list(calls, place), list(inputs_of(id), [&](const Inputs& in) {
+            open == a.open_ends.end() ? "null" : place(open->second), func.inlined, list(calls, place), list(inputs_of(id), [&](const Inputs& in) {
                 return std::format("{{\"of\":{},\"values\":{}}}", list(in.names, text), list(in.values, text));
             }), left, list(scopes, number));
     });
@@ -1662,8 +1771,27 @@ void Report::json(std::ostream& to) const {
     });
     o += ",\n";
 
-    section("indirect_jumps", jumps, [&](JumpId id) {
-        const Jump& j = a.jumps[id];
+    // Also a `ret` to an address that the program has put there itself.
+    using Way = std::variant<JumpId, std::pair<ScopeId, size_t>>;
+    std::vector<Way> ways(jumps.begin(), jumps.end());
+    for (const ScopeId s : live) {
+        for (size_t n = 0; n < a.sc[s].instrs.size(); n++) {
+            if (!leaves_for(s, n).empty()) ways.emplace_back(std::pair{s, n});
+        }
+    }
+    section("indirect_jumps", ways, [&](const Way& way) {
+        if (const auto* known = std::get_if<1>(&way)) {
+            const auto& [s, n] = *known;
+            put(o,
+                "{{\"at\":{},\"scope\":{},\"routine\":{},\"kind\":\"{}\",\"destination\":null,\"bank\":null,"
+                "\"targets\":{},\"complete\":{},\"problem\":null}}",
+                place(a.sc[s].instrs[n].loc), s, a.sc[s].func, name_of(JumpKind::Ret),
+                list(leaves_for(s, n),
+                     [](Loc to) { return std::format("{{\"to\":{},\"proof\":\"{}\"}}", place(to), name_of(Proof::Proven)); }),
+                !end_text(s));
+            return;
+        }
+        const Jump& j = a.jumps[std::get<0>(way)];
         Joined own;
         own.add(j);
         put(o,
@@ -1673,7 +1801,7 @@ void Report::json(std::ostream& to) const {
             list(j.targets, [](const auto& t) {
                 return std::format("{{\"to\":{},\"proof\":\"{}\"}}", place(t.first), name_of(t.second));
             }),
-            j.complete, maybe(own.problem(j), text));
+            j.complete, maybe(own.problem(&j), text));
     });
     o += ",\n";
 
@@ -1824,6 +1952,11 @@ std::string Report::summary() const {
             join(first_few(order, 4), ", ",
                  [](const auto& x) { return std::format("{} at {}", x.first, show_loc(x.second)); }),
             order.size() > 4 ? std::format(" and {} more stores", order.size() - 4) : "");
+    }
+    if (!stack_stores.empty()) {
+        put(o, "{} stores through pointers can reach the stack; it is assumed that they do not change a return address: {}{}\n",
+            stack_stores.size(), join(first_few(stack_stores, 4), " ", show_loc),
+            stack_stores.size() > 4 ? std::format(" and {} more", stack_stores.size() - 4) : "");
     }
     if (!a.stack_lost.empty()) {
         put(o, "{} calls use a stack that is not in RAM, and what is said about them takes it to be there: {}{}\n", a.stack_lost.size(),

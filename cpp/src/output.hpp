@@ -101,6 +101,8 @@ private:
     std::map<Loc, Loc> relies_on;
     /// By instruction in RAM: where code that is only a guess would store something over it.
     std::map<Loc, std::set<Loc>> guessed_stores;
+    /// Stores through pointers that can reach the return addresses on the stack.
+    std::vector<Loc> stack_stores;
     /// Where the program waits for handlers that are taken to restore these registers, although
     /// a guess says otherwise.
     std::map<Loc, uint32_t> trusts;
@@ -117,6 +119,7 @@ private:
     static std::vector<Effects> replay(Analyzer& a, ScopeId s);
     static std::vector<E> definitions(Analyzer& a, E sym);
     void find_assumptions();
+    void find_stack_stores();
     void find_waits(Analyzer& analyzer);
     void find_guessed_stores();
     void trust(Loc at, uint8_t handlers);
@@ -156,6 +159,7 @@ private:
         return std::span(from, std::lower_bound(from, places.end(), l + 1, less));
     }
     std::vector<std::string> claims(ScopeId s, size_t n) const;
+    std::vector<Loc> leaves_for(ScopeId s, size_t n) const;
     bool copies_differ(ScopeId s, size_t n) const;
     std::string instr_note(ScopeId s, size_t n) const;
 };

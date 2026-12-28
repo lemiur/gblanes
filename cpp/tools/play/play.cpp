@@ -353,6 +353,7 @@ struct Line {
     string address_example;
     uint32_t address_first = 0, jump_first = 0;
     bool jump = false, unresolved = false;  // in some copy of the code
+    bool returns = false;                   // in some other copy it is a return like any other
     std::set<Loc> targets;
     std::map<Loc, uint64_t> went;  // where it really went, and how often
     Tally jumps;
@@ -365,6 +366,7 @@ struct Line {
 struct Scope {
     int routine = -1;
     bool possible = true, guess = false;
+    Loc end = 0;
     std::vector<Loc> inlined_at;
 };
 struct Routine {
@@ -530,12 +532,15 @@ struct Listing {
     void read_json(const string& path) {
         std::ifstream in(path);
         if (!in) throw std::runtime_error("cannot read " + path);
+        std::set<int> listed;  // scopes that end in a jump with a list
         for (string row; std::getline(in, row);) {
             if (row.starts_with("{\"id\":") && row.find("\"inlined_at\":") != string::npos) {
                 Scope& s = scopes[std::atoi(row.c_str() + 6)];
                 s.routine = std::atoi(field(row, "routine").c_str());
                 s.possible = field(row, "possible") == "true";
                 s.guess = field(row, "guess") == "true";
+                // Without an instruction there is no end.
+                for (const string& x : strings(field(row, "end"))) s.end = read_loc(x);
                 for (const string& x : strings(field(row, "inlined_at"))) s.inlined_at.push_back(read_loc(x));
                 inlining.insert(s.inlined_at.begin(), s.inlined_at.end());
             } else if (row.starts_with("{\"id\":") && row.find("\"called_from\":") != string::npos) {
@@ -549,6 +554,7 @@ struct Listing {
                 const auto line = lines.find(read_loc(strings(field(row, "at"))[0]));
                 if (line == lines.end()) continue;
                 line->second.jump = true;
+                listed.insert(std::atoi(field(row, "scope").c_str()));
                 // Not all of the targets are known.
                 line->second.unresolved = line->second.unresolved || field(row, "complete") != "true";
                 for (const string& x : strings(field(row, "targets"))) {
@@ -566,6 +572,11 @@ struct Listing {
                     l.reach.emplace_back(first, x.size() > 5 ? static_cast<uint32_t>(std::stoul(x.substr(7, 4), nullptr, 16)) : first);
                 }
             }
+        }
+        for (const auto& [id, s] : scopes) {
+            const auto line = lines.find(s.end);
+            if (line == lines.end() || !line->second.jump || !s.possible || listed.contains(id)) continue;
+            line->second.returns = line->second.returns || line->second.code.starts_with("ret");
         }
     }
 
@@ -1175,7 +1186,7 @@ void Player::check(Line& line, const Registers& after, bool taken, Loc next, uin
     if (line.jump && taken && (op == 0xE9 || direct || (is_ret && !comes_back(next) && !from_interrupt))) {
         line.went[next]++;
         if (line.targets.contains(next)) line.jumps.right++;
-        else if (line.unresolved) line.jumps.open++;
+        else if (line.unresolved || line.returns) line.jumps.open++;
         else if (line.jumps.wrong++ == 0) {
             line.jump_example = "went to " + show(next) + " at step " + std::to_string(t);
             line.jump_first = t;
@@ -1299,15 +1310,16 @@ void Player::report(const string& name) const {
         if (line.addresses.wrong) faults.emplace_back(line.address_first, l, line.code + "  |  address  |  " + line.address_example + ", " + std::to_string(line.addresses.wrong) + " times");
         jumps.add(line.jumps);
         if (!line.went.empty()) {
-            Lists& x = line.unresolved ? others : complete;
+            const bool open = line.unresolved || line.returns;
+            Lists& x = open ? others : complete;
             x.jumps++;
             for (const auto& [to, times] : line.went) {
                 const bool listed = line.targets.contains(to);
                 x.targets++;
                 x.missing += !listed;
                 const string text = show(l) + " went to " + show(to) + ", " + std::to_string(times) + " times";
-                if (!listed && !line.unresolved) escaped.push_back(text);
-                all_targets.push_back(text + (listed ? ", listed" : ", not listed") + (line.unresolved ? "" : ", in a complete list"));
+                if (!listed && !open) escaped.push_back(text);
+                all_targets.push_back(text + (listed ? ", listed" : ", not listed") + (open ? "" : ", in a complete list"));
             }
         }
         if (line.jumps.wrong) faults.emplace_back(line.jump_first, l, line.code + "  |  target  |  " + line.jump_example + ", " + std::to_string(line.jumps.wrong) + " times");

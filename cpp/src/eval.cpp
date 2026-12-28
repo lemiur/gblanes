@@ -411,6 +411,7 @@ void Analyzer::find_mixed(Words& out, const FxMap<Key, std::vector<Half>>& halve
             if (!x.visible) now.seen_by |= x.after & reading;
         };
         uint8_t listed = 0;
+        FxSet<std::pair<E, E>> torn;
         const auto* stored = out.by_handlers.get(k);
         for (size_t n = 0; stored && n < stored->size(); n++) {
             const Words::Stored& x = (*stored)[n];
@@ -422,9 +423,7 @@ void Analyzer::find_mixed(Words& out, const FxMap<Key, std::vector<Half>>& halve
                 if ((y.before & x.who & storing) == 0) continue;
                 const std::pair w{y.low_is_new ? *y.low : *x.low, y.low_is_new ? *x.high : *y.high};
                 if (is_new(w.first, w.second)) comes_between(y);
-                if (!y.visible) continue;
-                auto& torn = out.torn[k];
-                if (!contains(torn, w)) torn.push_back(w);
+                if (y.visible && torn.insert(w)) out.torn[k].push_back(w);
             }
         }
         // Stores through pointers are not listed.
@@ -1101,6 +1100,7 @@ std::optional<std::vector<Analyzer::Alternative>> Analyzer::expand(const Alterna
         }
         case Op::Vol: {
             used_cell(n.b, all);
+            if (left_by_open_call(n)) half_changed |= AFTER_CALL;
             if (n.b < NREG) {
                 for (const JumpId id : switches_at(ar.at_of(n.c))) deps.scopes.insert(jumps[id].scope);
             }
@@ -1261,6 +1261,9 @@ Solved Analyzer::solve(const std::vector<E>& roots, const Conds& conds, const St
     // If all depends on one byte, this is how many different rows there can be.
     std::optional<size_t> most;
     while (!todo.empty()) {
+        // What these two find only counts if nothing is left open. That can only still change if
+        // all depends on one byte.
+        if ((by_checks || by_masks) && !most && (out.truncated || !out.stuck.empty())) return out;
         Alternative alt = std::move(todo.front());
         todo.pop_front();
         fill_inputs(alt);
@@ -1327,6 +1330,16 @@ Solved Analyzer::solve(const std::vector<E>& roots, const Conds& conds, const St
         });
         if (covered) continue;
         tried.emplace_back(entered, kept);
+        if (by_masks) {
+            if (const auto rows = rows_of_checks(trees, kept, false, true)) {
+                if (table && !rows->empty()) note_table(trees.back());
+                for (const Row& r : *rows) {
+                    out.rows.emplace(r, false);
+                    out.read_from(alt.start, r);
+                }
+                continue;
+            }
+        }
         steps++;
         if (steps > max_steps || made > MAX_STORED * max_steps || out.rows.size() > 4096) {
             out.truncated = true;
@@ -1521,7 +1534,7 @@ uint16_t Analyzer::possible_bits(E e, const Stores& all) {
     auto& known = known_bits[e];
     if (!known || !still_valid(*known, all)) {
         deps = {};
-        max_steps = 1500;
+        max_steps = MAX_STEPS;
         Solved result = solve({e}, {}, all, false, NOBODY);
         known = std::make_unique<const Jump::Cached>(
             Jump::Cached{e, e, {}, std::move(result), std::exchange(deps, {}), walks});
@@ -1861,29 +1874,99 @@ Solved Analyzer::search_target(E dest, E bank, const Conds& conds, const Stores&
             if (!t.truncated && t.stuck.empty() && !t.rows.empty()) s = std::move(t);
         }
     }
+    if (!known && (s.truncated || !s.stuck.empty())) {
+        // Too many ways lead to the index, but if the program masks it, few values are left,
+        // wherever it comes from.
+        const auto all_found = [](const Solved& x) { return !x.truncated && x.stuck.empty() && !x.rows.empty(); };
+        in_scope = false;
+        max_steps = MAX_STEPS;
+        by_masks = true;
+        // Again, often the bank does not matter.
+        const bool any_bank = !ar.as_const(bank);
+        Solved t = solve({dest, any_bank ? zero : bank, zero}, conds, all, true, func);
+        const bool matters = any_bank && std::any_of(t.rows.begin(), t.rows.end(), [](const auto& r) {
+            return in_switchable(r.first[0]) || in_switchable(r.first[2]);
+        });
+        if (all_found(t) && matters) t = solve({dest, bank, zero}, conds, all, true, func);
+        by_masks = false;
+        in_scope = true;
+        if (all_found(t)) {
+            s = std::move(t);
+            s.masked = true;
+        }
+    }
     return s;
+}
+
+/// What the program makes of the byte `sym` before it reads anything with it: the addresses of
+/// the first reads, and trees that need none.
+std::vector<E> Analyzer::first_uses(std::span<const E> trees, E sym) const {
+    constexpr uint8_t DIRECT = 1, READ = 2;
+    std::vector<E> out;
+    FxMap<E, uint8_t> known;
+    const std::function<uint8_t(E)> how = [&](E e) -> uint8_t {
+        if (e == sym) return DIRECT;
+        if (const uint8_t* before = known.get(e)) return *before;
+        const Node n = ar.node(e);
+        const std::array<uint32_t, 3> parts{n.a, n.b, n.c};
+        uint8_t all = 0;
+        for (int i = 0; i < arity(n.op); i++) all |= how(static_cast<E>(parts[i]));
+        if (n.op == Op::Load && all != 0) {
+            if (all & DIRECT) out.push_back(n.a);
+            all = READ;
+        }
+        known.insert(e, all);
+        return all;
+    };
+    for (const E e : trees) {
+        if (how(e) & DIRECT) out.push_back(e);
+    }
+    sort_unique(out);
+    return out;
 }
 
 /// The program often reads an index from memory and checks it before it uses it.
 /// Then it does not matter what is in memory: try all values of that byte that
 /// pass the checks. Nothing if that leaves too many or does not settle everything,
-/// or, with `checked`, if there is no check.
-std::optional<std::vector<Row>> Analyzer::rows_of_checks(std::span<const E> trees, const Conds& conds, bool checked) const {
+/// or, with `checked`, if there is no check. With `any`, the byte does not have to come from
+/// memory, but the program has to mask it: few values are left before the first one is used to
+/// read something. That what is read there repeats itself says nothing about the index. There are
+/// no rows then if the conditions leave no value at all: this way is ruled out, such as that a
+/// small index carries into the high byte of an address.
+std::optional<std::vector<Row>> Analyzer::rows_of_checks(std::span<const E> trees, const Conds& conds, bool checked,
+                                                         bool any) const {
+    constexpr size_t MAX_ROWS = 64;
     std::optional<std::vector<Row>> best;
+    std::vector<std::pair<const std::pair<E, bool>*, std::vector<E>>> checks;
+    for (const auto& c : conds) {
+        if (ar.weight(c.first) <= MAX_COND) checks.emplace_back(&c, ar.symbols(c.first));
+    }
     for (const E sym : ar.symbols(trees)) {
-        if (ar.node(sym).op != Op::Load || ar.bits(sym) > 8) continue;
+        if ((!any && ar.node(sym).op != Op::Load) || ar.bits(sym) > 8) continue;
         std::vector<Row> rows;
+        Conds about;
+        for (const auto& [c, needs] : checks) {
+            if (contains(needs, sym)) about.push_back(*c);
+        }
         bool complete = true, limited = false;
+        const std::vector<E> first = any ? first_uses(trees, sym) : std::vector<E>{};
+        std::set<std::vector<uint16_t>> used;
         for (unsigned v = 0; v < 0x100 && complete; v++) {
             FxMap<E, std::optional<uint16_t>> memo;
             const auto eval = [&](E e) { return ar.eval_with(e, sym, static_cast<uint16_t>(v), memo); };
-            const bool ruled_out = std::any_of(conds.begin(), conds.end(), [&](const auto& c) {
-                if (ar.weight(c.first) > MAX_COND) return false;
+            const bool ruled_out = std::any_of(about.begin(), about.end(), [&](const auto& c) {
                 const auto k = eval(c.first);
                 return k && (*k == 1) != c.second;
             });
             limited = limited || ruled_out;
             if (ruled_out) continue;
+            if (any) {
+                std::vector<uint16_t> use;
+                for (const E e : first) use.push_back(eval(e).value_or(0));
+                used.insert(std::move(use));
+                complete = used.size() <= MAX_ROWS;
+                if (!complete) break;
+            }
             Row row{};
             for (size_t i = 0; i < trees.size() && complete; i++) {
                 const auto x = eval(trees[i]);
@@ -1891,10 +1974,14 @@ std::optional<std::vector<Row>> Analyzer::rows_of_checks(std::span<const E> tree
                 row[i] = x.value_or(0);
             }
             rows.push_back(row);
+            if (rows.size() <= MAX_ROWS) continue;
+            sort_unique(rows);
+            complete = rows.size() <= MAX_ROWS;
         }
         sort_unique(rows);
+        if (any && complete && rows.empty()) return rows;
         if (checked && !limited) continue;
-        if (complete && !rows.empty() && rows.size() <= 64 && (!best || rows.size() < best->size())) best = std::move(rows);
+        if (complete && !rows.empty() && (!best || rows.size() < best->size())) best = std::move(rows);
     }
     return best;
 }
@@ -1960,6 +2047,8 @@ std::vector<uint16_t> Analyzer::selected_banks(E bank, bool callers, bool before
             continue;
         }
         const Node n = ar.node(e);
+        // The number that it has left in a cell and reads again. A handler hardly ever comes between.
+        if (n.op == Op::Vol) todo.push_back(ar.eval(n.a));
         if (callers && n.op == Op::In && n.b < NREG) {
             const bool guess = !certain.contains(f[n.a].first());
             for (const SiteId x : f[n.a].callers) {
@@ -1967,7 +2056,6 @@ std::vector<uint16_t> Analyzer::selected_banks(E bank, bool callers, bool before
             }
         }
         if (before_calls && n.op == Op::Out && n.b < NREG) todo.push_back(ar.eval(sites[n.a].state.r[n.b]));
-        if (before_calls && n.op == Op::Vol && n.b < NREG) todo.push_back(n.a);
         if (n.op != Op::Phi || n.b >= NREG) continue;
         for (const Edge* x : arrivals(n.a)) todo.push_back(ar.eval(x->state.r[n.b]));
         // A loop can lead back to where the routine starts.
@@ -2418,13 +2506,18 @@ Found Analyzer::find_targets(JumpId id, const Solved& s, std::optional<uint16_t>
     // few that do not mean that it was not a list of addresses.
     const size_t tolerated = direct > 32 ? direct / 8 : direct / 2;
     // One address in many banks: at most one of them is right, so keep those that
-    // are known to be code for another reason.
-    if (addresses.size() == 1 && direct > 4 && incomplete) {
+    // are known to be code for another reason. In a long list, that is so for each address.
+    // A short one can be all that a few callers hand over.
+    bool other_banks = false;
+    if (incomplete && direct > (addresses.size() == 1 ? 4u : 32u)) {
         const auto likely = selected_banks(jumps[id].bank);
-        std::erase_if(out, [&](const auto& t) {
+        std::map<uint16_t, size_t> banks;
+        for (const auto& [t, _] : out) banks[addr_of(t)]++;
+        const size_t n = std::erase_if(out, [&](const auto& t) {
             const uint32_t* known = start_doubt.get(t.first);
-            return !(known && *known < GUESS) && !contains(likely, static_cast<uint16_t>(bank_of(t.first)));
+            return banks[addr_of(t.first)] > 1 && !(known && *known < GUESS) && !contains(likely, static_cast<uint16_t>(bank_of(t.first)));
         });
+        other_banks = n > 0 && addresses.size() > 1;
     }
     // An index that can be anything also leads between the jumps of such a row.
     const std::set<Loc> jump_row = table.empty() && overlap(out) ? row_of_jumps(out) : std::set<Loc>{};
@@ -2582,10 +2675,11 @@ Found Analyzer::find_targets(JumpId id, const Solved& s, std::optional<uint16_t>
     for (const auto& [t, _] : out) count[addr_of(t)]++;
     const bool unsure = std::any_of(count.begin(), count.end(), [](const auto& c) { return c.second > 1; });
     // A target is only proven if every computed value was a usable one.
-    const bool guess = cut || unlimited || bad > 0 || s.assumed;
+    const bool guess = cut || unlimited || bad > 0 || s.assumed || other_banks;
     // Where a guess was wrong, the code is not code and the stack is not a stack,
     // so whatever is taken from it would lead to more of the same.
-    const bool baseless = jumps[id].switched && guess && !out.empty() && !certain.contains(jumps[id].scope);
+    const bool no_stack = jumps[id].switched || jumps[id].stack_in_rom;
+    const bool baseless = no_stack && guess && !out.empty() && !certain.contains(jumps[id].scope);
     if (baseless) out.clear();
     const size_t before = out.size();
     std::erase_if(out, [&](auto& target) {
@@ -2632,7 +2726,9 @@ Found Analyzer::find_targets(JumpId id, const Solved& s, std::optional<uint16_t>
     if ((half_changed_by & BY_MANY_WAYS) != 0) note("what a handler stores there on different ways is too much to try, and was left out");
     if ((half_changed_by & BY_POINTER) != 0) note("a store through a pointer can change only one half of this address, and what that makes was left out");
     if ((half_changed_by & BEFORE_CALL) != 0) note("a handler can have stored something else before a call with interrupts off, and that was left out");
-    if (unsure) note("several banks are possible");
+    if ((half_changed_by & AFTER_CALL) != 0) note("it depends on a call that can also return in a way that was not found");
+    if (other_banks) note("several banks are possible, and those that nothing else speaks for were left out");
+    else if (unsure) note("several banks are possible");
     if (!s.stuck.empty()) {
         std::string names;
         int n = 0;

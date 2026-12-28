@@ -19,8 +19,9 @@ Again:
     ld [wBusy], a
     ld a, [wBusy]
     or a
-    call z, Dispatch
-    jr Again
+    jr nz, Again
+    ld de, Again
+    push de
 Dispatch::
     ld a, [wKind]
     add a, a

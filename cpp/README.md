@@ -26,6 +26,7 @@ then this one has gone its own way. The Rust version
 - stores the value of an AST as soon as it is made of constants only;
 - only lists writes through unknown pointers (`unresolved_writes` in the JSON), and
   does not work out where they lead;
+- does not say where a `ret` leads that goes anywhere else than behind the call that it ends;
 - keeps everything in memory, more than 20 GB for some games;
 - stops after 120 seconds by default and after 60 passes, here there is no time
   limit and the limit is 1000 passes (`--time-limit`, `--max-passes`);
@@ -86,6 +87,23 @@ then this one has gone its own way. The Rust version
   time (`between`);
 - says that code never runs if all ways there contradict themselves, even if they start in
   code that is only a guess (`guessedway`);
+- does not follow a return behind the data after a call if other code runs before the `ret`,
+  or to an address that the routine has written over its own return address, and says that the
+  program never takes this (`databehind`, `farcall`, `saved`). It takes a single byte for a
+  call before an address, also if it is the operand of something else (`operand`). If it
+  executes a call and that ends at an address that the routine has pushed itself, it forgets
+  the call, and says that it never returns (`inside`), or misses the code behind data after the
+  call (`insidetext`). If a `ret` finds an address that was pushed several steps earlier, it can
+  miss the code there, or that this path leads there too (`chosen`, `stub`, `after`, `latejump`,
+  `latecond`);
+- loses returns, and with them the loops around the calls. Then it calls values certain that are
+  only right the first time. It takes the address of a `ret` that several paths share for a saved
+  register, and says that the program never gets there (`sharedret`, `roundabout`). It does the same if the
+  bank of a far call was selected again just before the `ret` (`farback`, `movedback`). It gives
+  up on a jump table if the index can come from too many places, although the program masks it
+  (`masked`, `hiddenstore`). If it does not know how much is on the stack, it takes every `ret`
+  for the end of the routine that pops something read from memory, also an address from a table
+  that was pushed just before (`commands`);
 - does not have the rules in the next section. It never finished `molemania`, and it crashes if
   a routine returns to its own start (`ownreturn`) or one `ret` runs thousands of them
   (`longchain`).
@@ -162,6 +180,13 @@ that is tested is not part of the address, and then the text could end anywhere.
 know all values and each of them is code (`Found::fits`), they replace what was found on the
 paths (`Jump::by_sets`, `scenes`).
 
+If there are too many ways to an index, but the program masks it, every value that the mask
+lets through is tried, wherever it comes from (`by_masks`, `masked`). The mask has to leave few
+values before the table is read. That a table repeats itself says nothing about the index
+(`nextstate`). It can be more than the index ever is, but the sets do not replace this: they
+only know what is stored by code that was found, and a target that is left out because of them
+can be what leads to the rest (`hiddenstore`).
+
 A jump can take its address from a record, such as a scene with a text and a routine. The
 program finds the record through another address, so these slots are no table: there is no end
 to look for, and nothing between them to read. If all values are known and each of them is
@@ -226,6 +251,94 @@ A task switch returns to the task that is next. Its registers are those that the
 had when it switched, unless the routine restores them from the stack. So what the routine
 did not set to a number becomes a symbol at its return, and callers get what any caller had.
 
+## Where a `ret` goes
+
+A `ret` goes to whatever is on the stack: a return address, an address that was pushed by hand,
+or something else that the program has put there. On a path that the program never takes, it is
+often a register that was saved. Nothing says so for certain. `judge` decides what one address
+is, and it is the only place that does. The first of these that fits counts:
+
+1. `Own`: the return address of the routine.
+2. `Address`: an address to return to. The routine was already entered with it (`trusted`). Or
+   it lies where an inlined call has put its return address (`in_place_of_return`), so the
+   routine has replaced that: `pop hl`, read the data behind the call, `push hl`. `Func::slots`
+   knows the place, so it does not matter how much other code runs before the `ret`. Or a call
+   is right before it: `follows_call` asks the code that was walked (`calls_before`), and only
+   if there is none the bytes. Or a jump of the routine is right before it, so nothing else
+   leads there (`follows_dispatch`).
+3. `Reset`: code that first loads a new stack pointer.
+4. `Computed`: the address was pushed just now, or it is not a number and lies where a call has
+   put its return address, for example an entry of a table there. That is a jump to a computed
+   address, and is solved like one.
+5. `Replaced`: the routine has changed its own return address (`in_own_place`), like a far call
+   whose caller leaves the address in RAM. Only the callers show where it goes, so the routine
+   is walked inside each of them, and then this is one of the cases above.
+6. `Computed` again: code is known to start there (`starts_code`), so the address was pushed by
+   hand in an earlier step, for example before a row of comparisons that jump to code with a
+   `ret`.
+7. `Saved`: none of these. It is not followed.
+
+If the paths differ, each address is judged alone, and some are only numbers that were saved.
+Such a number is only a `Reset` if the program itself has run through that place (`is_ours`):
+empty space and the header lead to the start, too (`noreset`). In one game, copies of all its
+code hung on that. The logo in the header has bytes that would be calls, so `follows_call` leaves
+the header out.
+
+Two cases are settled in `ret` before that. A stack pointer that was loaded from memory is
+another stack (see [Returns with another stack pointer](#returns-with-another-stack-pointer)).
+And if it is only not known how much is on the stack, a word that was read from there is taken
+for the return address: pushes and pops are assumed to balance. That does not hold for a word
+that was pushed just now, such as an entry of a table, unless it was taken from the stack
+before (`commands`), and not if `follow_paths` finds where every path leads. If it does for some,
+only the others return to the caller (`evenly`).
+
+Flags in the low byte show a `push af`, so they are never an address. If the bank is not known
+at the `ret`, it is that of the code that made the call or pushed the address. A routine can
+also move its return address to another place on the stack. Then calls that this routine makes
+show in which bank there is one that returns there (`after_own_calls`, `movedback`).
+
+Routines often share their last instructions. Then what the `ret` finds depends on the path, and
+`judge` says `Saved` although it is a return address on each of them. So `popped_words` goes
+back to where the paths have met, up to 10000 steps and 500 addresses, and `follow_paths` lets
+`judge` decide for each of them. Without that, the loop around such a call is not seen, and what is true in its
+first round looks certain. It also finds the return address again if a target that was rejected
+later had seemed to change it (`recovered`).
+
+New code can change the answer. `learn_calls`, `look_again_at_returns` and `find_shared_returns`
+walk the scopes again for which it has, after each pass (`latecall`, `latejump`, `laterway`). How
+they come to an end is [below](#how-the-analysis-comes-to-an-end).
+
+A shared `ret` can lead back to where its own paths meet: a routine that pushes its own address
+twice runs three times (`roundabout`). Then what the `ret` finds depends on where it has led
+before. A scope has no edges while it is walked, so `popped_words` gets those from the last time.
+
+All calls through one helper can come back through the same `ret`. Then every one of them is only
+found when the one before it has come back, and what is known at that `ret` can look the same as
+before. So `process` compares the addresses, too. It took a pass for each call to notice one more
+(`manycalls`). In one game, the calls in a routine were lost and found again at the same time,
+one per pass, and that never came to an end.
+
+The listing says what is known:
+
+| Text | When |
+|---|---|
+| no text | it ends a call and returns behind it |
+| `to ...` | `Address` anywhere else, or the targets of a `Computed` one. If the copies of the code differ, all of them are listed: `in 2 of 3 copies: ...` if it simply returns in the third (`somecopies`) |
+| `destination unknown` | nothing was found, but the paths are too many or differ in how much is on the stack, or only the callers know |
+| `not all places that it returns to are known` | the same, but some were found |
+| `on other paths it returns to something not known as a return address: ...` | a shared `ret` whose paths are all known, but `judge` says `Saved` for some of them |
+| `returns to HL_in, which looks like a saved register: taken for a path that never runs` | `Saved`, and it is what `push` saves |
+| `returns to $4E00, not known as a return address: either never taken, or code is missing there` | `Saved`, and it is anything else |
+
+They come after `lane ends:`, or after `if it returns:` if the `ret` has a condition, because the
+code behind it goes on (`condret`).
+
+A call that is executed (`run_past`) can also end at an address that the routine itself has
+pushed. Its own return address is still on the stack then, so the rest is walked in the frame
+of the call. Only that shows where the return address is, if the rest changes it (`insidetext`).
+Walking all of it would need a copy of the routine for each call, and there are
+only so many (`MAX_COPIES`).
+
 A new task starts at an address that the program puts on its stack by hand. Mostly it cannot be
 proven what is on that stack later, because the tasks use it. Then `Values::planted` takes the
 addresses that are stored where this return can find them, as a guess. If they come from a table
@@ -271,6 +384,18 @@ is certain can say that another one does not (`Analyzer::loses`). A wrong target
 would otherwise make everything unknown wherever the program waits. The listing names such
 registers at the top. If it is not known where a handler returns to, it has no summary, and
 everything that it stores on any way counts (`openend`).
+
+A routine can contain a jump or a `ret` whose targets are not all known. Then it can
+return in a way that was not found, and what is known of its other ways out says nothing for certain
+about what its callers find afterwards. `find_open_ends` looks for these routines when nothing else
+changes any more, and `doubt_results` makes `Vol` symbols of what a call of one leaves (`lostway`).
+A `ret` that seems to take a saved register from the stack counts as well, and so do a list of
+targets that is not complete, unknown code in RAM, and a call from which no way back was found
+although there may be one (`lostends`).
+The search for targets still tries what was found, but no list that rests on it is `complete`
+(`AFTER_CALL`), and an address made from it is an estimate. Before, a routine whose second way out
+was behind a `push bc; ret` that no search could solve returned without carry in all its callers. A
+routine that is open for the second time stays so, or this might never end.
 
 What a routine stores counts as known where it was called (`apply_one`), but not if a handler or
 another task can have changed the cell before the routine came back (`aftercall`, `taskturns`).
@@ -414,7 +539,10 @@ any known value of that allows it.
 It gives up after 65536 steps, or if the pointer depends on something unknown. It also
 does if the pointer leaves the memory it started in and something unknown decides
 when the loop ends: that could be anywhere. A loop that took too many steps three
-times is only tried once more, when it is about to become an estimate. All of this
+times is only tried once more, when it is about to become an estimate. While something on a
+way back has no values yet, the loop waits for them. If nothing else changes any more, there
+will be none, as for a cell that the program never stores to, and `spread` goes on with the
+other ways (`idleway`). Otherwise the pointer would seem to stay where it started. All of this
 has a budget of its own (`MAX_LOOP_WORK`), so that it cannot use up what the rest of
 the analysis needs. Only if a loop is given up the addresses are an estimate
 (`widened`). An example is the search at `00:0486` in `kirby`: the end of the table is
@@ -517,6 +645,9 @@ going: they lead to more false code, with more jumps in it. These rules prevent 
   the code that is wrong.
 - Code that overlaps other code is dropped if it depends on more guesses, or if the
   other code is proven (`doubts`, `out_of_step`).
+- What leads to such code, or to an illegal opcode, is no code either, back to the last computed
+  jump. That jump only loses the target, also if the target is walked inside its routine
+  (`badcallee`).
   In code that is a guess itself, a way that cannot be taken counts as one more guess
   (`neverway`).
 - A `Likely` target that points into the middle of an instruction of code that needs fewer of
@@ -526,11 +657,20 @@ going: they lead to more false code, with more jumps in it. These rules prevent 
   Equally certain ways in both stay (`instep2`).
   Code after a call needs all that is needed to come back from there (`by_doubt`, `instep4`).
 - If only the bank of a jump is unknown and more than four banks fit, only those stay
-  that the routine selects or that are known to be code without a guess. If it selects
-  none, it is the bank from before the last call, as most routines restore it (`oldbank`).
+  that the routine selects or that are known to be code without a guess. It also selects what
+  it reads from a cell where it has just stored a number, although a handler could have come
+  between (`ownbank`). If it selects none, it is the bank from before the last call, as most
+  routines restore it (`oldbank`).
   If the routine has none either, it is the only number that was selected before the calls on the
   way there, also in its callers (`selected_banks`, `callersbank`). If there are several such
   numbers, nothing is assumed.
+  If the address is not known either and there are more than 32 targets, that holds for each
+  address that fits in several banks (`anybank`). A far call whose caller nobody knew led to
+  371 places in one game. The code there gave 200 more jumps as many targets, and the analysis
+  did not come to an end.
+- If code that is only a guess returns with a stack pointer that was loaded from memory, or
+  that is a fixed address in ROM (`nostack`), what it finds there is not followed. In one large
+  game each such `ret` in ROM led to 20 to 30 other places, as many as there are banks that fit.
 - The same number is used if the search for the bank did not come to an end, but the table that the
   jump reads is known: then the sets are asked again with this bank, and the table is read on to
   its end (`waitbank`). What that finds is a guess. In both cases the listing names the bank.
@@ -546,6 +686,13 @@ going: they lead to more false code, with more jumps in it. These rules prevent 
 - What handlers change, and what they reach through pointers, can shrink as well, but only
   a few times (`use_handlers`). So can the places that returns with another stack pointer
   lead to (`find_reentries`), and whether there are any such returns (`watch_tasks`).
+- What is known about a `ret` changes with the code, and the code with it. Whether there is a call
+  before an address is learned once: what was walked there still counts if it is not reached any
+  more (`learn_calls`). Its bytes would only give the first answer again. A scope is walked again
+  for the same missing return address at most five times (`look_again_at_returns`). Where a shared
+  `ret` leads only depends on the code that leads to it and on where it has led before. If that
+  makes the paths too many, it keeps the places it has (`shared_returns`, `toomany`). They used to
+  go, and then there were few paths again. Like every scope, it is walked 400 times at most.
 - A target that is only from an earlier search is likely at most, or goes. That can change what the
   next search finds, so all targets are judged anew after every change (`review_targets`). One
   that was taken back three times is never more than likely again.

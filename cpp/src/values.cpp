@@ -286,6 +286,13 @@ bool Values::set(Atom x, const Set& s) {
 
 // ----- What symbols stand for -----------------------------------------------
 
+/// Whether `e` is a register that a call leaves and that can also be something else, because the
+/// call can return in a way that was not found.
+bool Values::is_estimate(E e) const {
+    const Node n = ar.node(e);
+    return n.b < NREG && a.left_by_open_call(n);
+}
+
 /// Whether two symbols are the halves of one number: a register pair, or two bytes
 /// next to each other on the stack.
 bool Values::are_halves(E hi, E lo) const {
@@ -485,7 +492,8 @@ std::optional<std::vector<Values::Def>> Values::sources(E e) {
             break;
         }
         case Op::Vol: {
-            // A register that an interrupt handler does not restore.
+            // A register that an interrupt handler does not restore, or that a call may leave with
+            // something else. In that case it is an estimate: see `spread`.
             if (keys[0] >= NREG || pair) return std::nullopt;
             out.push_back({first.a, {}});
             for (const E v : a.also_stored(keys[0], first.c)) out.push_back({ar.eval(v), {}});
@@ -1318,7 +1326,18 @@ std::optional<Ranges> Values::page_of(E addr) const {
 }
 
 void Values::spread() {
-    while (!queue.empty()) {
+    // Loops that something on a way back has no values for yet. If nothing else happens any more,
+    // it never will: a cell that nobody stores to. The other ways count all the same.
+    std::vector<Atom> waiting;
+    FxSet<Atom> waited;
+    while (true) {
+        if (queue.empty()) {
+            for (const Atom& x : waiting) {
+                if (waited.insert(x)) wake(x);
+            }
+            waiting.clear();
+            if (queue.empty()) break;
+        }
         const Atom x = queue.front();
         queue.pop_front();
         queued.erase(x);
@@ -1376,6 +1395,7 @@ void Values::spread() {
             }
         }
         Ranges sum;
+        sum.estimated = x.tag == Atom::Sym && is_estimate(tree);
         const auto evaluate = [&](bool back) {
             for (const auto& [e, conds, from_loop] : all) {
                 if (from_loop != back) continue;
@@ -1404,8 +1424,10 @@ void Values::spread() {
         }
         if (whole) {
             sum = std::move(*whole);
-        } else if (loops && !pending) {
+        } else if (loops && (!pending || waited.contains(x))) {
             evaluate(true);
+        } else if (loops) {
+            waiting.push_back(x);
         }
         if (bits > 8) {
             // Data does not continue from one kind of memory into the next. So a

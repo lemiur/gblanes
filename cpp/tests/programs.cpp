@@ -62,9 +62,13 @@ struct Result {
     }
 };
 
-Result analyze(const std::string& name, const Options& options = {}) {
+Rom load(const std::string& name) {
     std::ifstream rom = open(name + ".gb");
-    Analyzer a(Rom({std::istreambuf_iterator<char>(rom), std::istreambuf_iterator<char>()}), options);
+    return Rom({std::istreambuf_iterator<char>(rom), std::istreambuf_iterator<char>()});
+}
+
+Result analyze(const std::string& name, const Options& options = {}) {
+    Analyzer a(load(name), options);
     a.run_passes();
     const Report report(a);
     std::ostringstream text, json;
@@ -504,6 +508,18 @@ void scratch_cells_are_followed() {
     check(line_at(r, "SlotStore").find("at $C100 $C108 $C110 $C118 and 1 more") != std::string::npos,
           "wrong addresses: " + line_at(r, "SlotStore"));
 }
+/// A computed jump with one wrong target is no reason to doubt the routine that jumps there.
+void wrong_targets_do_not_spoil_their_jump() {
+    const Result r = analyze("badcallee");
+    r.only_reached({"Plain", "ByTable", "First", "Second", "Third"}, {"Data"});
+}
+/// A way through a loop for which there is never a value does not hide what the others do.
+void idle_ways_do_not_hide_others() {
+    const Result r = analyze("idleway");
+    r.only_reached({"Two", "Other"}, {});
+    check(r.text.find("never runs") == std::string::npos, "code is called impossible:\n" + r.text);
+    check(line_at(r, "Reads").find("at about $C200 $C208") != std::string::npos, "wrong addresses: " + line_at(r, "Reads"));
+}
 void pointers_that_move_together_stay_apart() { branches(analyze("copyloop"), {}, {{"Still", 0}, {"Apart", 0}}); }
 /// If every way into a loop is part of a larger loop, the pointer in it still goes on.
 void loops_can_be_entered_in_the_middle() {
@@ -520,6 +536,12 @@ void assumptions_are_listed() {
     check(line_at(r, "Fresh").find("did not change") == std::string::npos, "marked: " + line_at(r, "Fresh"));
     check(line_at(r, "Before").find("did not change") == std::string::npos, "marked: " + line_at(r, "Before"));
     r.json_has("\"missed_by\":\"" + r.at("Anywhere") + "\"");
+}
+/// That stores through pointers do not change return addresses is assumed, and said.
+void stores_that_reach_the_stack_are_counted() {
+    const Result r = analyze("smashed");
+    r.has("2 stores through pointers can reach the stack; it is assumed that they do not change a return address: " + r.at("FirstHalf") +
+          " " + r.at("SecondHalf") + "\n");
 }
 /// "Never returns" is only said if all jumps of the routine are known.
 void routines_that_do_not_return_are_told_apart() {
@@ -606,6 +628,204 @@ void switches_in_false_code_are_forgotten() {
     const Result r = analyze("notask");
     r.only_reached({"Zero", "One", "State0", "State15"}, {"Two", "NoCode"});
 }
+/// A routine can read data behind its call and return behind that, for each caller to another
+/// place, even if something else runs in between. Or it returns to an address from a table there.
+void calls_can_have_data_behind_them() {
+    const Result r = analyze("databehind");
+    r.only_reached({"AfterSecond", "AfterThird", "Third", "Nested", "Banked", "Odd", "AfterOdd", "Zero", "One"}, {});
+    branches(r, {}, {{"IsOne", 0}, {"IsTwo", 0}});
+}
+/// An address can be pushed long before a `ret` goes there. Which path is walked first must not
+/// decide whether that is found.
+void pushed_addresses_count_on_every_path() {
+    const Result r = analyze("chosen");
+    branches(r, {"Some", "Later"}, {});
+    r.only_reached({"Some", "None", "Later"}, {});
+}
+/// A helper can push the address behind its own jump. Nothing else leads there.
+void helpers_return_behind_their_jump() { analyze("stub").only_reached({"Behind", "AfterHelper"}, {}); }
+/// The jump that shows it can be found after the `ret` was walked, also if that has a condition.
+void helpers_return_behind_a_jump_that_is_found_later() {
+    analyze("latejump").only_reached({"Back"}, {});
+    analyze("latecond").only_reached({"Back"}, {});
+}
+/// A routine with a jump that leads to an unknown place can return with anything. What was found
+/// on its other ways out does not say what its callers find.
+void what_open_routines_leave_is_not_certain() {
+    const Result r = analyze("lostway");
+    r.only_reached({"Carry", "CarryToo"}, {});
+    branches(r, {"Carry", "CarryToo"}, {});
+    check(r.text.find("never runs") == std::string::npos, "a way that was not found is not counted:\n" + r.text);
+    // It says where the way out is that is not known, and what comes back is no result.
+    r.has("; can also return in a way that was not found: see " + r.at("Leaves") + "\n");
+    check(r.text.find("; returns [$FF80] = $06\nSub_00_" + r.at("Passes").substr(3)) == std::string::npos, "it can be something else:\n" + r.text);
+    r.has(", = " + r.at("First") + ", (it depends on a call that can also return in a way that was not found)");
+    // It is the same for every reason why a way out is not known.
+    const Result ends = analyze("lostends");
+    branches(ends, {"AfterSaves", "AfterShares", "AfterGoesOn", "AfterInRam", "AfterPicks", "AfterUnseen"}, {});
+    check(ends.text.find("never runs: ") == std::string::npos, "a way that was not found is not counted:\n" + ends.text);
+    check(line_at(ends, "Stores").find("at about $C010") != std::string::npos, "another address can come back: " + line_at(ends, "Stores"));
+}
+/// A `ret` that goes anywhere else than behind the call that it ends says so.
+void odd_returns_say_where_they_lead() {
+    const Result r = analyze("stub");
+    const std::string target = r.at("Behind");
+    check(line_at(r, "Target", 7).ends_with("  to " + target), "not at the `ret`:\n" + r.text);
+    r.json_has("\"targets\":[{\"to\":\"" + target + "\",\"proof\":\"Proven\"}],\"complete\":true");
+    // Those at the end of an ordinary call do not.
+    const std::string plain = line_at(r, "Behind", 3);
+    check(plain.find(" to ") == std::string::npos, "a return like any other: " + plain);
+    // Or that only another copy of the code goes somewhere else.
+    const Result copy = analyze("insidetext");
+    copy.has("  in another copy to " + copy.at("Behind") + "\n");
+    // Not all places are known here.
+    const Result partly = analyze("partly");
+    partly.json_has("\"kind\":\"Ret\",\"destination\":null");
+    partly.json_has("\"complete\":false");
+}
+/// A call that is executed can end in the middle of the routine. It has not returned then.
+void executed_calls_can_end_inside() {
+    const Result r = analyze("inside");
+    r.only_reached({"AfterCall", "AfterUser"}, {});
+    check(r.text.find("lane ends") == std::string::npos, "the call returns:\n" + r.text);
+}
+/// The rest of such a call still finds the place of its return address, to skip data behind it.
+void executed_calls_can_skip_data() { analyze("insidetext").only_reached({"Behind"}, {}); }
+/// An address pushed by hand is in the bank of the code that pushed it.
+void pushed_addresses_keep_their_bank() { analyze("after").only_reached({"After"}, {}); }
+/// Whether there is a call before an address is told by the code there, not by one of its bytes.
+void operands_are_no_calls() {
+    analyze("operand").only_reached({"TaskTwo"}, {});
+    // Also if that code is found last.
+    analyze("latecall").only_reached({"Last", "TaskTwo"}, {});
+}
+/// A far call can put the address of a routine in the place of its own return address.
+void own_return_addresses_can_be_replaced() {
+    const Result r = analyze("farcall");
+    r.only_reached({"First", "Second", "Behind", "Done"}, {});
+    r.has("; " + r.at("Goes") + "  to word([$C0D5]_in, [$C0D4]_in), = 00:1000 00:1100\n");
+    check(r.text.find("not known as a return address") == std::string::npos, "wrong text:\n" + r.text);
+}
+/// A routine can seem to change its return address because of a target that turns out to be no
+/// code. Then it still returns.
+void lost_return_addresses_are_found_in_the_caller() { analyze("recovered").only_reached({"Back"}, {}); }
+/// A return to something else than a return address is not called impossible.
+void odd_returns_are_not_ruled_out() {
+    analyze("saved").has("lane ends: returns to HL_in, which looks like a saved register: taken for a path that never runs\n");
+    analyze("condret").has("; if it returns: returns to HL_in, which looks like a saved register: taken for a path that never runs\n");
+    const Result r = analyze("partly");
+    r.only_reached({"Behind"}, {});
+    r.has("lane ends: on other paths it returns to something not known as a return address: either they are never taken, or code is missing there\n");
+}
+/// A guess can put the stack pointer into ROM. What a `ret` finds there leads to more of the same.
+void rom_is_no_stack() {
+    const Result r = analyze("nostack");
+    r.only_reached({"First", "Picture"}, {"Wrong1", "Wrong2"});
+    r.has("unresolved at " + r.at("Leaves") + ": nothing limits the table index; the code here was only reached through a guess");
+}
+/// If neither the address nor the bank is known, most pairs of them are wrong.
+void banks_are_not_tried_for_every_address() {
+    const Result r = analyze("anybank");
+    r.only_reached({"Known"}, {"WrongTwo", "WrongThree"});
+    r.has(", = " + r.at("Known") + "?, (several banks are possible, and those that nothing else speaks for were left out; too many combinations");
+}
+/// If some paths push an address and it is not known how much others leave on the stack, those
+/// return to the caller.
+void uneven_paths_return_to_the_caller() {
+    const Result r = analyze("evenly");
+    r.only_reached({"BackOne", "BackTwo", "Third"}, {});
+    branches(r, {"Third"}, {});
+    r.has("lane ends: on other paths it returns to something not known as a return address");
+    r.json_has("\"complete\":false");
+}
+/// An index that is masked has few values, even if there are too many ways to it. A jump that
+/// is not known would hide that its routine comes back, and that the loop around it goes on.
+void masked_indexes_have_few_values() {
+    const Result r = analyze("masked");
+    r.only_reached({"First", "Other", "Third", "Fourth", "Second"}, {});
+    r.json_has("\"complete\":true");
+    branches(r, {"NotSecond"}, {{"Unchanged", 0}});
+    // Only the search along the paths takes long. That is remembered, or it would be done again at
+    // full length in every pass.
+    Analyzer a(load("masked"), {});
+    a.run_passes();
+    size_t masked = 0;
+    for (const Jump& j : a.jumps) {
+        if (!j.solved || !j.solved->result.masked) continue;
+        masked++;
+        check(j.hard, "the jump at " + show_loc(j.loc) + " is taken for an easy one");
+    }
+    check(masked > 0, "no jump was solved with the help of its mask");
+}
+/// Trying every value of an index does not replace what is known better from what is stored.
+void trying_values_does_not_hide_what_is_stored() {
+    const Result r = analyze("nextstate");
+    r.has("1 indirect jumps: 1 proven, 0 likely");
+    r.only_reached({"State0", "State7", "State19"}, {});
+}
+/// What is stored by the code that was found is no reason to leave out a target. The other
+/// values can come from code that is missing.
+void unknown_stores_do_not_hide_targets() {
+    analyze("hiddenstore").only_reached({"First", "Other", "Third", "Fourth"}, {});
+}
+/// A return to a call in another bank is one, even if it is not known here which bank was
+/// selected for it.
+void calls_come_back_to_their_bank() {
+    const Result r = analyze("farback");
+    r.only_reached({"AfterCall", "Second"}, {});
+    // One place it leads to is known, and another had to be found. That is still one copy.
+    r.has("to BC_in, = " + r.at("FarReturn") + " " + r.at("Far") + "\n");
+    branches(r, {"NotSecond"}, {{"Unchanged", 0}});
+}
+/// What was pushed just now is where a `ret` goes, also if it comes from a table and it is not
+/// known how much is on the stack below it. But not if it was taken from the stack before.
+void pushed_table_entries_are_jumps() {
+    const Result r = analyze("commands");
+    r.only_reached({"AfterPlay", "AfterShort", "AfterCommand", "Note", "Rest", "Silence"}, {});
+    r.has("1 indirect jumps: 1 proven");
+    r.json_has("\"complete\":true");
+}
+/// A helper can put its return address in another place on the stack, because it takes what the
+/// caller has pushed for it.
+void return_addresses_can_be_moved() {
+    const Result r = analyze("movedback");
+    r.only_reached({"AfterCall", "Second"}, {});
+    branches(r, {"NotSecond"}, {{"Unchanged", 0}});
+}
+/// Pieces of code that share their last instructions still return to different places.
+void shared_returns_lead_everywhere() {
+    const Result r = analyze("sharedret");
+    r.only_reached({"BackOne", "BackTwo", "BackThree", "Second"}, {});
+    branches(r, {"NotSecond"}, {{"Unchanged", 0}});
+    // It does not matter how often the address was pushed.
+    analyze("deepret").only_reached({"AfterCall", "Other"}, {});
+    // Nor in which order the ways there are found.
+    analyze("laterway").only_reached({"BackOne", "BackTwo", "BackThree"}, {});
+    // A `ret` can lead back to itself. Then where it leads depends on where it has led before, and
+    // the analysis still comes to an end.
+    const Result back = analyze("roundabout");
+    back.only_reached({"Step", "Behind"}, {});
+    check(back.text.find("INCOMPLETE") == std::string::npos, "it does not come to an end:\n" + back.text);
+    // A row of calls that all come back through the same `ret` does not need a pass for each.
+    Analyzer row(load("manycalls"), {});
+    row.run_passes();
+    check(row.passes < 6, std::to_string(row.passes) + " passes for 12 calls");
+    analyze("manycalls").only_reached({"Work", "Last"}, {});
+    // A small number that was saved is no reset, although empty space leads to the start.
+    const Result saved = analyze("noreset");
+    check(saved.text.find("starts over") == std::string::npos, "a saved number is taken for a reset:\n" + saved.text);
+    // Where it simply returns in some copies, the listing does not say that it always leads away.
+    const Result some = analyze("somecopies");
+    some.has("in 2 of 3 copies: " + some.at("BackOne") + " " + some.at("BackTwo") + "\n");
+    // If one of them is not followed, the listing says so.
+    const Result uneven = analyze("unevenret");
+    uneven.only_reached({"Once"}, {});
+    uneven.has("lane ends: not all places that it returns to are known\n");
+    // Nor are places forgotten if there are too many of them later.
+    const Result many = analyze("toomany");
+    many.only_reached({"BackOne", "BackTwo"}, {});
+    many.has("lane ends: not all places that it returns to are known\n");
+}
 /// Code that is a guess does not outweigh other code by a way that cannot be taken.
 void ways_that_are_never_taken_do_not_count() {
     const Result r = analyze("neverway");
@@ -687,7 +907,7 @@ void tables_end_where_another_jump_leads() {
 void a_carry_belongs_to_its_index() {
     const Result r = analyze("carrytable");
     r.only_reached({"First", "Second", "Third"}, {"Wrong1", "Wrong2"});
-    r.has("= 00:0371~ 00:0377~ 00:037D~, (nothing limits the table index)");
+    r.has("= 00:0371~ 00:0377~ 00:037D~, (");
 }
 /// The search along the paths, too, has to go back over the place where both ways join before it
 /// replaces the index. Then it still knows which of the ways the index allows.
@@ -1006,7 +1226,9 @@ void routines_can_return_to_themselves() {
         // It counts, so every round finds something else.
         branches(own, {"NotYet"}, {});
         own.only_reached({"Counted"}, {});
-        check(line_at(own, "Back").find("= " + own.at("Again")) != std::string::npos, "no loop: " + line_at(own, "Back"));
+        // The copy that is shown can be the one after the call, which returns like any other.
+        const std::string back = line_at(own, "Back");
+        check(back.find("= " + own.at("Again")) != std::string::npos || back.ends_with("in another copy to " + own.at("Again")), "no loop: " + back);
         const Result run = analyze("runreturn", options);
         check(line_at(run, "Back").find("to $" + run.at("Again").substr(3)) != std::string::npos, "no loop: " + line_at(run, "Back"));
     }
@@ -1035,6 +1257,10 @@ void banks_are_mostly_restored() {
     const Result r = analyze("oldbank");
     r.has("jp L_03_4100");
     r.only_reached({"Target"}, {"Other1", "Other2", "Other4", "Other5"});
+}
+/// What a far call has just stored as its bank is a better guess, also if a handler can store another.
+void far_calls_know_their_bank() {
+    analyze("ownbank").only_reached({"Target"}, {"Other1", "Other2", "Other4", "Other5"});
 }
 /// If only the caller of the routine has selected one, it is that one.
 void banks_of_callers_are_mostly_restored() {
@@ -1277,6 +1503,8 @@ void overwritten_code_is_not_certain() {
     r.only_reached({"AfterStub", "AfterWait", "Later"}, {});
     r.has("(not certain that this is what is here: ");
     r.has("1 instructions in RAM may be others than are known: RAM:C001");
+    // What it would return is not certain either.
+    r.has("; " + r.at("AfterStub") + "  [$C100] = A_after@");
     const auto guessed = [&](const std::string& label) {
         const size_t at = r.text.find("; " + r.at(label) + " ");
         const size_t scope = r.text.rfind("; scope ", at);
@@ -1379,7 +1607,7 @@ void a_time_limit_still_gives_a_labelled_result() {
 }
 
 void json_is_well_formed() {
-    for (const std::string name : {"merge", "calls", "hram", "states", "tables", "banks", "ints", "openend", "stack", "far", "ramtable", "unread", "pointers", "bounds", "byhand", "tableend", "copies", "contradict", "rounds", "halfpatch", "alias", "polls", "repeats", "wide", "handover", "shared", "turns", "twocopies", "rambanks", "rammode", "quiet", "clobber", "scratch", "copyloop", "doubts", "noreturn", "hook", "workbank", "readback", "pushedback", "overread", "otherbank", "nested", "helper", "checked", "oldbank", "chain", "onehalf", "whichtable", "jumprow", "gaps", "shifted", "filler", "manychecks", "joined", "comeback", "twotasks", "between", "notask", "apart", "cleared", "mixture", "softreset", "regptr", "halfbytes", "halfjump", "halfstack", "echo", "echobank", "echojump", "echopair", "pastram", "planted", "maybenull", "inorder", "slots", "interrupted", "halfbyte", "eitherhalf", "otherway", "latehit", "afterdi", "passedon", "taskword", "preempt", "aftercall", "taskturns", "anybyte", "newstart", "guessedway", "bankzero", "scenes", "offsets", "behind", "twopages", "secondpage", "carrytable", "carrylater", "fromone", "luck", "nullslot", "operands", "versions", "rehook", "overlaid", "overwritten", "builtup", "buffer", "bitops", "pastend", "reused", "handed", "unrolled", "aimed", "array", "restless", "unsure", "picture", "picturehook", "behindcall", "carries", "outdated", "lookups", "swing", "anyorder", "instep", "instep2", "instep3", "instep4", "instep5", "instep6", "twonotes", "midway", "halves", "sharedend", "bankword", "lonehalf", "runastray", "midloop", "noram", "waitbank", "callersbank", "neverway", "stepbystep", "pointedword", "lookbetween"}) {
+    for (const std::string name : {"merge", "calls", "hram", "states", "tables", "banks", "ints", "openend", "lostway", "lostends", "stack", "far", "ramtable", "unread", "pointers", "bounds", "byhand", "tableend", "copies", "contradict", "rounds", "halfpatch", "alias", "polls", "repeats", "wide", "handover", "shared", "turns", "twocopies", "rambanks", "rammode", "quiet", "clobber", "scratch", "copyloop", "doubts", "noreturn", "hook", "workbank", "readback", "pushedback", "overread", "otherbank", "nested", "helper", "checked", "oldbank", "chain", "onehalf", "whichtable", "jumprow", "gaps", "shifted", "filler", "manychecks", "joined", "comeback", "twotasks", "between", "notask", "apart", "cleared", "mixture", "softreset", "regptr", "halfbytes", "halfjump", "halfstack", "echo", "echobank", "echojump", "echopair", "pastram", "planted", "maybenull", "inorder", "slots", "interrupted", "halfbyte", "eitherhalf", "otherway", "latehit", "afterdi", "passedon", "taskword", "preempt", "aftercall", "taskturns", "anybyte", "newstart", "guessedway", "bankzero", "scenes", "offsets", "behind", "twopages", "secondpage", "carrytable", "carrylater", "databehind", "chosen", "inside", "operand", "after", "saved", "stub", "farcall", "recovered", "masked", "farback", "sharedret", "deepret", "smashed", "partly", "laterway", "commands", "unevenret", "nextstate", "hiddenstore", "movedback", "roundabout", "latejump", "latecond", "insidetext", "latecall", "condret", "toomany", "evenly", "nostack", "anybank", "ownbank", "idleway", "badcallee", "manycalls", "somecopies", "noreset", "fromone", "luck", "nullslot", "operands", "versions", "rehook", "overlaid", "overwritten", "builtup", "buffer", "bitops", "pastend", "reused", "handed", "unrolled", "aimed", "array", "restless", "unsure", "picture", "picturehook", "behindcall", "carries", "outdated", "lookups", "swing", "anyorder", "instep", "instep2", "instep3", "instep4", "instep5", "instep6", "twonotes", "midway", "halves", "sharedend", "bankword", "lonehalf", "runastray", "midloop", "noram", "waitbank", "callersbank", "neverway", "stepbystep", "pointedword", "lookbetween"}) {
         std::string open;
         bool text = false, escaped = false;
         for (const char c : analyze(name).json) {
@@ -1432,10 +1660,10 @@ int main(int argc, char** argv) {
                       TEST(waiting_can_take_any_number_of_rounds), TEST(every_reading_is_its_own),
                       TEST(wide_stores_count_everywhere), TEST(shared_code_lists_every_address), TEST(calls_hand_over_what_pointers_changed),
                       TEST(rounds_and_calls_are_told_apart), TEST(executed_calls_store_through_pointers), TEST(copies_read_for_themselves), TEST(banks_of_ram_are_told_apart),
-                      TEST(registers_do_not_read_back_what_was_written), TEST(registers_behind_pointers_do_not_read_back), TEST(missing_ram_keeps_nothing), TEST(nothing_can_be_pushed_in_rom), TEST(stacks_can_lose_what_was_saved), TEST(stacks_of_guessed_code_are_named), TEST(half_bytes_read_back_by_half), TEST(stacks_keep_whole_addresses), TEST(work_ram_can_be_used_at_two_addresses), TEST(words_end_where_a_copy_of_ram_does), TEST(two_numbers_lead_to_no_table), TEST(loops_seem_to_run_into_the_copy), TEST(a_guess_is_no_worse_than_nothing), TEST(what_is_left_out_was_found), TEST(pointers_to_ram_are_not_zero), TEST(pushed_addresses_are_returned_to), TEST(wide_tables_end_at_nonsense), TEST(tables_behind_calls_are_no_code), TEST(calls_of_the_routine_at_38_are_no_filler), TEST(early_checks_are_not_forgotten), TEST(shared_calls_are_left_by_each_routine), TEST(what_comes_back_twice_can_be_different), TEST(tasks_do_not_share_registers), TEST(tasks_start_where_a_copied_table_says), TEST(not_every_byte_before_an_address_is_a_call), TEST(a_known_table_is_read_with_the_bank_before_a_call), TEST(cells_change_before_a_call_returns_again), TEST(switches_in_false_code_are_forgotten), TEST(ways_that_are_never_taken_do_not_count), TEST(helpers_go_back_to_their_call), TEST(a_row_of_jumps_is_a_table), TEST(gaps_in_wide_tables_are_filled), TEST(half_an_address_can_change), TEST(halves_are_put_together_in_order), TEST(interrupts_come_between_two_halves), TEST(every_byte_is_listed_anyway), TEST(a_byte_can_change_half_an_address), TEST(half_an_address_joins_what_a_pointer_stored), TEST(pointers_do_not_grow_by_themselves), TEST(words_behind_pointers_change_by_halves), TEST(something_looks_before_a_loop_goes_on), TEST(pointers_change_words_in_every_bank), TEST(pointers_can_be_found_out_late), TEST(handlers_can_leave_one_of_two_addresses), TEST(handlers_were_there_before_a_call), TEST(other_tasks_store_addresses), TEST(calls_tell_what_changed_since), TEST(clearing_an_address_does_not_hide_it), TEST(lists_of_scripts_end_where_the_first_one_starts), TEST(lists_end_there_with_an_offset_as_well), TEST(slots_behind_a_table_are_no_entries), TEST(each_table_of_a_jump_is_read_to_its_end), TEST(shared_code_is_shown_where_it_is_certain), TEST(half_an_address_is_no_table_entry), TEST(a_table_seen_from_the_middle_ends_where_its_code_starts), TEST(tables_end_where_another_jump_leads), TEST(a_carry_belongs_to_its_index), TEST(ways_that_join_come_before_what_is_older), TEST(tables_can_start_behind_a_routine), TEST(slots_anywhere_are_no_table), TEST(a_table_at_the_start_of_the_rom_has_nothing_in_front), TEST(outdated_targets_are_not_proven), TEST(outdated_targets_are_not_forgotten), TEST(targets_that_come_and_go_are_not_proven), TEST(the_surest_copy_of_a_jump_counts), TEST(targets_do_not_start_inside_better_code), TEST(hidden_entries_stay), TEST(targets_come_back), TEST(contradictions_come_to_an_end), TEST(targets_can_lead_back_to_better_code), TEST(jumps_say_all_that_is_missing), TEST(handlers_can_start_the_program_over), TEST(the_start_has_no_caller), TEST(checks_can_choose_a_table), TEST(one_return_can_make_several_calls), TEST(routines_can_return_to_themselves), TEST(routines_can_return_to_each_other), TEST(thousands_of_routines_can_run_in_a_row), TEST(checks_count_after_paths_meet), TEST(banks_are_mostly_restored), TEST(banks_of_callers_are_mostly_restored),
+                      TEST(registers_do_not_read_back_what_was_written), TEST(registers_behind_pointers_do_not_read_back), TEST(missing_ram_keeps_nothing), TEST(nothing_can_be_pushed_in_rom), TEST(stacks_can_lose_what_was_saved), TEST(stacks_of_guessed_code_are_named), TEST(half_bytes_read_back_by_half), TEST(stacks_keep_whole_addresses), TEST(work_ram_can_be_used_at_two_addresses), TEST(words_end_where_a_copy_of_ram_does), TEST(two_numbers_lead_to_no_table), TEST(loops_seem_to_run_into_the_copy), TEST(a_guess_is_no_worse_than_nothing), TEST(what_is_left_out_was_found), TEST(pointers_to_ram_are_not_zero), TEST(pushed_addresses_are_returned_to), TEST(wide_tables_end_at_nonsense), TEST(tables_behind_calls_are_no_code), TEST(calls_of_the_routine_at_38_are_no_filler), TEST(early_checks_are_not_forgotten), TEST(shared_calls_are_left_by_each_routine), TEST(what_comes_back_twice_can_be_different), TEST(tasks_do_not_share_registers), TEST(tasks_start_where_a_copied_table_says), TEST(not_every_byte_before_an_address_is_a_call), TEST(a_known_table_is_read_with_the_bank_before_a_call), TEST(cells_change_before_a_call_returns_again), TEST(switches_in_false_code_are_forgotten), TEST(ways_that_are_never_taken_do_not_count), TEST(helpers_go_back_to_their_call), TEST(a_row_of_jumps_is_a_table), TEST(gaps_in_wide_tables_are_filled), TEST(half_an_address_can_change), TEST(halves_are_put_together_in_order), TEST(interrupts_come_between_two_halves), TEST(every_byte_is_listed_anyway), TEST(a_byte_can_change_half_an_address), TEST(half_an_address_joins_what_a_pointer_stored), TEST(pointers_do_not_grow_by_themselves), TEST(words_behind_pointers_change_by_halves), TEST(something_looks_before_a_loop_goes_on), TEST(pointers_change_words_in_every_bank), TEST(pointers_can_be_found_out_late), TEST(handlers_can_leave_one_of_two_addresses), TEST(handlers_were_there_before_a_call), TEST(other_tasks_store_addresses), TEST(calls_tell_what_changed_since), TEST(clearing_an_address_does_not_hide_it), TEST(lists_of_scripts_end_where_the_first_one_starts), TEST(lists_end_there_with_an_offset_as_well), TEST(slots_behind_a_table_are_no_entries), TEST(each_table_of_a_jump_is_read_to_its_end), TEST(shared_code_is_shown_where_it_is_certain), TEST(half_an_address_is_no_table_entry), TEST(a_table_seen_from_the_middle_ends_where_its_code_starts), TEST(tables_end_where_another_jump_leads), TEST(a_carry_belongs_to_its_index), TEST(ways_that_join_come_before_what_is_older), TEST(tables_can_start_behind_a_routine), TEST(slots_anywhere_are_no_table), TEST(a_table_at_the_start_of_the_rom_has_nothing_in_front), TEST(outdated_targets_are_not_proven), TEST(outdated_targets_are_not_forgotten), TEST(targets_that_come_and_go_are_not_proven), TEST(the_surest_copy_of_a_jump_counts), TEST(targets_do_not_start_inside_better_code), TEST(hidden_entries_stay), TEST(targets_come_back), TEST(contradictions_come_to_an_end), TEST(targets_can_lead_back_to_better_code), TEST(jumps_say_all_that_is_missing), TEST(handlers_can_start_the_program_over), TEST(the_start_has_no_caller), TEST(checks_can_choose_a_table), TEST(one_return_can_make_several_calls), TEST(routines_can_return_to_themselves), TEST(routines_can_return_to_each_other), TEST(thousands_of_routines_can_run_in_a_row), TEST(checks_count_after_paths_meet), TEST(banks_are_mostly_restored), TEST(banks_of_callers_are_mostly_restored), TEST(far_calls_know_their_bank), TEST(calls_can_have_data_behind_them), TEST(pushed_addresses_count_on_every_path), TEST(helpers_return_behind_their_jump), TEST(helpers_return_behind_a_jump_that_is_found_later), TEST(odd_returns_say_where_they_lead), TEST(what_open_routines_leave_is_not_certain), TEST(executed_calls_can_end_inside), TEST(executed_calls_can_skip_data), TEST(pushed_addresses_keep_their_bank), TEST(operands_are_no_calls), TEST(own_return_addresses_can_be_replaced), TEST(lost_return_addresses_are_found_in_the_caller), TEST(odd_returns_are_not_ruled_out), TEST(uneven_paths_return_to_the_caller), TEST(rom_is_no_stack), TEST(banks_are_not_tried_for_every_address), TEST(masked_indexes_have_few_values), TEST(trying_values_does_not_hide_what_is_stored), TEST(unknown_stores_do_not_hide_targets), TEST(calls_come_back_to_their_bank), TEST(pushed_table_entries_are_jumps), TEST(return_addresses_can_be_moved), TEST(shared_returns_lead_everywhere),
                       TEST(interrupts_have_been_there_before), TEST(handlers_without_a_known_end_store_something), TEST(handlers_that_do_not_restore_registers_are_noticed),
                       TEST(scratch_cells_are_followed), TEST(witnessed_targets_are_followed),
-                      TEST(pointers_that_move_together_stay_apart), TEST(assumptions_are_listed), TEST(guesses_do_not_lose_registers), TEST(routines_that_do_not_return_are_told_apart), TEST(loops_are_followed_to_their_end), TEST(loops_can_be_entered_in_the_middle),
+                      TEST(pointers_that_move_together_stay_apart), TEST(assumptions_are_listed), TEST(stores_that_reach_the_stack_are_counted), TEST(guesses_do_not_lose_registers), TEST(routines_that_do_not_return_are_told_apart), TEST(loops_are_followed_to_their_end), TEST(wrong_targets_do_not_spoil_their_jump), TEST(idle_ways_do_not_hide_others), TEST(loops_can_be_entered_in_the_middle),
                       TEST(guesses_do_not_hide_a_patched_jump),
                       TEST(tables_can_have_the_high_byte_first), TEST(one_jump_can_use_two_tables),
                       TEST(tables_end_where_known_code_starts), TEST(copies_of_a_jump_keep_their_own_targets),

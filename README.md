@@ -117,7 +117,11 @@ Decisions worth knowing:
   are assumed to end, but not after any particular number of rounds: they are only
   passed by if another round would leave the same behind, and otherwise treated like
   any loop whose number of rounds is not known.
-- What an unresolved jump leads to is missing. Values, addresses, `always` and
+- What an unresolved jump leads to is missing. If a routine contains one, it can also return
+  in a way that was not found. The listing says so above it (`open_at` in the JSON), and what a
+  call of it leaves in the registers and in the cells that it is known to change is not certain:
+  it is written as `A_after@00:0165`. Other cells that it changes in a way that was not found are
+  not known. Apart from that, values, addresses, `always` and
   `never` only hold for the code that was found: in `cpu_instrs`, which loads one test
   after another to the same place, two instructions are said to never run because the
   way there is missing. If that includes all ways out of a routine, code
@@ -125,6 +129,8 @@ Decisions worth knowing:
   back was found.
 - `complete` in the JSON says that every value the address of a jump can have was found
   and is a target. A single proven target can be one of several if that is not set.
+  `indirect_jumps` also has each `ret` that leads anywhere else than behind the call that it
+  ends. Its `destination` is `null` if no jump had to be solved for that.
 - Guessed code that is out of step with better code, so that instructions overlap,
   is rejected.
 - Rules simplify the ASTs. What they miss is found by trying: an AST or a set of
@@ -195,8 +201,9 @@ Decisions worth knowing:
   if it depends on something unknown how far a pointer goes, its addresses are an
   estimate: 20 rounds, and then the rest of the memory it is in.
 - A pointer that is moved step by step is assumed to stay in the kind of memory it
-  started in, unless a loop with a known number of rounds takes it further, and not
-  to hit the return addresses on the stack.
+  started in, unless a loop with a known number of rounds takes it further.
+- Stores through pointers are assumed not to change a return address on the stack. The
+  summary says how many could, going by the addresses they can have, and where they are.
 - Interrupts are assumed to find the registers the program has while waiting.
 - A jump to code that first loads a new stack pointer never comes back. So a soft reset is no
   part of the interrupt handler that starts it, also if the handler pushes the address and
@@ -236,6 +243,16 @@ Decisions worth knowing:
   says nothing about the jump. When most of such addresses are nonsense, none is used.
 - Code that resets the stack pointer and goes on somewhere else leaves its callers
   behind: that ends the lane, and where it goes is walked as a routine of its own.
+- A routine that puts another address in the place of its return address goes there: behind
+  the data that follows the call, to an entry of a table there, or to an address from two
+  cells in RAM. Such a routine is walked inside each caller. If the address is not known, the
+  listing says so.
+- Pieces of code can share a `ret` and still return to different places. It is followed on each
+  path that leads there.
+- `returns to HL_in, which looks like a saved register` at the end of a lane means that a `ret`
+  finds a register on the stack that was saved there. This is taken for a path that never
+  runs. `returns to $4E00, not known as a return address` is less clear: either it is such a
+  path, or the code there is missing.
 - An interrupt that only guessed code enables is walked, but counts as a guess.
 - Code in RAM is only certain if the way there stored it, or if nothing else is ever stored
   there. If it can be one of several instructions, all of them are followed (up to 16), or

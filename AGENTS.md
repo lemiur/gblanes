@@ -122,8 +122,8 @@ repeat, `_long@`).
    and `publish` tells the callers what is new.
 2. `sweep` forgets scopes that nothing leads to any more.
 3. `find_certain`, `add_interrupts`, `find_wram_bank`, `find_certain` again,
-   `inline_stack_tricks`, `follow_stacks_off_ram`, `find_routine_at_38`, `find_tail_calls`,
-   `rescan`, `watch_tasks`.
+   `inline_stack_tricks`, `follow_stacks_off_ram`, `find_routine_at_38`, `learn_calls`,
+   `look_again_at_returns`, `find_tail_calls`, `find_shared_returns`, `rescan`, `watch_tasks`.
 4. `collect_ram_code` and `settle_ram_code`: which bytes are stored where code in RAM could be.
 5. `reject_bad_targets` takes out targets that lead into nonsense.
 6. `resolve_jumps` works out the computed jumps, and which instructions can be in RAM
@@ -147,6 +147,11 @@ needs that as well, or two rules can undo each other forever. See
 - `walk` goes through a scope with `step`. `State::exec` does what an instruction does;
   `State::load` and `State::store` decide what a memory access gives and what it may have
   overwritten. Jumps, calls and returns go through `jump`, `call`, `ret` and `transfer` to `edge`.
+- `judge` decides what the address is that a `ret` has popped, in a fixed order, and `arrive` acts
+  on it. If paths with different return addresses share the `ret`, `popped_words` goes back to
+  where they met, and `judge` decides for each. A return that is missed is not only missing code:
+  the loop around the call is not seen, and what was true in the first round looks certain. See
+  [Where a `ret` goes](cpp/README.md#where-a-ret-goes).
 - Code that first loads a new stack pointer starts the program over (`sets_stack`,
   `start_over`), and so does a jump to `program_start`. It is no part of the routine or handler
   that goes there. A `ret` in the start of the program finds no address left by a caller
@@ -180,7 +185,8 @@ Functions that look at the structure of a tree expect an evaluated one, so call 
    of a jump starts with what another one has (`copy_targets`).
 2. `resolve_jumps` calls `solve_target`. That tries the values which the checks of an index let
    through (`limited_values`), then goes back along the paths (`solve`), and if that fails once
-   more with every check counted (`by_checks`).
+   more with every check counted (`by_checks`). If there are still too many ways, but the program
+   masks the index, the few values that are left are tried wherever it comes from (`by_masks`).
 3. `find_targets` turns values into targets. `plausible` asks whether there can be code
    (`starts_well`, `leads_nowhere_bad`). `table_end` and `wide_table_end` say where a table ends,
    `fill_gaps` reads entries between those that were found, `row_of_jumps` recognizes rows of
@@ -233,7 +239,10 @@ Functions that look at the structure of a tree expect an evaluated one, so call 
 | a list is called complete and is not | the end of `find_targets`, `keep_stored_together`; for an address in two cells `words`, `find_mixed` and `both_halves` |
 | code in RAM is missing or `not certain` | `collect_ram_code`: is `more` set, and by which store? Then `opcode`, `find_versions` |
 | `code that is only a guess stores something else here`, or it should say so | `find_real`: how is that code reached? Then `stored_code`, `not_counted` |
+| a `ret` leads nowhere, or somewhere wrong | `judge` first; `popped_words` if paths share it |
+| pass after pass walks the same scopes, and nothing is new | a check after the pass that sees something else than the walk, as `find_shared_returns` once did |
 | `never` or `never runs`, but it happens | `under`, `Arena::possible`; is it the same reading, copy or round? Is a way there missing? |
+| what a call leaves is wrong, or it is `_after` and should be known | `open_end`: which ends of a routine count as not known. Then `doubt_results` |
 
 ## Build and test
 

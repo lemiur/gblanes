@@ -176,13 +176,55 @@ struct End {
         Restart,
         Unresolved,
         GaveUp,
-        /// Returns to something that does not look like a return address. Mostly that is a
-        /// saved register, on a path that the program never takes. That is no proof.
+        /// Returns to a value that nothing shows to be a return address. Mostly it was pushed to
+        /// save a register, and the program never takes this path. But that is not certain.
         Unbalanced,
     };
     Tag tag = Edges;
     /// Where a restart goes.
     Loc to = 0;
+    /// What an unbalanced return takes from the stack.
+    E value = 0;
+    /// Whether only some of the paths that share a return take something like that.
+    bool partly = false;
+};
+
+/// What a word is that a `ret` has popped, from the most to the least certain. `Analyzer::judge`
+/// decides it.
+struct Arrival {
+    enum Kind : uint8_t {
+        /// The return address of the routine.
+        Own,
+        /// An address to return to: behind a call, behind the data after one, or behind the jump of
+        /// a routine that pushed it by hand.
+        Address,
+        /// Code that sets up the stack again. The program starts over there.
+        Reset,
+        /// Where the program goes because it has put that there: like a computed jump.
+        Computed,
+        /// The routine has changed its own return address. Only its callers show where it goes.
+        Replaced,
+        /// Nothing shows that it is a return address. Mostly a register was saved there.
+        Saved,
+    };
+    Kind kind;
+    /// Where it leads, as far as that is known.
+    std::vector<Loc> to;
+};
+
+/// A word that was popped, and the stack pointer after that.
+struct Popped {
+    E word, sp;
+    auto operator<=>(const Popped&) const = default;
+};
+/// What a `ret` that several paths share has popped, and what that can stand for: `ways`. They are
+/// not `complete` if there are too many paths. With `others` there is more than those, and with
+/// `flags` some paths have pushed AF.
+struct Returns {
+    Popped popped;
+    std::vector<Popped> ways;
+    bool complete, others = false, flags = false;
+    bool operator==(const Returns&) const = default;
 };
 
 /// Outcome of running a loop whose values are all known.
@@ -243,6 +285,8 @@ struct Scope {
     /// Where it looked at its routine's return address.
     std::optional<Loc> touched;
     StackUse stack;
+    /// Where it returns to at its end, if that depends on the path.
+    std::optional<Returns> returns;
     End end;
     std::unique_ptr<Loop> loop;
     bool force = true;
@@ -331,6 +375,8 @@ struct Solved {
     /// Symbols that could not be resolved.
     std::set<E> stuck;
     bool truncated = false;
+    /// There are too many paths, but every value was tried that a mask lets through.
+    bool masked = false;
     /// The ways to get here that were not followed to their end, unless there are too many
     /// of them. All values are in `rows` or come from one of these.
     struct Rest {
@@ -443,8 +489,8 @@ struct Jump {
     std::unique_ptr<const Cached> solved;
     /// If that did not get to its end: the values from `Values::solve`, if each is a target.
     std::unique_ptr<const Solved> by_sets;
-    /// Path-by-path evaluation ran out of steps before; do not spend as much on
-    /// it again.
+    /// Path-by-path evaluation ran out of steps before, also if a mask gave an answer then; do not
+    /// spend as much on it again.
     bool hard = false;
     /// How often in a row that gave nothing new, and until which pass it can wait
     /// for the next time.
@@ -472,6 +518,8 @@ struct Jump {
     std::set<uint16_t> assumed_banks;
     /// What the registers hold there, if it is.
     Registers registers{};
+    /// A return with a fixed stack pointer that leads into ROM.
+    bool stack_in_rom = false;
 };
 
 /// A place behind a call that control comes to once more, without that call: `longjmp` loads
@@ -580,6 +628,8 @@ enum HalfBy : uint8_t {
     BY_MANY_WAYS = 4,
     /// The whole word or a single cell: see `Analyzer::handler_came_before`.
     BEFORE_CALL = 8,
+    /// A register or cell: see `Analyzer::find_open_ends`.
+    AFTER_CALL = 16,
 };
 
 class Analyzer {
@@ -755,6 +805,7 @@ public:
     /// Whether an interrupt or another task can come between the two halves of a word, given the
     /// symbols for them, so that they do not belong together.
     bool can_be_mixed(const Words& words, const Node& low, const Node& high) const;
+    bool left_by_open_call(const Node& n) const;
     /// Whether the two halves of a word can have been read before and after an interrupt, or
     /// before and after other tasks had their turn.
     bool read_apart(const Words& words, const Node& low, const Node& high) const;
@@ -777,6 +828,13 @@ public:
     /// Routines that only return if instructions in RAM are what they are taken to be.
     FxSet<FuncId> unsure_returns;
     FxMap<FuncId, uint8_t> unsure_changes;
+    /// Routines in which it is not known everywhere where control goes, and the first such place.
+    /// They can return with something else than what was found.
+    std::map<FuncId, Loc> open_ends;
+    FxMap<FuncId, uint8_t> open_changes;
+    /// Where they are called, and the cells that they change.
+    FxSet<Loc> open_calls;
+    PMap open_cells;
     /// How little each scope can be relied on, and the best of that for each place
     /// in ROM where a scope starts.
     FxMap<ScopeId, uint32_t> doubt;
@@ -893,6 +951,7 @@ public:
     std::string show(E e, FuncId within = NOBODY) const;
     std::string routine_name(FuncId id) const;
     std::string ram_name(Loc l) const;
+    bool all_returns_known(const Returns& x, FuncId func) const;
 
     /// Whether to stop now: the time limit has passed or the disk is nearly full.
     bool out_of_time();
@@ -917,6 +976,8 @@ private:
     struct Past {
         Loc to;
         State state;
+        /// Whether the return address of the call is gone from the stack.
+        bool returned;
     };
     /// Where control goes when a called routine returns: right after the call,
     /// or to an address that is on the stack already.
@@ -969,6 +1030,18 @@ private:
     /// How often they may still be tried again.
     int chances = 2;
     FxMap<Loc, bool> looks_like_code;
+    /// The places right behind an instruction that was walked in an earlier pass, and whether that
+    /// is a call. In one pass all answers are the same.
+    FxMap<Loc, bool> calls_before;
+    /// The scopes that have asked about a place.
+    FxMap<Loc, FlatSet<ScopeId>> asked_calls;
+    /// Where returns would lead that are taken for paths the program never takes: the scopes that
+    /// end with one, and how often they were looked at again.
+    struct Odd {
+        FlatSet<ScopeId> scopes;
+        uint32_t changes = 0;
+    };
+    FxMap<Loc, Odd> odd_returns;
     /// Whether certain code calls a routine at `$0038`.
     bool calls_38 = false;
     /// Where the table of a jump starts, or the first slot known to be used. A
@@ -1018,13 +1091,16 @@ private:
     const Volatile& stored_by_pointer(Key k) const { return is_the_code(k) ? aimed : loose; }
     std::vector<E> by_pointer_in(Key k) const;
     std::optional<E> given_version(const Conds& conds);
+    /// Whether it takes a byte for anything if a mask leaves few values of it.
+    bool by_masks = false;
     /// When it was last looked whether the drive has room.
     uint64_t checked_drive = UINT64_MAX;
     Deps deps;
     /// What the search came across so far: see `Solved`.
     bool assumed = false, saw_pointer = false, saw_restless = false;
     uint8_t half_changed = 0;
-    size_t max_steps = 1500;
+    static constexpr size_t MAX_STEPS = 1500;
+    size_t max_steps = MAX_STEPS;
     std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
 
     // Tables
@@ -1063,6 +1139,9 @@ private:
     bool starts_unsure(ScopeId s) const;
     bool returns_unsurely(const std::vector<SiteId>& calls, Loc at) const;
     bool find_unsure_returns();
+    std::optional<Loc> open_end(ScopeId s, const std::map<FuncId, Loc>& open) const;
+    bool find_open_ends();
+    void doubt_results(const Walk& w, SiteId site, const std::vector<FuncId>& callees, State& after);
     void name_versions();
     bool is_patched_jump(const Instr& i) const;
     void note_patched(Walk& w, const State& st, const Instr& i);
@@ -1076,7 +1155,9 @@ private:
     void read_again(Walk& w) const;
     void enter_again(State& st, FuncId func, Ctx ctx, Loc at) const;
     Ctx leave_frames(const Walk& w, const State& st) const;
-    bool is_ours(const Walk& w, Ctx ctx, Loc to) const;
+    std::optional<Loc> in_place_of_return(const Walk& w, const State& st, E v);
+    bool in_own_place(const Walk& w, const State& st, E v);
+    bool is_ours(FuncId func, Ctx ctx, Loc to) const;
     void jump(Walk& w, State st, uint16_t addr, EdgeKind kind, Cause cond);
     void go(Walk& w, State st, Loc to, EdgeKind kind, Cause cond);
     void start_over(Walk& w, const State& st, const std::vector<Loc>& to, Cause cond);
@@ -1089,12 +1170,29 @@ private:
     bool comes_back(const Walk& w, const State& st, Loc to) const;
     void return_by_hand(FuncId id, bool Func::*how);
     void arrive(Walk& w, State st, E v, Cause cond, bool trusted);
+    Arrival judge(const Walk& w, const State& st, E v, bool trusted);
+    bool follow(Walk& w, const State& st, const Arrival& x, Cause cond);
+    /// What came of following each path to a shared `ret`: whether one led somewhere, whether
+    /// it is not known what another has popped, whether that or a saved register was popped, and
+    /// whether all of them are known.
+    struct Paths {
+        bool found = false, others = false, odd = false, all = true;
+    };
+    Paths follow_paths(Walk& w, const State& st, E v, Cause cond);
+    Returns popped_words(E v, E sp, std::span<const Edge> own) const;
+    Returns shared_returns(ScopeId s, E v, E sp, std::span<const Edge> own) const;
+    bool is_depth_known(const Popped& x, E sp, FuncId func) const;
+    std::set<Loc> after_own_calls(const Walk& w, uint16_t a) const;
     std::optional<uint8_t> byte_before(Loc at, uint16_t back) const;
     bool follows_call(Loc at) const;
+    bool follows_call(const Walk& w, Loc at);
+    bool learn_calls();
+    bool starts_code(FuncId func, Ctx ctx, Loc at);
+    bool look_again_at_returns();
     bool follows_call_of(Loc at, Loc routine) const;
-    bool follows_dispatch(const Walk& w, Loc at) const;
+    bool follows_dispatch(FuncId func, Ctx within, Loc at) const;
     bool is_routine(const Walk& w, Loc to) const;
-    bool by_hand(const Walk& w, const State& st, E back) const;
+    bool by_hand(const Walk& w, const State& st, E back);
     void ret(Walk& w, State st, Cause cond);
     void note_stack(const State& st);
     std::optional<State> call_to(Walk& w, State st, E dest, Loc next, Cause cond, JumpKind kind = JumpKind::BankedCall);
@@ -1206,6 +1304,7 @@ private:
     bool inline_stack_tricks();
     std::vector<std::pair<SiteId, FuncId>> calls_off_ram() const;
     bool follow_stacks_off_ram();
+    bool find_shared_returns();
     bool find_routine_at_38();
     static constexpr uint32_t GUESS = 0x10000;
     FxMap<ScopeId, uint32_t> doubts() const;
@@ -1303,7 +1402,9 @@ private:
     Solved solve_target(E dest, E bank, const Conds& conds, const Stores& stores, bool hard, FuncId func);
     Solved search_target(E dest, E bank, const Conds& conds, const Stores& stores, bool hard, FuncId func);
     bool overlap(const Targets& targets) const;
-    std::optional<std::vector<Row>> rows_of_checks(std::span<const E> trees, const Conds& conds, bool checked) const;
+    std::vector<E> first_uses(std::span<const E> trees, E sym) const;
+    std::optional<std::vector<Row>> rows_of_checks(std::span<const E> trees, const Conds& conds, bool checked,
+                                                   bool any = false) const;
     std::optional<std::vector<Row>> limited_values(E dest, E bank, const Conds& conds, bool checked) const;
     bool is_shared_word(E e) const;
     std::vector<uint16_t> selected_banks(E bank, bool callers = false, bool before_calls = false);
