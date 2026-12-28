@@ -14,6 +14,7 @@
 #include "ranges.hpp"
 #include "rom.hpp"
 
+#include <algorithm>
 #include <array>
 #include <functional>
 #include <optional>
@@ -203,6 +204,18 @@ struct Between {
     std::optional<std::pair<E, uint32_t>> last_read;
 };
 
+/// The part of its stack that code stores to, counted from the stack pointer that its routine
+/// starts with. The caller's return address is at 0.
+struct StackUse {
+    int low = 0, high = -1;
+    bool empty() const { return low > high; }
+    void add(int first, int last) {
+        low = empty() ? first : std::min(low, first);
+        high = std::max(high, last);
+    }
+    bool operator==(const StackUse&) const = default;
+};
+
 /// Side effects of execution that are not part of the state.
 struct Log {
     std::vector<Key> reads;
@@ -226,6 +239,7 @@ struct Log {
     }
     /// Where the code looked at its own return address or above it.
     std::optional<Loc> touched_return;
+    StackUse stack;
     /// Another RAM bank was selected, and it is not known which one it was before.
     bool left_bank = false;
     /// While code is executed: it has stored through an address that it had read in this very
@@ -276,6 +290,9 @@ E tree_of(Arena& ar, Key k, Content c);
 /// runs of them as one.
 Content content_of(const Arena& ar, Key k, E v);
 
+/// Whether a byte that is pushed at `a` is certain to be there when it is popped again. RAM of the
+/// cartridge is taken to be switched on.
+bool can_hold_stack(const Rom& rom, uint16_t a, bool cgb);
 /// Whether what is stored at one of these addresses can be something else when it is read.
 bool can_lose(const Rom& rom, const Ranges& reach, bool cgb);
 /// Whether one of these addresses only keeps the lower four bits of what is stored there.

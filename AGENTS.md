@@ -122,7 +122,8 @@ repeat, `_long@`).
    and `publish` tells the callers what is new.
 2. `sweep` forgets scopes that nothing leads to any more.
 3. `find_certain`, `add_interrupts`, `find_wram_bank`, `find_certain` again,
-   `inline_stack_tricks`, `find_routine_at_38`, `find_tail_calls`, `rescan`, `watch_tasks`.
+   `inline_stack_tricks`, `follow_stacks_off_ram`, `find_routine_at_38`, `find_tail_calls`,
+   `rescan`, `watch_tasks`.
 4. `collect_ram_code` and `settle_ram_code`: which bytes in RAM are code.
 5. `reject_bad_targets` takes out targets that lead into nonsense.
 6. `resolve_jumps` works out the computed jumps.
@@ -154,9 +155,9 @@ needs that as well, or two rules can undo each other forever. See
 - `merge` puts states together. What differs becomes a `Phi`. Only conditions that all parents
   share are kept.
 - `enter` calls a routine. It is walked inside the caller if it is `inlined` (`set_inline`: it
-  jumps where its caller says, or uses its return address), executed if it has a loop and all it
-  needs is known (`run_call`), and otherwise its summary is filled in with the caller's values
-  (`apply_one`).
+  jumps where its caller says, or uses its return address) or if the caller's stack is not in RAM
+  (`stack_matters`), executed if it has a loop and all it needs is known (`run_call`), and
+  otherwise its summary is filled in with the caller's values (`apply_one`).
 - `run_from` executes loops and calls while every branch is decided, up to `--run-cap`
   instructions. That is how copied code becomes known.
 

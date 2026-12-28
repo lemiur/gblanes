@@ -129,6 +129,11 @@ struct Func {
     std::optional<Loc> inline_why;
     bool ime_on = false;
     bool has_loop = false;
+    /// A `ret` in it can find an address that no call has left there: see
+    /// `Analyzer::return_by_hand`.
+    bool returns_anywhere = false;
+    /// The same where the stack pointer is not the routine's own: it was in ROM at a call.
+    bool stack_in_rom = false;
     uint8_t resets = 0;
     bool retired = false;
     /// An interrupt that only guessed code enables.
@@ -171,8 +176,8 @@ struct End {
         Restart,
         Unresolved,
         GaveUp,
-        /// Returns to a value that was pushed to save a register, which only
-        /// happens on paths the program never takes.
+        /// Returns to something that does not look like a return address. Mostly that is a
+        /// saved register, on a path that the program never takes. That is no proof.
         Unbalanced,
     };
     Tag tag = Edges;
@@ -235,6 +240,7 @@ struct Scope {
     std::vector<JumpId> jumps;
     /// Where it looked at its routine's return address.
     std::optional<Loc> touched;
+    StackUse stack;
     End end;
     std::unique_ptr<Loop> loop;
     bool force = true;
@@ -269,6 +275,8 @@ struct Site {
     /// How often that failed.
     uint8_t failures = 0;
     uint64_t changed_at = 0;
+    /// What the callee leaves behind is from its summary. That takes the stack to be in RAM.
+    bool by_summary = false;
 };
 
 /// An inlined call: where control goes back to its caller.
@@ -617,6 +625,9 @@ public:
     /// Why the analysis ended before everything was settled, if it did.
     std::optional<std::string> stopped;
     size_t passes = 0;
+    /// Calls with a stack that is known not to be in RAM, at least not all of it, although what
+    /// is said about them takes it to be there.
+    std::vector<Loc> stack_lost;
 
     Analyzer(Rom image, Options options);
 
@@ -783,6 +794,8 @@ private:
     /// Locations found to set up the stack, or not to.
     FxMap<Loc, bool> stack_setups;
     FxMap<Spot, std::pair<State, std::optional<Past>>> ran_past;
+    /// Calls that are walked inside the caller because of where its stack is.
+    FxSet<std::pair<Spot, FuncId>> stack_matters;
     /// Computed targets that turned out not to be code.
     FxSet<Loc> rejected;
     /// Whether hard jumps were left as they are although something they depend on is
@@ -875,6 +888,8 @@ private:
     bool is_start(FuncId id) const { return id == MAIN || f[id].entry == program_start; }
     std::optional<E> return_address(const Walk& w, const State& st);
     void tail_call(Walk& w, const State& st, const std::vector<Loc>& to, E back, Cause cond);
+    bool comes_back(const Walk& w, const State& st, Loc to) const;
+    void return_by_hand(FuncId id, bool Func::*how);
     void arrive(Walk& w, State st, E v, Cause cond, bool trusted);
     std::optional<uint8_t> byte_before(Loc at, uint16_t back) const;
     bool follows_call(Loc at) const;
@@ -886,6 +901,12 @@ private:
     void note_stack(const State& st);
     std::optional<State> call_to(Walk& w, State st, E dest, Loc next, Cause cond);
     std::optional<State> call(Walk& w, State st, uint16_t addr, Loc next, Cause cond);
+    std::optional<State> enter_call(Walk& w, const State& st, const std::vector<Loc>& to, Loc next, Cause cond);
+    std::optional<E> lost_address(const State& st) const;
+    /// Whether a word that is pushed at `a` is still there when it is popped again.
+    bool keeps_word(uint16_t a) const {
+        return can_hold_stack(*rom, a, opt.cgb) && can_hold_stack(*rom, static_cast<uint16_t>(a + 1), opt.cgb);
+    }
     std::vector<Loc> indirect(Walk& w, const State& st, E dest, JumpKind kind, Cause cond);
     void transfer(Walk& w, const State& st, E dest, JumpKind kind, Cause cond);
 
@@ -977,6 +998,8 @@ private:
     void find_certain();
     void find_never_run();
     bool inline_stack_tricks();
+    std::vector<std::pair<SiteId, FuncId>> calls_off_ram() const;
+    bool follow_stacks_off_ram();
     bool find_routine_at_38();
     static constexpr uint32_t GUESS = 0x10000;
     FxMap<ScopeId, uint32_t> doubts() const;

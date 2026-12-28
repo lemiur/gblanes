@@ -60,7 +60,8 @@ then this one has gone its own way. The Rust version
 - expects hardware registers to give back what was written (`tests/roms/readback.asm`), and
   the RAM of an MBC2 to have whole bytes and 8192 of them (`halfbytes`). It knows that
   `$E000-$FDFF` is `$C000-$DDFF` once more, but not for computed addresses or the bank that a
-  Color has from `$F000` on (`echo`, `echobank`), nor that a cartridge can have no RAM (`noram`);
+  Color has from `$F000` on (`echo`, `echobank`), nor that a cartridge can have no RAM (`noram`),
+  and takes the stack to be in RAM even if it is known to be in ROM (`romstack`);
 - takes what a call leaves behind for certain although other code returns to the same place
   with something else (`comeback`), and the registers of one task for those of the other
   (`twotasks`), and does not know that another task can have stored an address (`taskword`);
@@ -80,7 +81,9 @@ then this one has gone its own way. The Rust version
   time (`between`);
 - says that code never runs if all ways there contradict themselves, even if they start in
   code that is only a guess (`guessedway`);
-- does not have the rules in the next section. It never finished `molemania`.
+- does not have the rules in the next section. It never finished `molemania`, and it crashes if
+  a routine returns to its own start (`ownreturn`) or one `ret` runs thousands of them
+  (`longchain`).
 
 ## Trying every value
 
@@ -317,6 +320,19 @@ stored. Only a read takes half of it: `half_kept` in `State::read` and in `expan
 `Leads::halved`. Two such cells never count as one word (`halfbytes`, `halfjump`). A stack is
 never there, whatever its pointer could be: no program could return from it (`halfstack`).
 
+The summary of a routine takes its stack to be in RAM, since what it pushed is what it pops
+again. That is wrong if the caller has its stack in ROM, say (`romstack`), or so close to the end
+of high RAM that the callee's part of it is in the registers (`lossystack`). `Log::stack` notes
+how far from its first stack pointer a routine stores. `calls_off_ram` adds what it calls, and
+looks for calls where the stack pointer is a number and `can_hold_stack` is false for one of these
+cells. `follow_stacks_off_ram` has them walked inside the caller, between two passes and only in
+certain code, like `inline_stack_tricks`. With a known stack pointer, `State` does the right thing
+by itself. The calls that are left are named in the summary: those in guessed code
+(`guessedstack`), and those of a routine that has too many copies already. A routine that stores
+nothing on the stack keeps its summary (`longchain`). In ROM not even the return address is there,
+so such a call is a jump, and `ret` goes to what is there (`enter_call`). Elsewhere it is taken to
+be there (`lost_address`), or the program could not go on.
+
 A cartridge can have no RAM at all (`Rom::has_ram`). Then what is read from `$A000` to `$BFFF` can
 be anything, and is something else each time, like a hardware register (`Rom::has_cell`, `noram`).
 
@@ -416,6 +432,14 @@ going: they lead to more false code, with more jumps in it. These rules prevent 
   to stay with the mark it had last, and was called proven.
 - What code in RAM is decides which stores there are, and those what the code is. A byte of
   it that has changed 12 times stays as it is, and the summary says so (`settle_ram_code`).
+- One `ret` can run several routines in a row (`chain`), thousands of them if a list of addresses
+  is used as the stack (`longchain`). They are followed one after the other in `tail_call`. A
+  routine that leaves its own address on the stack comes back forever, though (`ownreturn`,
+  `swapreturn`). If the stack pointer is not above where it was when the same instruction entered
+  the routine before (`comes_back`), its code is walked as a part of the routine that goes
+  there, and becomes an ordinary loop. That must not depend on whether the routine is known to look
+  at its return address: a guess does not count for that (`guessedreturn`), and a loop can hide
+  it (`runreturn`).
 - Symbols that only pass on one value among themselves are replaced by that value
   (`Analyzer::Meanings`), at most three times for each scope.
 

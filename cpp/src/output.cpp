@@ -619,7 +619,7 @@ std::optional<std::string> Report::end_text(ScopeId s) const {
         case End::NoCode: return "code in RAM that was never seen being written";
         case End::Restart: return "leaves its callers behind and starts over at " + show_loc(end.to);
         case End::Unresolved: return "destination unknown";
-        case End::Unbalanced: return "returns to a saved register: the program never takes this path";
+        case End::Unbalanced: return "what is on top of the stack does not look like a return address, so this return was not followed";
         case End::GaveUp: return "did not settle; results here are incomplete";
     }
     return std::nullopt;
@@ -695,12 +695,12 @@ void Report::disassembly(std::ostream& to) const {
         "; cell with a known value, and that one which goes on from work RAM into its copy at $E000 does not get that far.\n"
         "; Reads that depend on that say \"if loc did not change it\". The lists of jump targets assume it, too, and do not say so.\n"
         "; They also assume that what was stored through a pointer that could be anywhere, or in ROM as well as in RAM, is read\n"
-        "; back unchanged.\n"
+        "; back unchanged, and that a stack is in RAM if the stack pointer is not known.\n"
         "; [X]@loc#2: another reading (or call) by the instruction at loc.  X@loc'2: in one copy of a routine walked inside its\n"
         "; callers.  X_irq@loc: an interrupt handler that does not restore X may have run there.\n"
         "; Of code with several copies the first is shown; \"other copies differ\" marks what does not hold in all.\n";
     if (a.rom->ram_banks > 0) {
-        out += "; Values assume that RAM of the cartridge is switched on when a pointer leads there.\n";
+        out += "; Values assume that RAM of the cartridge is switched on when a pointer or the stack is there.\n";
     }
     if (a.rom->mbc == Mbc::Mbc2) {
         out += "; RAM of the cartridge has 512 cells, which repeat all the way to $BFFF: [$A000] is the cell at $A200, too. They only\n"
@@ -1661,6 +1661,10 @@ std::string Report::summary() const {
             join(first_few(order, 4), ", ",
                  [](const auto& x) { return std::format("{} at {}", x.first, show_loc(x.second)); }),
             order.size() > 4 ? std::format(" and {} more stores", order.size() - 4) : "");
+    }
+    if (!a.stack_lost.empty()) {
+        put(o, "{} calls use a stack that is not in RAM, and what is said about them takes it to be there: {}{}\n", a.stack_lost.size(),
+            join(first_few(a.stack_lost, 8), " ", show_loc), a.stack_lost.size() > 8 ? " ..." : "");
     }
     const auto restless = std::count_if(a.ram_code_changes.begin(), a.ram_code_changes.end(),
                                         [](const auto& x) { return x.second > Analyzer::MAX_CODE_CHANGES; });

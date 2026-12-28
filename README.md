@@ -167,8 +167,15 @@ Decisions worth knowing:
   back what was written. So what is read back from there is never taken to be what was
   stored, also if the address is computed. Only a pointer that could be anywhere is
   assumed not to lead there, and one that can lead to RAM is assumed not to lead to ROM.
-  Of the RAM of the cartridge it is assumed that it is switched on if a pointer leads
+  Of the RAM of the cartridge it is assumed that it is switched on if a pointer or the stack is
   there. The top of the listing says so.
+- The same goes for a stack: what is pushed in ROM is lost, and in the other places it can be.
+  If the stack pointer is known at a call, a routine that would store something there is walked
+  inside its caller, where it is known what becomes of it. Only a return address is taken to
+  stay there, because the program could not go on otherwise, except in ROM: there `ret` goes to
+  what the ROM holds. If the stack pointer is not known, the stack is assumed to be in RAM. The
+  top of the listing says so, and it names calls for which that is known to be wrong but that
+  were not walked like that, for example because only a guess leads there.
 - `$E000-$FDFF` is the RAM from `$C000` to `$DDFF` once more. The listing calls each cell by its
   first address, also if the program uses the second one. Only `at ...` has the address that the
   program computes.

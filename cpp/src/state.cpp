@@ -557,6 +557,11 @@ bool can_lose(const Rom& rom, const Ranges& reach, bool cgb) {
     return false;
 }
 
+bool can_hold_stack(const Rom& rom, uint16_t a, bool cgb) {
+    // Below that there is ROM, and video memory, which the screen can block.
+    return a >= 0xA000 && reads_back(rom, a, cgb) && !rom.keeps_half(a);
+}
+
 bool can_halve(const Rom& rom, const Ranges& reach) {
     // Like above, an address that could be anywhere says nothing.
     if (rom.mbc != Mbc::Mbc2 || reach.size() == 0x10000) return false;
@@ -704,7 +709,15 @@ void State::store(Env& env, E addr, E v) {
                 env.log.between.wild_exposed.back() = exposure(env);
             }
         }
-        if (!env.ar.is_stack_addr(addr)) blur_others(env.ar, env.leads, addr, mem);
+        if (!env.ar.is_stack_addr(addr)) {
+            blur_others(env.ar, env.leads, addr, mem);
+        } else if (env.origin.routine) {
+            const auto [base, off] = env.ar.base_offset(addr);
+            const bool own = env.ar.node(*base) == Node{Op::In, *env.origin.routine, reg::SP, 0};
+            // Where paths with different stacks meet, it is at least somewhere on it.
+            const int at = own ? static_cast<int16_t>(off) : -1;
+            env.log.stack.add(at, at);
+        }
         touch(env, SYM | addr);
         set(env.ar, env.origin, SYM | addr, v);
         return;

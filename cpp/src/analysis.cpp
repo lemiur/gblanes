@@ -95,6 +95,20 @@ struct Analyzer::Walk {
     std::vector<Instr> instrs;
     std::vector<std::pair<size_t, State>> after_call;
     std::vector<std::pair<size_t, E>> computed;
+    /// A call that the instruction at `at` still has to make: a routine that it went to has
+    /// returned to the start of the next one.
+    struct Chained {
+        State st;
+        std::vector<Loc> to;
+        E back;
+        Cause cond;
+    };
+    std::vector<Chained> chain{};
+    bool chaining = false;
+    /// The routines it has entered like that, with the stack pointer the first and the last time.
+    FxMap<Loc, std::pair<E, E>> entered{};
+    /// How many times it has done so, and all the calls it has made.
+    uint32_t chained = 0, linked = 0;
 };
 
 struct Analyzer::Stop {
@@ -405,6 +419,7 @@ void Analyzer::unwalk(ScopeId s) {
     x.halts.clear();
     x.jumps.clear();
     x.touched.reset();
+    x.stack = {};
     x.force = true;
 }
 
@@ -677,6 +692,8 @@ bool Analyzer::walk(ScopeId sid) {
             for (int n = 0; n < 3; n++) w.log.reads.push_back(mem_key(bank, static_cast<uint16_t>(a + n)));
         }
         read_again(w);
+        w.entered = {};
+        w.chained = w.linked = 0;
         const auto i = fetch(st, w.at);
         if (!(i ? step(w, st, *i) : walk_patched(w, st))) break;
     }
@@ -741,6 +758,7 @@ bool Analyzer::walk(ScopeId sid) {
     x.sites = std::move(w.sites);
     x.jumps = std::move(w.jumps);
     x.touched = w.log.touched_return;
+    x.stack = w.log.stack;
     x.end = w.end;
     for (const ScopeId t : wake) enqueue(t);
     if (w.split) redo.push_back(sid);
@@ -1025,8 +1043,11 @@ void Analyzer::go(Walk& w, State st, Loc to, EdgeKind kind, Cause cond) {
         // a call leads back to an address that was pushed by hand.
         const auto back = return_address(w, st);
         if (back && (!ours || by_hand(w, st, *back))) {
-            tail_call(w, st, {to}, *back, cond);
-            return;
+            if (!comes_back(w, st, to)) {
+                tail_call(w, st, {to}, *back, cond);
+                return;
+            }
+            return_by_hand(w.f, &Func::returns_anywhere);
         }
     }
     edge(w, ctx, to, kind, std::move(st), cond);
@@ -1103,14 +1124,55 @@ std::optional<E> Analyzer::return_address(const Walk& w, const State& st) {
     return ok ? std::optional(top) : std::nullopt;
 }
 
-void Analyzer::tail_call(Walk& w, const State& st, const std::vector<Loc>& to, E back, Cause cond) {
-    // It can be a routine and also the place that a call returns to.
-    State in = st;
-    const Ctx ctx = leave_frames(w, st);
-    for (const Loc t : to) enter_again(in, w.f, ctx, t);
-    if (auto after = enter(w, in, to, Back{std::nullopt, back}, cond)) {
-        arrive(w, std::move(*after), back, cond, true);
+/// Whether the instruction at `w.at` has entered the routine at `to` before and has not got any
+/// further up the stack since then. That is no row of calls but a loop, and nothing says how
+/// often it goes around: the routine keeps its own address on the stack.
+bool Analyzer::comes_back(const Walk& w, const State& st, Loc to) const {
+    // As many words as there are at most. Whoever takes more has gone back somewhere.
+    constexpr uint32_t MAX_CHAINED = 0x8000;
+    const auto* before = w.entered.get(to);
+    if (!before) return false;
+    const auto [base, off] = ar.base_offset(st.r[reg::SP]);
+    const auto [old_base, first] = ar.base_offset(before->first);
+    const auto last = ar.base_offset(before->second).second;
+    return base != old_base || static_cast<uint16_t>(off - first) <= static_cast<uint16_t>(last - first) ||
+           w.chained >= MAX_CHAINED;
+}
+
+/// Routine `id` goes through others that return to each other, and is walked as one loop with
+/// them. So what a `ret` finds there can be an address although no caller has left it.
+void Analyzer::return_by_hand(FuncId id, bool Func::*how) {
+    if (std::exchange(f[id].*how, true)) return;
+    for (const ScopeId s : f[id].scopes) {
+        if (sc[s].end.tag == End::Unbalanced) rewalk(s);
     }
+}
+
+/// Call the routines at `to`, and go on at `back`, which is on top of the stack. That can be the
+/// next routine, and so on: thousands of them if the whole stack was filled by hand. So they
+/// take turns here instead of calling this function from inside itself.
+void Analyzer::tail_call(Walk& w, const State& st, const std::vector<Loc>& to, E back, Cause cond) {
+    w.chain.push_back({st, to, back, cond});
+    if (std::exchange(w.chaining, true)) return;
+    while (!w.chain.empty() && !out_of_time()) {
+        auto [in, routines, next, cause] = std::move(w.chain.back());
+        w.chain.pop_back();
+        // It can be a routine and also the place that a call returns to.
+        const Ctx ctx = leave_frames(w, in);
+        for (const Loc t : routines) {
+            enter_again(in, w.f, ctx, t);
+            const E sp = in.r[reg::SP];
+            w.entered.get_or(t, [&] { return std::pair(sp, sp); }).second = sp;
+        }
+        w.chained++;
+        const auto waiting = static_cast<ptrdiff_t>(w.chain.size());
+        if (auto after = enter(w, in, routines, Back{std::nullopt, next}, cause)) {
+            arrive(w, std::move(*after), next, cause, true);
+        }
+        std::reverse(w.chain.begin() + waiting, w.chain.end());
+    }
+    w.chain.clear();
+    w.chaining = false;
 }
 
 /// Continue at the address `v` just popped off the stack. `trusted` means a
@@ -1145,7 +1207,11 @@ void Analyzer::arrive(Walk& w, State st, E v, Cause cond, bool trusted) {
             return;
         }
     }
-    if (w.pushed == 0 && (known || (!trusted && !switched))) {
+    // Nobody saves a register where it is lost. In a loop the stack pointer can have several values.
+    const auto sp = ar.as_const(st.r[reg::SP]);
+    const bool in_rom = f[w.f].stack_in_rom && base != ar.sym(Op::In, w.f, reg::SP, 0);
+    const bool saved = sp ? keeps_word(static_cast<uint16_t>(*sp - 2)) : !in_rom;
+    if (w.pushed == 0 && saved && !f[w.f].returns_anywhere && (known || (!trusted && !switched))) {
         w.end = {End::Unbalanced};
     } else {
         transfer(w, st, v, JumpKind::Ret, cond);
@@ -1191,7 +1257,9 @@ void Analyzer::ret(Walk& w, State st, Cause cond) {
     const auto before = w.log.touched_return;
     const auto [base, off] = ar.base_offset(st.r[reg::SP]);
     Env here = env(w.f, w.sid, w.at, w.log);
-    const E v = ar.eval(st.pop(here));
+    const auto pushed = lost_address(st);
+    const E found = ar.eval(st.pop(here));
+    const E v = pushed.value_or(found);
     const Node n = ar.node(v);
     if (n.op == Op::In && n.b == KEY_RET) w.log.touched_return = before;
     if (!base && !is_start(w.f) && !ar.as_const(v)) {
@@ -1247,6 +1315,35 @@ void Analyzer::note_stack(const State& st) {
     for (int n = -STACK_ROOM; n < 2; n++) call_stack.insert(plain_cell(static_cast<uint16_t>(*sp + n)), {1, 0});
 }
 
+/// The number that was pushed last, if that is not certain to be there still. A program that returns
+/// could not go on without it, so that is taken to work somehow. The screen can be off, for example.
+std::optional<E> Analyzer::lost_address(const State& st) const {
+    const auto sp = ar.as_const(st.r[reg::SP]);
+    if (!sp || *sp < 0x8000 || keeps_word(*sp)) return std::nullopt;
+    const auto byte = [&](uint16_t a) {
+        const auto c = st.mem.get(cell_in(st, a));
+        return c && c->kind == 0 ? ar.number(c->id) : std::nullopt;
+    };
+    const auto lo = byte(*sp), hi = byte(static_cast<uint16_t>(*sp + 1));
+    if (!lo || !hi) return std::nullopt;
+    return ar.k(static_cast<uint16_t>(*hi << 8 | *lo));
+}
+
+/// Call the routines at `to`, after `next` was pushed.
+std::optional<State> Analyzer::enter_call(Walk& w, const State& st, const std::vector<Loc>& to, Loc next, Cause cond) {
+    const auto sp = ar.as_const(st.r[reg::SP]);
+    if (sp && *sp < 0x8000) {
+        // Nothing can be pushed in ROM, so they return to what is there.
+        Env here = env(w.f, w.sid, w.at, w.log);
+        if (ar.as_const(ar.eval(st.top(here))) != addr_of(next)) {
+            return_by_hand(w.f, &Func::stack_in_rom);
+            for (const Loc t : to) go(w, st, t, to.size() == 1 ? EdgeKind::Jump : EdgeKind::Indirect, cond);
+            return std::nullopt;
+        }
+    }
+    return enter(w, st, to, Back{next}, cond);
+}
+
 /// Call an address held in an AST.
 std::optional<State> Analyzer::call_to(Walk& w, State st, E dest, Loc next, Cause cond) {
     const E hi = ar.k(addr_of(next) >> 8);
@@ -1256,7 +1353,7 @@ std::optional<State> Analyzer::call_to(Walk& w, State st, E dest, Loc next, Caus
     note_stack(st);
     const auto targets = indirect(w, st, dest, JumpKind::BankedCall, cond);
     if (targets.empty()) return std::nullopt;
-    return enter(w, st, targets, Back{next}, cond);
+    return enter_call(w, st, targets, next, cond);
 }
 
 std::optional<State> Analyzer::call(Walk& w, State st, uint16_t addr, Loc next, Cause cond) {
@@ -1265,10 +1362,10 @@ std::optional<State> Analyzer::call(Walk& w, State st, uint16_t addr, Loc next, 
     Env here = env(w.f, w.sid, w.at, w.log);
     st.push(here, hi, lo);
     note_stack(st);
-    if (const auto to = land(w.at, st, addr)) return enter(w, st, {*to}, Back{next}, cond);
+    if (const auto to = land(w.at, st, addr)) return enter_call(w, st, {*to}, next, cond);
     const auto targets = indirect(w, st, ar.k(addr), JumpKind::BankedCall, cond);
     if (targets.empty()) return std::nullopt;
-    return enter(w, st, targets, Back{next}, cond);
+    return enter_call(w, st, targets, next, cond);
 }
 
 /// The same jump often exists several times, inside different callers. If it reads
@@ -1359,7 +1456,7 @@ void Analyzer::transfer(Walk& w, const State& st, E dest, JumpKind kind, Cause c
         const bool ours = is_ours(w, ctx, to);
         if (fixed_stack && !ours && follows_call(to)) {
             left.push_back(to);
-        } else if (back && (!ours || (pushed && is_routine(w, to)))) {
+        } else if (back && (!ours || (pushed && is_routine(w, to))) && !comes_back(w, st, to)) {
             // All at once: there is only one site for this instruction.
             routines.push_back(to);
         } else {
@@ -1409,9 +1506,10 @@ std::optional<State> Analyzer::enter(Walk& w, const State& st, const std::vector
     bool inlined = false, lost = false;
     for (const Loc t : to) {
         const FuncId g = func_at(t, w.at);
+        const bool inside = f[g].inlined || stack_matters.contains({Spot{w.f, {w.ctx, w.at}}, g});
         // A routine that walks over data after the call, such as "print the
         // following string", can simply be executed.
-        if (f[g].inlined && f[g].has_loop && to.size() == 1 && back.next) {
+        if (inside && f[g].has_loop && to.size() == 1 && back.next) {
             if (auto past = run_past(w, st, g)) {
                 link_site(w, st, {g}, cond);
                 go(w, std::move(past->state), past->to, EdgeKind::AfterCall, cond);
@@ -1419,7 +1517,7 @@ std::optional<State> Analyzer::enter(Walk& w, const State& st, const std::vector
             }
         }
         const bool enough = !f[g].uses_return && f[g].copies >= MAX_COPIES && !(back.next && frame_ids.contains({w.ctx, w.at}));
-        if (f[g].inlined && g != w.f && !enough && can_inline(w.ctx, g)) {
+        if (inside && g != w.f && !enough && can_inline(w.ctx, g)) {
             Ctx ctx;
             if (back.next) {
                 ctx = frame_ids.get_or({w.ctx, w.at}, [&] {
@@ -1452,6 +1550,7 @@ std::optional<State> Analyzer::enter(Walk& w, const State& st, const std::vector
     }
     const SiteId site = link_site(w, st, callees, cond);
     auto after = run_call(site, callees, back);
+    sites[site].by_summary = !after;
     if (!after) after = apply(site, callees);
     if (!after) {
         if (!inlined && w.edges.empty()) w.end = {End::NeverReturns};
@@ -1495,8 +1594,7 @@ std::optional<Analyzer::Past> Analyzer::run_past(const Walk& w, const State& st,
 
 /// Record that the scope being walked calls `callees` in state `st`.
 SiteId Analyzer::link_site(Walk& w, const State& st, const std::vector<FuncId>& callees, Cause cond) {
-    const auto step = static_cast<uint32_t>(
-        std::count_if(w.sites.begin(), w.sites.end(), [&](SiteId x) { return sites[x].loc == w.at; }));
+    const uint32_t step = w.linked++;
     const SiteId site = site_ids.get_or({{w.f, {w.ctx, w.at}}, step}, [&] {
         Site s{};
         s.func = w.f;
@@ -1516,6 +1614,7 @@ SiteId Analyzer::link_site(Walk& w, const State& st, const std::vector<FuncId>& 
         if (!contains(callees, g)) f[g].callers.erase(site);
     }
     s.scope = w.sid;
+    s.by_summary = false;
     s.conds = std::move(conds);
     if (s.state != st) {
         s.changed_at = walks;
@@ -2877,6 +2976,7 @@ void Analyzer::run_passes(const std::function<void(const Analyzer&)>& progress) 
         changed |= find_wram_bank();
         find_certain();
         changed |= inline_stack_tricks();
+        changed |= follow_stacks_off_ram();
         changed |= find_routine_at_38();
         changed |= find_tail_calls();
         changed |= rescan();
@@ -2922,6 +3022,9 @@ void Analyzer::run_passes(const std::function<void(const Analyzer&)>& progress) 
     sweep();
     find_certain();
     find_never_run();
+    for (const auto& [x, _] : calls_off_ram()) stack_lost.push_back(sites[x].loc);
+    std::sort(stack_lost.begin(), stack_lost.end());
+    stack_lost.erase(std::unique(stack_lost.begin(), stack_lost.end()), stack_lost.end());
 }
 
 /// Results of executing code outright may be out of date.
@@ -3255,6 +3358,64 @@ bool Analyzer::inline_stack_tricks() {
         f[id].uses_return = true;
         looks_like_code.clear();
         set_inline(id, *sc[s].touched);
+        changed = true;
+    }
+    return changed;
+}
+
+/// The calls whose summary does not hold because the caller's stack pointer is known, and what
+/// the routine stores on the stack would go to something else than RAM.
+std::vector<std::pair<SiteId, FuncId>> Analyzer::calls_off_ram() const {
+    std::vector<std::pair<SiteId, FuncId>> out;
+    const auto live = live_scopes();
+    const bool any = std::any_of(live.begin(), live.end(), [&](ScopeId s) {
+        return std::any_of(sc[s].sites.begin(), sc[s].sites.end(), [&](SiteId x) { return ar.as_const(sites[x].state.r[reg::SP]).has_value(); });
+    });
+    if (!any) return out;
+    // What a routine calls uses the same stack. Callees come first. If a routine calls itself, one
+    // turn has to do.
+    std::vector<FuncId> order(f.size());
+    for (FuncId id = 0; id < f.size(); id++) order[id] = id;
+    std::stable_sort(order.begin(), order.end(), [&](FuncId a, FuncId b) { return f[a].rank < f[b].rank; });
+    std::vector<StackUse> use(f.size());
+    for (const FuncId id : order) {
+        if (!origin(id).routine) continue;
+        const E own = ar.sym(Op::In, id, reg::SP, 0);
+        for (const ScopeId s : f[id].scopes) {
+            if (!sc[s].entry) continue;
+            if (!sc[s].stack.empty()) use[id].add(sc[s].stack.low, sc[s].stack.high);
+            for (const SiteId x : sc[s].sites) {
+                const auto [base, off] = ar.base_offset(sites[x].state.r[reg::SP]);
+                if (base != own) continue;
+                const int at = static_cast<int16_t>(off);
+                for (const FuncId g : sites[x].callees) {
+                    if (!use[g].empty()) use[id].add(at + use[g].low, at + use[g].high);
+                }
+            }
+        }
+    }
+    for (const ScopeId s : live) {
+        for (const SiteId x : sc[s].sites) {
+            const auto sp = ar.as_const(sites[x].state.r[reg::SP]);
+            if (!sp || !sites[x].by_summary) continue;
+            for (const FuncId g : sites[x].callees) {
+                bool lost = false;
+                for (int at = use[g].low; at <= use[g].high && !lost; at++) lost = !can_hold_stack(*rom, static_cast<uint16_t>(*sp + at), opt.cgb);
+                if (lost) out.emplace_back(x, g);
+            }
+        }
+    }
+    return out;
+}
+
+/// Walk such routines inside their callers, where it is known what becomes of each store. Like
+/// above, do not do that for code that is only a guess.
+bool Analyzer::follow_stacks_off_ram() {
+    bool changed = false;
+    for (const auto& [x, g] : calls_off_ram()) {
+        const Site& site = sites[x];
+        if (!certain.contains(site.scope) || !stack_matters.insert({Spot{site.func, {sc[site.scope].ctx, site.loc}}, g})) continue;
+        rewalk(site.scope);
         changed = true;
     }
     return changed;
