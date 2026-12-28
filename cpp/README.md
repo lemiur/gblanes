@@ -763,10 +763,10 @@ going: they lead to more false code, with more jumps in it. These rules prevent 
 - Symbols that only pass on one value among themselves are replaced by that value
   (`Analyzer::Meanings`), at most three times for each scope.
 
-This is no proof that every game comes to an end. All 13 games it was checked with in
-SameBoy do. `molemania` is the slowest: 62 passes in 23 minutes, with several other
-runs next to it, and 1.4 GB of memory at most. Of 708 ROMs picked at random, all but
-one were done within 40 seconds, and that one is among the 13.
+This is no proof that every game comes to an end. On 28 December 2026, 119 games were tried with
+nine others next to each: 108 were done within 40 minutes, 27 of them within one, and 11 were cut
+off then. Four of these had been run without a limit the same night, and all four came to an end.
+`Swamp Thing` took longest: 214 passes in 111 minutes. For the other seven it is not known.
 
 ## Where things are
 

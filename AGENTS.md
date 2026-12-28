@@ -262,14 +262,14 @@ GCC or Clang, with the programs in the build folder itself:
 
 - Release is the default. A full build takes about 1.5 minutes with three threads.
 - MSVC gives no warnings with `/W4`. Keep it that way. GCC and Clang get `-Wall -Wextra`.
-  GCC 15 gives 19 older ones: missing initializers, and `free-nonheap-object` in `Values::atoms`.
+  GCC 15 gives 17 older ones: missing initializers, and `free-nonheap-object` in `Values::atoms`.
 - `-DGBLANES_ASAN=ON` builds with AddressSanitizer, in a folder of its own. With MSVC the tests
   hang silently if the folder of `cl.exe` is not in `PATH`.
 
 | Suite | Covers | Takes about |
 |---|---|---|
 | `units` | ASTs against plain arithmetic, trying every value, the SAT solver, `Ranges`, `PMap`, `DiskArray`, `State`, hash map and its order | 7 s |
-| `programs` | the whole analysis of the ROMs in `tests/roms`, compared with what their sources say must happen | 3 s |
+| `programs` | the whole analysis of the ROMs in `tests/roms`, compared with what their sources say must happen | 30 s |
 | `sweep` | that `sweep.py compare` names what got worse or was cut off | 1 s |
 
 One suite, or single tests by name:
