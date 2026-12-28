@@ -298,6 +298,7 @@ bool Values::is_estimate(E e) const {
 bool Values::are_halves(E hi, E lo) const {
     const Node h = ar.node(hi), l = ar.node(lo);
     if (is_register_pair(h, l)) return true;
+    if (h.op == Op::Init && l.op == Op::Init) return is_sym(h.a) && is_sym(l.a) && ar.follows(l.a & ~SYM, h.a & ~SYM);
     if (h.op != l.op || ar.frame_of(h) != ar.frame_of(l)) return false;
     if (h.op == Op::Load) return h.b == l.b && atom(hi) && atom(lo) && ar.follows(l.a, h.a);
     if ((h.op != Op::In && h.op != Op::Phi && h.op != Op::Out) || h.a != l.a) return false;
@@ -427,7 +428,16 @@ std::optional<std::vector<Values::Def>> Values::sources(E e) {
     std::vector<Def> out;
     // Memory that has never been written holds garbage, which no program relies
     // on. So this adds nothing to what the program itself stores there.
-    if (n.op == Op::Init) return out;
+    const Node start = n.op == Op::Concat ? ar.node(n.a) : n;
+    if (start.op == Op::Init) {
+        // At an address that is only known as a symbol it can have stored something under another
+        // name, like what lies on the stack before a loop that moves the stack pointer.
+        if (!is_sym(start.a)) return out;
+        const E any_bank = ar.sym(Op::Hw, 0, 0, 0);
+        const auto held = [&](Key k) { return ar.make_load(k & ~SYM, ar.bin(Op::Concat, any_bank, any_bank), SOMEWHERE); };
+        out.push_back({n.op == Op::Concat ? ar.make(Op::Concat, held(start.a), held(ar.node(n.b).a)) : held(start.a), {}});
+        return out;
+    }
     // What a cell on the caller's stack holds, or any other at an address that
     // depends on the caller.
     const auto from_callers = [&](FuncId f, E addr, std::optional<E> below) {
@@ -955,7 +965,7 @@ std::optional<Ranges> Values::through_loop(Atom x, E e) {
     const auto h = loop_of(e);
     if (!h || loop_work > MAX_LOOP_WORK) return std::nullopt;
     if (const Rounds* known = gone_through.get(e)) {
-        const bool same = std::all_of(known->from.begin(), known->from.end(), [&](const auto& y) {
+        const bool same = known->waited == waited.contains(x) && std::all_of(known->from.begin(), known->from.end(), [&](const auto& y) {
             const Set* now = sets.get(y.first);
             return now && now->same(y.second);
         });
@@ -978,6 +988,7 @@ std::optional<Ranges> Values::through_loop(Atom x, E e) {
     if (const Rounds* known = gone_through.get(e)) now.too_long = known->too_long;
     now.too_long += too_long;
     now.pending = pending;
+    now.waited = waited.contains(x);
     pending = pending || before;
     inputs = outer;
     if (outer) outer->insert(outer->end(), now.from.begin(), now.from.end());
@@ -1062,7 +1073,7 @@ std::optional<Ranges> Values::every_round(Atom x, E e, ScopeId h, bool& too_long
     // The set of something else, if it is known well enough to go through it.
     const auto known_set = [&](Atom y, size_t most) -> std::optional<Set> {
         const Set s = get(y, x);
-        if (s->empty() && !may_have_values(y)) return std::nullopt;
+        if (s->empty() && (waited.contains(x) || !may_have_values(y))) return std::nullopt;
         if (s->empty()) pending = true;
         if (s->estimated || s->size() > most) return std::nullopt;
         return s;
@@ -1329,7 +1340,7 @@ void Values::spread() {
     // Loops that something on a way back has no values for yet. If nothing else happens any more,
     // it never will: a cell that nobody stores to. The other ways count all the same.
     std::vector<Atom> waiting;
-    FxSet<Atom> waited;
+    waited.clear();
     while (true) {
         if (queue.empty()) {
             for (const Atom& x : waiting) {
@@ -1422,12 +1433,13 @@ void Values::spread() {
                              (std::has_single_bit(grown) && (!known || known->too_long < MAX_TOO_LONG));
             if (now) whole = through_loop(x, tree);
         }
+        // Even if there is a result: it lacks the ways that a test of such a value is in.
+        const bool waits = loops && pending && !waited.contains(x);
+        if (waits) waiting.push_back(x);
         if (whole) {
             sum = std::move(*whole);
-        } else if (loops && (!pending || waited.contains(x))) {
+        } else if (loops && !waits) {
             evaluate(true);
-        } else if (loops) {
-            waiting.push_back(x);
         }
         if (bits > 8) {
             // Data does not continue from one kind of memory into the next. So a

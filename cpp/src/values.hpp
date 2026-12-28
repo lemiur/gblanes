@@ -157,12 +157,17 @@ private:
         std::vector<std::pair<Atom, Set>> from;
         std::optional<Ranges> value;
         bool pending = false;
+        /// Whether it had waited in vain by then.
+        bool waited = false;
         /// How often it took too many steps.
         uint32_t too_long = 0;
     };
     FxMap<E, Rounds> gone_through;
     /// Something a loop depends on has no values yet. It will be looked at again.
     bool pending = false;
+    /// The loops that have waited for such a value until nothing else was left to do. They have to
+    /// do without: a counter that the program never sets has no values at all. See `spread`.
+    FxSet<Atom> waited;
     size_t steps = 0;
     /// Nodes evaluated and cells looked up; bounds the total effort.
     size_t work = 0;

@@ -97,6 +97,7 @@ struct Analyzer::Walk {
     std::vector<Instr> instrs;
     std::vector<std::pair<size_t, State>> after_call;
     std::vector<std::pair<size_t, E>> computed;
+    std::vector<Scope::Popped> popped{};
     /// A call that the instruction at `at` still has to make: a routine that it went to has
     /// returned to the start of the next one.
     struct Chained {
@@ -427,6 +428,8 @@ void Analyzer::unwalk(ScopeId s) {
     x.wild.clear();
     x.wild_values.clear();
     x.wild_reads.clear();
+    x.pushed.clear();
+    x.popped.clear();
     x.settled.clear();
     x.halts.clear();
     x.jumps.clear();
@@ -746,7 +749,7 @@ bool Analyzer::walk(ScopeId sid) {
         const ScopeId* by = f[id].owner.get(at);
         if (by && *by == sid) f[id].owner.erase(at);
     }
-    State st = *sc[sid].entry;
+    State st = start_of(sid);
     settled_by_calls.clear();
     Walk w{.f = id, .sid = sid, .ctx = sc[sid].ctx, .at = start, .dead = sc[sid].dead, .conds = sc[sid].conds, .before = old};
     w.unsure = starts_unsure(sid);
@@ -811,6 +814,8 @@ bool Analyzer::walk(ScopeId sid) {
     x.between = std::move(w.log.between);
     x.wild = std::move(w.log.wild);
     x.wild_values = std::move(w.log.wild_values);
+    x.pushed = std::move(w.log.pushed);
+    x.popped = std::move(w.popped);
     x.settled = std::move(w.log.settled);
     x.settled.insert(x.settled.end(), settled_by_calls.begin(), settled_by_calls.end());
     x.wild_reads.clear();
@@ -1854,7 +1859,13 @@ void Analyzer::ret(Walk& w, State st, Cause cond) {
     const auto [base, off] = ar.base_offset(st.r[reg::SP]);
     Env here = env(w.f, w.sid, w.at, w.log);
     const auto pushed = lost_address(st);
+    const auto from = loose_stack(st.r[reg::SP]);
     const E found = ar.eval(st.pop(here));
+    if (from) {
+        const auto parts = ar.symbols(found);
+        const bool read = std::any_of(parts.begin(), parts.end(), [&](E e) { return ar.node(e).op == Op::Load && ar.node(e).a == *from; });
+        w.popped.push_back({w.at, *from, read});
+    }
     const E v = pushed.value_or(found);
     const Node n = ar.node(v);
     if (n.op == Op::In && n.b == KEY_RET) w.log.touched_return = before;
@@ -4193,7 +4204,9 @@ void Analyzer::run_passes(const std::function<void(const Analyzer&)>& progress) 
     sweep();
     find_certain();
     find_never_run();
+    doubt_stacks();
     for (const auto& [x, _] : calls_off_ram()) stack_lost.push_back(sites[x].loc);
+    stack_lost.insert(stack_lost.end(), doubtful_pushes.begin(), doubtful_pushes.end());
     std::sort(stack_lost.begin(), stack_lost.end());
     stack_lost.erase(std::unique(stack_lost.begin(), stack_lost.end()), stack_lost.end());
     name_versions();
@@ -5365,6 +5378,99 @@ bool Analyzer::find_pointers(Values& v) {
     return changed;
 }
 
+/// The stack pointer, if it is a symbol for what several ways or a call have made of it.
+std::optional<E> Analyzer::loose_stack(E sp) const {
+    if (!ar.is_stack_addr(sp) || ar.node(*ar.base_offset(sp).first).op == Op::In) return std::nullopt;
+    return sp;
+}
+
+/// The stack pointer at the start of scope `s`, if all ways there agree and there is no RAM. What
+/// is pushed under a symbol is what is popped again, and that would be wrong there. In RAM it is
+/// the same anyway. The summary of a routine has to count from its own stack pointer.
+std::optional<uint16_t> Analyzer::stack_of(ScopeId s) const {
+    const Stack* known = stacks.get(s);
+    if (!known || !sc[s].entry || sc[s].entry->r[reg::SP] != known->sp || origin(sc[s].func).routine) return std::nullopt;
+    if (known->reach.size() != 1 || !known->reach.certain()) return std::nullopt;
+    const uint16_t sp = known->reach.min();
+    for (int n = 1; n <= STACK_ROOM; n++) {
+        if (!can_hold_stack(*rom, static_cast<uint16_t>(sp - n), opt.cgb)) return sp;
+    }
+    return std::nullopt;
+}
+
+State Analyzer::start_of(ScopeId s) {
+    State st = *sc[s].entry;
+    if (const auto sp = stack_of(s)) st.r[reg::SP] = ar.k(*sp);
+    return st;
+}
+
+/// Work out where the stack can be where that depends on the way. Returns whether a scope has to be
+/// walked again.
+bool Analyzer::find_stacks(Values& v) {
+    bool changed = false;
+    doubtful_pushes.clear();
+    doubtful_returns.clear();
+    // Whether one of the places keeps what is pushed there, and whether one does not.
+    struct Kinds {
+        bool kept = false, lost = false;
+    };
+    const auto places = [&](ScopeId s, E at) {
+        const Ranges reach = v.reach(s, at);
+        Kinds out;
+        for (const auto& r : reach.runs()) {
+            for (uint32_t x = r.first; x <= r.last && !(out.kept && out.lost); x++) {
+                const uint16_t cell = static_cast<uint16_t>(x);
+                if (!reach.contains(cell)) continue;
+                // No program could return from a stack that only keeps half of an address.
+                (can_hold_stack(*rom, cell, opt.cgb) || rom->keeps_half(cell) ? out.kept : out.lost) = true;
+            }
+        }
+        // An estimate is too wide, and all addresses mean that nothing is known. If the stack could be
+        // in RAM then, it is.
+        if (out.kept && (!reach.certain() || reach.size() == 0x10000)) out.lost = false;
+        return out;
+    };
+    for (const ScopeId s : live_scopes()) {
+        if (out_of_time()) return changed;
+        if (const auto sp = loose_stack(sc[s].entry->r[reg::SP])) {
+            const auto before = stack_of(s);
+            Ranges now = v.reach(s, *sp);
+            Stack& known = stacks[s];
+            // Like a pointer in `find_pointers`, it must not go back and forth forever.
+            if (known.sp == *sp && !(now == known.reach)) {
+                if (known.times >= 4) now.merge(known.reach);
+                else known.times++;
+            }
+            known.sp = *sp;
+            known.reach = std::move(now);
+            if (stack_of(s) != before) {
+                rewalk(s);
+                changed = true;
+            }
+        }
+        for (const auto& [at, addr] : sc[s].pushed) {
+            if (!doubtful_pushes.contains(at) && places(s, addr).lost) doubtful_pushes.insert(at);
+        }
+        for (const auto& [at, addr, read] : sc[s].popped) {
+            const Kinds low = places(s, addr), high = places(s, ar.bin(Op::Add16, addr, ar.k(1)));
+            // If all of it is in ROM, what is there is known. Otherwise pushes can be missing.
+            if ((low.lost || high.lost) && (!read || low.kept || high.kept)) doubtful_returns.emplace(s, at);
+        }
+    }
+    return changed;
+}
+
+/// A return only finds what was pushed if that was in RAM. If the stack can be somewhere else, too,
+/// there can be more targets than those.
+void Analyzer::doubt_stacks() {
+    for (const JumpId id : live_jumps()) {
+        Jump& j = jumps[id];
+        if (!doubtful_returns.contains({j.scope, j.loc})) continue;
+        for (auto& [_, proof] : j.targets) proof = std::max(proof, Proof::Likely);
+        j.complete = false;
+    }
+}
+
 /// What was seen in play is a fact, whatever the analysis thinks of it.
 void Analyzer::add_witnessed(Jump& j) const {
     const auto seen = opt.witnesses.find(j.loc);
@@ -5420,6 +5526,7 @@ bool Analyzer::follow_pointers() {
     } note{*this, v};
     v.spread();
     bool changed = find_pointers(v);
+    changed |= find_stacks(v);
     for (const JumpId id : live_jumps()) {
         if (out_of_time()) return true;
         {

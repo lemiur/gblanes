@@ -131,9 +131,9 @@ repeat, `_long@`).
 7. `simplify` turns symbols that only stand for one value back into it, followed by `settle`,
    until there are none left.
 8. Only if nothing has changed so far: `resolve_jumps` for the jumps that were left to rest, then
-   `follow_pointers`, which looks up every computed address and the hard jumps in `Values`. If
-   that changes nothing either, `review_targets` judges the marks of all targets anew. After
-   that, rejected targets get another chance, twice at most.
+   `follow_pointers`, which looks up every computed address, stacks at a symbol and the hard jumps
+   in `Values`. If that changes nothing either, `review_targets` judges the marks of all targets
+   anew. After that, rejected targets get another chance, twice at most.
 
 It ends after a pass that changed nothing and left the queue empty, or as `INCOMPLETE` if a limit
 is reached or the drive is nearly full. A step makes it go on by calling `enqueue` (merge the
@@ -234,7 +234,7 @@ Functions that look at the structure of a tree expect an evaluated one, so call 
 | code was found and is gone again | `rejected`, `out_of_step`, `doubts` |
 | wrong register or cell | `merge_register`, `agree`, `apply_one`, `State::load`, `State::store` |
 | a loop is given up although the pointer starts at a few known addresses | one bad start is enough: `table_of`, `lost` in `every_round` |
-| wrong or estimated address | `find_pointers`, `Values::reach`, `around_loop`, `through_loop` |
+| wrong or estimated address | `find_pointers`, `Values::reach`, `around_loop`, `through_loop`; if a loop kept its first value, `Values::waited` |
 | unknown addresses in a large game | `MAX_WORK` and `MANY_SETS` in `values.cpp`. The summary says if one was reached |
 | a list is called complete and is not | the end of `find_targets`, `keep_stored_together`; for an address in two cells `words`, `find_mixed` and `both_halves` |
 | code in RAM is missing or `not certain` | `collect_ram_code`: is `more` set, and by which store? Then `opcode`, `find_versions` |

@@ -140,22 +140,26 @@ struct Joined {
     std::set<Loc> only_guessed;
     std::set<uint16_t> assumed_banks;
 
-    void add(const Jump& j) {
-        assumed_banks.insert(j.assumed_banks.begin(), j.assumed_banks.end());
+    /// Add a target, with the best proof that any copy has for it.
+    void add_target(Loc to, Proof proof) {
         // What was seen in play is only less than proven.
         const auto rank = [](Proof p) { return p == Proof::Witnessed ? 1 : p == Proof::Proven ? 0 : 2 + static_cast<int>(p); };
+        const auto [at, fresh] = targets.emplace(to, proof);
+        if (!fresh && rank(proof) < rank(at->second)) at->second = proof;
+    }
+    void add(const Jump& j) {
+        assumed_banks.insert(j.assumed_banks.begin(), j.assumed_banks.end());
         for (const auto& t : j.targets) {
-            const auto [at, fresh] = targets.insert(t);
-            if (!fresh && rank(t.second) < rank(at->second)) at->second = t.second;
+            add_target(t.first, t.second);
             if (j.is_outdated(t)) continue;
             up_to_date.insert(t.first);
             if (t.second < Proof::Guess && j.latest.at(t.first) == Proof::Guess) only_guessed.insert(t.first);
             if (t.second == Proof::Witnessed || !j.keeps_changing(t.first)) steady.insert(t.first);
         }
     }
-    /// A return that leads there for certain, without a jump that had to be solved.
-    void add(Loc to) {
-        targets.insert_or_assign(to, Proof::Proven);
+    /// A return that leads there without a jump that had to be solved.
+    void add(Loc to, Proof proof) {
+        add_target(to, proof);
         up_to_date.insert(to);
         steady.insert(to);
     }
@@ -351,7 +355,7 @@ std::string Analyzer::routine_name(FuncId id) const {
 /// Walk a scope once more to see what each instruction does.
 std::vector<Report::Effects> Report::replay(Analyzer& a, ScopeId s) {
     const Scope& sc = a.sc[s];
-    State st = *sc.entry;
+    State st = a.start_of(s);
     std::vector<Effects> out;
     for (size_t n = 0; n < sc.instrs.size(); n++) {
         const Instr& i = sc.instrs[n];
@@ -1418,6 +1422,11 @@ std::string Report::instr_note(ScopeId s, size_t n) const {
         }
     }
     if (differ) part("(other copies differ)");
+    const auto doubted = [&](ScopeId x) { return a.doubtful_returns.contains({x, sc.instrs[n].loc}); };
+    const auto proof_in = [&](ScopeId x) { return doubted(x) ? Proof::Likely : Proof::Proven; };
+    if (const auto& all = copies_of(sc.instrs[n].loc); doubted(s) || std::any_of(all.begin(), all.end(), [&](const auto& x) { return doubted(std::get<1>(x)); })) {
+        part("(the stack can be outside of RAM)");
+    }
     for (const JumpId id : sc.jumps) {
         const Jump& j = a.jumps[id];
         const bool sure = std::any_of(j.targets.begin(), j.targets.end(), [](const auto& t) { return t.second != Proof::Guess; });
@@ -1441,7 +1450,7 @@ std::string Report::instr_note(ScopeId s, size_t n) const {
     int others = 0;
     for (const auto& [_, copy, i] : copies_of(at)) {
         const auto ways = leaves_for(copy, i);
-        for (const Loc to : ways) all.add(to);
+        for (const Loc to : ways) all.add(to, proof_in(copy));
         // One with a jump that was solved is counted already.
         const auto& solved = a.sc[copy].jumps;
         if (std::any_of(solved.begin(), solved.end(), [&](JumpId y) { return a.jumps[y].loc == at && a.jumps[y].kind != JumpKind::Code; })) continue;
@@ -1451,7 +1460,7 @@ std::string Report::instr_note(ScopeId s, size_t n) const {
     if (mine == sc.jumps.end()) {
         // A return like any other, at least here.
         const auto ways = leaves_for(s, n);
-        if (!ways.empty()) part("to " + join(ways, " ", show_loc));
+        if (!ways.empty()) part("to " + join(ways, " ", [&](Loc to) { return show_loc(to) + (doubted(s) ? "~" : ""); }));
         if (copies == 0 || (copies == 1 && !ways.empty())) return out;
     }
     const Jump* const jump = mine == sc.jumps.end() ? nullptr : &a.jumps[*mine];
@@ -1782,13 +1791,15 @@ void Report::json(std::ostream& to) const {
     section("indirect_jumps", ways, [&](const Way& way) {
         if (const auto* known = std::get_if<1>(&way)) {
             const auto& [s, n] = *known;
+            const bool doubted = a.doubtful_returns.contains({s, a.sc[s].instrs[n].loc});
+            const char* const proof = name_of(doubted ? Proof::Likely : Proof::Proven);
             put(o,
                 "{{\"at\":{},\"scope\":{},\"routine\":{},\"kind\":\"{}\",\"destination\":null,\"bank\":null,"
-                "\"targets\":{},\"complete\":{},\"problem\":null}}",
+                "\"targets\":{},\"complete\":{},\"problem\":{}}}",
                 place(a.sc[s].instrs[n].loc), s, a.sc[s].func, name_of(JumpKind::Ret),
                 list(leaves_for(s, n),
-                     [](Loc to) { return std::format("{{\"to\":{},\"proof\":\"{}\"}}", place(to), name_of(Proof::Proven)); }),
-                !end_text(s));
+                     [&](Loc to) { return std::format("{{\"to\":{},\"proof\":\"{}\"}}", place(to), proof); }),
+                !doubted && !end_text(s), doubted ? quote("the stack can be outside of RAM") : std::string("null"));
             return;
         }
         const Jump& j = a.jumps[std::get<0>(way)];
@@ -1959,7 +1970,7 @@ std::string Report::summary() const {
             stack_stores.size() > 4 ? std::format(" and {} more", stack_stores.size() - 4) : "");
     }
     if (!a.stack_lost.empty()) {
-        put(o, "{} calls use a stack that is not in RAM, and what is said about them takes it to be there: {}{}\n", a.stack_lost.size(),
+        put(o, "{} calls and pushes use a stack that is not in RAM, or not always, and what is said about them takes it to be there: {}{}\n", a.stack_lost.size(),
             join(first_few(a.stack_lost, 8), " ", show_loc), a.stack_lost.size() > 8 ? " ..." : "");
     }
     std::set<Loc> doubtful;

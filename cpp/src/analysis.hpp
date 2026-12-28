@@ -273,6 +273,16 @@ struct Scope {
     Between between;
     /// Stores and reads through pointers: the instruction and the address.
     std::vector<std::pair<Loc, E>> wild, wild_reads;
+    /// `Log::pushed`.
+    std::vector<std::pair<Loc, E>> pushed;
+    /// Returns from such a stack: where the address is, and whether it is what is there and not what
+    /// was pushed before.
+    struct Popped {
+        Loc at;
+        E addr;
+        bool read;
+    };
+    std::vector<Popped> popped;
     /// Addresses that were taken to be the one they have as far as is known. That
     /// has to be checked again when more is known.
     std::vector<Settled> settled;
@@ -846,9 +856,15 @@ public:
     /// Why the analysis ended before everything was settled, if it did.
     std::optional<std::string> stopped;
     size_t passes = 0;
-    /// Calls with a stack that is known not to be in RAM, at least not all of it, although what
-    /// is said about them takes it to be there.
+    /// Calls and other stores on a stack that is not in RAM, at least not all of it or not always,
+    /// although what is said about them takes it to be there.
     std::vector<Loc> stack_lost;
+    /// Where the stack depends on the way there, and one of the places is not in RAM: stores, and
+    /// returns that would find something else then.
+    std::set<Loc> doubtful_pushes;
+    std::set<std::pair<ScopeId, Loc>> doubtful_returns;
+    /// The state that a scope starts with, with a number for the stack pointer if `stack_of` has one.
+    State start_of(ScopeId s);
 
     Analyzer(Rom image, Options options);
 
@@ -1059,6 +1075,14 @@ private:
     FxMap<uint32_t, std::vector<Seen>> memory_at;
     /// How often a pointer has turned out to lead elsewhere.
     FxMap<std::pair<ScopeId, E>, uint8_t> moved;
+    /// Where the stack pointer can be at the start of a scope, if it is a symbol that stands for
+    /// what comes from several ways, and how often that has changed.
+    struct Stack {
+        E sp;
+        Ranges reach;
+        uint8_t times = 0;
+    };
+    FxMap<ScopeId, Stack> stacks;
     /// Whether reads through pointers are looked up in the scope that does them,
     /// rather than among everything that is ever stored.
     bool in_scope = true;
@@ -1335,6 +1359,10 @@ private:
     Proof proof_of(ScopeId s, Loc from, Loc to) const;
     bool guessed(ScopeId s, Loc from, Loc to) const { return proof_of(s, from, to) == Proof::Guess; }
     bool find_pointers(class Values& v);
+    bool find_stacks(class Values& v);
+    std::optional<E> loose_stack(E sp) const;
+    std::optional<uint16_t> stack_of(ScopeId s) const;
+    void doubt_stacks();
     bool follow_pointers();
     void note_search(Jump& j, const Found& found, const Solved& s) const;
     bool review_targets();

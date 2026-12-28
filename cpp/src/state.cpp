@@ -711,12 +711,16 @@ void State::store(Env& env, E addr, E v) {
         }
         if (!env.ar.is_stack_addr(addr)) {
             blur_others(env.ar, env.leads, addr, mem);
-        } else if (env.origin.routine) {
+        } else {
             const auto [base, off] = env.ar.base_offset(addr);
-            const bool own = env.ar.node(*base) == Node{Op::In, *env.origin.routine, reg::SP, 0};
-            // Where paths with different stacks meet, it is at least somewhere on it.
-            const int at = own ? static_cast<int16_t>(off) : -1;
-            env.log.stack.add(at, at);
+            const Node b = env.ar.node(*base);
+            if (b.op != Op::In) env.log.pushed.emplace_back(env.at, addr);
+            if (env.origin.routine) {
+                const bool own = b == Node{Op::In, *env.origin.routine, reg::SP, 0};
+                // Where paths with different stacks meet, it is at least somewhere on it.
+                const int at = own ? static_cast<int16_t>(off) : -1;
+                env.log.stack.add(at, at);
+            }
         }
         touch(env, SYM | addr);
         set(env.ar, env.origin, SYM | addr, v);

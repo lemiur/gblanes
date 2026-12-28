@@ -77,7 +77,7 @@ characters is cut off with `…`.
 | `B_irq@00:0150` | an interrupt handler that does not restore `B` may have run there |
 | `B_now@00:0150` | a call returns there, but a return with another stack pointer leads there as well, like `longjmp` in C, and then `B` can hold something else; or a task switch returns there, and `B` is that of the other task |
 | `[?:$D000]` | the cell at `$D000` in the RAM bank that is selected, where it is not known which one that is |
-| `[$C000]_powerup` | RAM nobody has written yet |
+| `[$C000]_powerup` | RAM nobody has written yet; with an address that depends on the way there, like `[SP@00:0150]_powerup`, what was there before |
 | `A_long@00:0150` | what that instruction left in `A`; the AST is too long to repeat it, but `--export` writes it out |
 | `lo(A@00:0150 + $80)` | only the low byte, where the sum can be more than a byte and is used in a word |
 | `stop $01` | the byte after `stop` is not zero |
@@ -187,8 +187,10 @@ Decisions worth knowing:
   inside its caller, where it is known what becomes of it. Only a return address is taken to
   stay there, because the program could not go on otherwise, except in ROM: there `ret` goes to
   what the ROM holds. If the stack pointer is not known, the stack is assumed to be in RAM. The
-  top of the listing says so, and it names calls for which that is known to be wrong but that
-  were not walked like that, for example because only a guess leads there.
+  top of the listing says so, and it names calls and pushes for which that is known to be wrong
+  but that were not walked like that, for example because only a guess leads there, or because
+  the stack is somewhere else each time. A `ret` from such a stack says `the stack can be outside
+  of RAM`.
 - `$E000-$FDFF` is the RAM from `$C000` to `$DDFF` once more. The listing calls each cell by its
   first address, also if the program uses the second one. Only `at ...` has the address that the
   program computes.

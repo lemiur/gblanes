@@ -67,7 +67,7 @@ then this one has gone its own way. The Rust version
   the RAM of an MBC2 to have whole bytes and 8192 of them (`halfbytes`). It knows that
   `$E000-$FDFF` is `$C000-$DDFF` once more, but not for computed addresses or the bank that a
   Color has from `$F000` on (`echo`, `echobank`), nor that a cartridge can have no RAM (`noram`),
-  and takes the stack to be in RAM even if it is known to be in ROM (`romstack`);
+  and takes the stack to be in RAM even if it is known to be in ROM (`romstack`, `somestack`);
 - takes what a call leaves behind for certain although other code returns to the same place
   with something else (`comeback`), and the registers of one task for those of the other
   (`twotasks`), and does not know that another task can have stored an address (`taskword`);
@@ -499,6 +499,17 @@ nothing on the stack keeps its summary (`longchain`). In ROM not even the return
 so such a call is a jump, and `ret` goes to what is there (`enter_call`). Elsewhere it is taken to
 be there (`lost_address`), or the program could not go on.
 
+Where several ways meet, or after a call, the stack pointer can be a symbol, and what is pushed at a
+symbol is what is popped there again. `find_stacks` works out in every pass where such a stack can
+be. If that is a single place without RAM, the scope is walked with the number instead (`stack_of`,
+`somestack`). If only some of the places are not in RAM, the push is named in the summary, the
+return says `the stack can be outside of RAM`, and its list of targets is not complete
+(`doubt_stacks`, `maybestack`). An estimate counts only if none of it is in RAM.
+
+What lay at such a symbol before (`Init` with a symbolic key, `[SP@00:0150]_powerup` in the listing)
+is not new memory: the program can have stored it there under another name. So `Values::sources`
+looks it up like any other read through that address (`oldstack`).
+
 A cartridge can have no RAM at all (`Rom::has_ram`). Then what is read from `$A000` to `$BFFF` can
 be anything, and is something else each time, like a hardware register (`Rom::has_cell`, `noram`).
 
@@ -542,7 +553,9 @@ when the loop ends: that could be anywhere. A loop that took too many steps thre
 times is only tried once more, when it is about to become an estimate. While something on a
 way back has no values yet, the loop waits for them. If nothing else changes any more, there
 will be none, as for a cell that the program never stores to, and `spread` goes on with the
-other ways (`idleway`). Otherwise the pointer would seem to stay where it started. All of this
+other ways (`idleway`, `neverset`). A test of such a value can then go either way
+(`Values::waited`, `nevertested`). Otherwise the pointer would seem to stay where it started,
+and a list of targets that it leads to would seem to be complete. All of this
 has a budget of its own (`MAX_LOOP_WORK`), so that it cannot use up what the rest of
 the analysis needs. Only if a loop is given up the addresses are an estimate
 (`widened`). An example is the search at `00:0486` in `kirby`: the end of the table is

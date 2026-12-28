@@ -240,6 +240,8 @@ struct Log {
     /// Where the code looked at its own return address or above it.
     std::optional<Loc> touched_return;
     StackUse stack;
+    /// Stores on a stack whose place depends on the way there: the instruction and the address.
+    std::vector<std::pair<Loc, E>> pushed;
     /// Another RAM bank was selected, and it is not known which one it was before.
     bool left_bank = false;
     /// While code is executed: it has stored through an address that it had read in this very
