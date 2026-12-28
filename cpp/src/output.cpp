@@ -137,8 +137,10 @@ struct Joined {
     std::set<Loc> up_to_date, steady;
     /// Those that count for more than the last search says, which only guesses them.
     std::set<Loc> only_guessed;
+    std::set<uint16_t> assumed_banks;
 
     void add(const Jump& j) {
+        assumed_banks.insert(j.assumed_banks.begin(), j.assumed_banks.end());
         // What was seen in play is only less than proven.
         const auto rank = [](Proof p) { return p == Proof::Witnessed ? 1 : p == Proof::Proven ? 0 : 2 + static_cast<int>(p); };
         for (const auto& t : j.targets) {
@@ -159,6 +161,8 @@ struct Joined {
         note(targets.size() - up_to_date.size(), "only found by an earlier search");
         note(up_to_date.size() - steady.size(), "found by some searches and not by others");
         note(only_guessed.size(), "only a guess in the last search");
+        for (const uint16_t bank : assumed_banks)
+            why += std::format("{}assumes that new tasks start in bank ${:02X}", why.empty() ? "" : "; ", bank);
         return why.empty() ? std::nullopt : std::optional(std::move(why));
     }
 };

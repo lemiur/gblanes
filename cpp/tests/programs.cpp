@@ -551,6 +551,47 @@ void what_comes_back_twice_can_be_different() {
     branches(r, {"SecondTime", "CellChanged", "RegisterChanged", "ReturnsOther", "ReturnsLast"}, {{"AlwaysSame", 0}});
     r.only_reached({"AfterSecond"}, {});
 }
+/// The first addresses of new tasks come from a table that was copied to RAM. Something else could
+/// have written there since, so they are guesses, but they are all there.
+void tasks_start_where_a_copied_table_says() {
+    const Result r = analyze("tasktable");
+    const std::string jump = line_at(r, "RunTasks.switch");
+    check(jump.find("in all 2 copies: ") != std::string::npos && jump.find("unknown in") == std::string::npos, "not all known: " + jump);
+    for (const char* label : {"Blink", "Walk", "Count"}) {
+        check(jump.find(" " + r.at(label)) != std::string::npos, std::string(label) + " is missing: " + jump);
+        line_at(r, label);
+    }
+    // Nothing proves which bank they start with, so the listing says what it goes by. The second task
+    // reads addresses from a table, and there is code at them in the other banks, too.
+    check(jump.find("assumes that new tasks start in bank $02") != std::string::npos, "the bank is not named: " + jump);
+    const std::string step = line_at(r, "Walk.step");
+    for (const char* label : {"North", "East", "South", "West"}) {
+        check(step.find(" " + r.at(label)) != std::string::npos, std::string(label) + " is missing: " + step);
+    }
+    check(step.find(" 01:") == std::string::npos && step.find(" 03:") == std::string::npos, "wrong bank: " + step);
+}
+/// A task can start right behind a byte that looks like a call. Here nothing at all is known about
+/// the bank, but only one has code at the address of the third task.
+void not_every_byte_before_an_address_is_a_call() {
+    const Result r = analyze("lookalike");
+    for (const char* label : {"Blink", "Walk", "Count"}) line_at(r, label);
+    const std::string jump = line_at(r, "RunTasks.switch");
+    check(jump.find("assumes that new tasks") == std::string::npos, "no bank is known: " + jump);
+}
+
+/// After a call, the bank can be impossible to find. If the table that a jump reads is known, its
+/// targets are still guessed, in the only bank that was selected before the call.
+void a_known_table_is_read_with_the_bank_before_a_call() {
+    const Result r = analyze("waitbank");
+    const std::string jump = line_at(r, "Main.move");
+    for (const char* label : {"MoveUp", "MoveDown", "MoveLeft", "MoveRight"}) {
+        check(jump.find(" " + r.at(label) + "?") != std::string::npos, std::string(label) + " is missing: " + jump);
+        line_at(r, label);
+    }
+    check(jump.find(" 01:") == std::string::npos && jump.find(" 03:") == std::string::npos, "wrong bank: " + jump);
+    check(jump.find("assumes that bank $02 is selected") != std::string::npos, "the bank is not named: " + jump);
+}
+
 /// After a task switch the registers are those of the other task, unless it restores them.
 void tasks_do_not_share_registers() {
     branches(analyze("twotasks"), {"OtherRegister", "OtherWay"}, {{"AlwaysSame", 0}});
@@ -564,6 +605,11 @@ void cells_change_before_a_call_returns_again() {
 void switches_in_false_code_are_forgotten() {
     const Result r = analyze("notask");
     r.only_reached({"Zero", "One", "State0", "State15"}, {"Two", "NoCode"});
+}
+/// Code that is a guess does not outweigh other code by a way that cannot be taken.
+void ways_that_are_never_taken_do_not_count() {
+    const Result r = analyze("neverway");
+    for (const char* label : {"First", "Second", "Third"}) line_at(r, label, 0);
 }
 /// A store through a pointer can change one half of an address and leave the other.
 void half_an_address_can_change() {
@@ -635,6 +681,20 @@ void tables_end_where_another_jump_leads() {
     const Result r = analyze("secondpage");
     r.only_reached({"First", "Second", "Third", "Command"}, {"Never"});
     r.has("= 00:0177~ 00:017B~ 00:017F~, (some computed table entries are not code)");
+}
+/// `inc h` after a carry gives the next page only to an index that had the carry. So the words in
+/// front of a table, in the same page, are none of its entries, whatever they point to.
+void a_carry_belongs_to_its_index() {
+    const Result r = analyze("carrytable");
+    r.only_reached({"First", "Second", "Third"}, {"Wrong1", "Wrong2"});
+    r.has("= 00:0371~ 00:0377~ 00:037D~, (nothing limits the table index)");
+}
+/// The search along the paths, too, has to go back over the place where both ways join before it
+/// replaces the index. Then it still knows which of the ways the index allows.
+void ways_that_join_come_before_what_is_older() {
+    const Result r = analyze("carrylater");
+    r.only_reached({"First", "Second", "Third"}, {"Wrong"});
+    r.has("= 00:0371~ 00:0377~ 00:037D~, (");
 }
 /// Whether the list of the jump at a label is called complete.
 bool has_full_list(const Result& r, const std::string& label) {
@@ -976,6 +1036,12 @@ void banks_are_mostly_restored() {
     r.has("jp L_03_4100");
     r.only_reached({"Target"}, {"Other1", "Other2", "Other4", "Other5"});
 }
+/// If only the caller of the routine has selected one, it is that one.
+void banks_of_callers_are_mostly_restored() {
+    const Result r = analyze("callersbank");
+    r.has("(assumes that bank $03 is selected; 3 computed targets do not look like code)");
+    r.only_reached({"Target"}, {"Other1", "Other2", "Other4", "Other5"});
+}
 /// A helper that is called from several places works with what this call gives it.
 void helpers_go_back_to_their_call() {
     const Result r = analyze("helper");
@@ -1313,7 +1379,7 @@ void a_time_limit_still_gives_a_labelled_result() {
 }
 
 void json_is_well_formed() {
-    for (const std::string name : {"merge", "calls", "hram", "states", "tables", "banks", "ints", "openend", "stack", "far", "ramtable", "unread", "pointers", "bounds", "byhand", "tableend", "copies", "contradict", "rounds", "halfpatch", "alias", "polls", "repeats", "wide", "handover", "shared", "turns", "twocopies", "rambanks", "rammode", "quiet", "clobber", "scratch", "copyloop", "doubts", "noreturn", "hook", "workbank", "readback", "pushedback", "overread", "otherbank", "nested", "helper", "checked", "oldbank", "chain", "onehalf", "whichtable", "jumprow", "gaps", "shifted", "filler", "manychecks", "joined", "comeback", "twotasks", "between", "notask", "apart", "cleared", "mixture", "softreset", "regptr", "halfbytes", "halfjump", "halfstack", "echo", "echobank", "echojump", "echopair", "pastram", "planted", "maybenull", "inorder", "slots", "interrupted", "halfbyte", "eitherhalf", "otherway", "latehit", "afterdi", "passedon", "taskword", "preempt", "aftercall", "taskturns", "anybyte", "newstart", "guessedway", "bankzero", "scenes", "offsets", "behind", "twopages", "secondpage", "fromone", "luck", "nullslot", "operands", "versions", "rehook", "overlaid", "overwritten", "builtup", "buffer", "bitops", "pastend", "reused", "handed", "unrolled", "aimed", "array", "restless", "unsure", "picture", "picturehook", "behindcall", "carries", "outdated", "lookups", "swing", "anyorder", "instep", "instep2", "instep3", "instep4", "instep5", "instep6", "twonotes", "midway", "halves", "sharedend", "bankword", "lonehalf", "runastray", "midloop", "noram", "stepbystep", "pointedword", "lookbetween"}) {
+    for (const std::string name : {"merge", "calls", "hram", "states", "tables", "banks", "ints", "openend", "stack", "far", "ramtable", "unread", "pointers", "bounds", "byhand", "tableend", "copies", "contradict", "rounds", "halfpatch", "alias", "polls", "repeats", "wide", "handover", "shared", "turns", "twocopies", "rambanks", "rammode", "quiet", "clobber", "scratch", "copyloop", "doubts", "noreturn", "hook", "workbank", "readback", "pushedback", "overread", "otherbank", "nested", "helper", "checked", "oldbank", "chain", "onehalf", "whichtable", "jumprow", "gaps", "shifted", "filler", "manychecks", "joined", "comeback", "twotasks", "between", "notask", "apart", "cleared", "mixture", "softreset", "regptr", "halfbytes", "halfjump", "halfstack", "echo", "echobank", "echojump", "echopair", "pastram", "planted", "maybenull", "inorder", "slots", "interrupted", "halfbyte", "eitherhalf", "otherway", "latehit", "afterdi", "passedon", "taskword", "preempt", "aftercall", "taskturns", "anybyte", "newstart", "guessedway", "bankzero", "scenes", "offsets", "behind", "twopages", "secondpage", "carrytable", "carrylater", "fromone", "luck", "nullslot", "operands", "versions", "rehook", "overlaid", "overwritten", "builtup", "buffer", "bitops", "pastend", "reused", "handed", "unrolled", "aimed", "array", "restless", "unsure", "picture", "picturehook", "behindcall", "carries", "outdated", "lookups", "swing", "anyorder", "instep", "instep2", "instep3", "instep4", "instep5", "instep6", "twonotes", "midway", "halves", "sharedend", "bankword", "lonehalf", "runastray", "midloop", "noram", "waitbank", "callersbank", "neverway", "stepbystep", "pointedword", "lookbetween"}) {
         std::string open;
         bool text = false, escaped = false;
         for (const char c : analyze(name).json) {
@@ -1366,7 +1432,7 @@ int main(int argc, char** argv) {
                       TEST(waiting_can_take_any_number_of_rounds), TEST(every_reading_is_its_own),
                       TEST(wide_stores_count_everywhere), TEST(shared_code_lists_every_address), TEST(calls_hand_over_what_pointers_changed),
                       TEST(rounds_and_calls_are_told_apart), TEST(executed_calls_store_through_pointers), TEST(copies_read_for_themselves), TEST(banks_of_ram_are_told_apart),
-                      TEST(registers_do_not_read_back_what_was_written), TEST(registers_behind_pointers_do_not_read_back), TEST(missing_ram_keeps_nothing), TEST(nothing_can_be_pushed_in_rom), TEST(stacks_can_lose_what_was_saved), TEST(stacks_of_guessed_code_are_named), TEST(half_bytes_read_back_by_half), TEST(stacks_keep_whole_addresses), TEST(work_ram_can_be_used_at_two_addresses), TEST(words_end_where_a_copy_of_ram_does), TEST(two_numbers_lead_to_no_table), TEST(loops_seem_to_run_into_the_copy), TEST(a_guess_is_no_worse_than_nothing), TEST(what_is_left_out_was_found), TEST(pointers_to_ram_are_not_zero), TEST(pushed_addresses_are_returned_to), TEST(wide_tables_end_at_nonsense), TEST(tables_behind_calls_are_no_code), TEST(calls_of_the_routine_at_38_are_no_filler), TEST(early_checks_are_not_forgotten), TEST(shared_calls_are_left_by_each_routine), TEST(what_comes_back_twice_can_be_different), TEST(tasks_do_not_share_registers), TEST(cells_change_before_a_call_returns_again), TEST(switches_in_false_code_are_forgotten), TEST(helpers_go_back_to_their_call), TEST(a_row_of_jumps_is_a_table), TEST(gaps_in_wide_tables_are_filled), TEST(half_an_address_can_change), TEST(halves_are_put_together_in_order), TEST(interrupts_come_between_two_halves), TEST(every_byte_is_listed_anyway), TEST(a_byte_can_change_half_an_address), TEST(half_an_address_joins_what_a_pointer_stored), TEST(pointers_do_not_grow_by_themselves), TEST(words_behind_pointers_change_by_halves), TEST(something_looks_before_a_loop_goes_on), TEST(pointers_change_words_in_every_bank), TEST(pointers_can_be_found_out_late), TEST(handlers_can_leave_one_of_two_addresses), TEST(handlers_were_there_before_a_call), TEST(other_tasks_store_addresses), TEST(calls_tell_what_changed_since), TEST(clearing_an_address_does_not_hide_it), TEST(lists_of_scripts_end_where_the_first_one_starts), TEST(lists_end_there_with_an_offset_as_well), TEST(slots_behind_a_table_are_no_entries), TEST(each_table_of_a_jump_is_read_to_its_end), TEST(shared_code_is_shown_where_it_is_certain), TEST(half_an_address_is_no_table_entry), TEST(a_table_seen_from_the_middle_ends_where_its_code_starts), TEST(tables_end_where_another_jump_leads), TEST(tables_can_start_behind_a_routine), TEST(slots_anywhere_are_no_table), TEST(a_table_at_the_start_of_the_rom_has_nothing_in_front), TEST(outdated_targets_are_not_proven), TEST(outdated_targets_are_not_forgotten), TEST(targets_that_come_and_go_are_not_proven), TEST(the_surest_copy_of_a_jump_counts), TEST(targets_do_not_start_inside_better_code), TEST(hidden_entries_stay), TEST(targets_come_back), TEST(contradictions_come_to_an_end), TEST(targets_can_lead_back_to_better_code), TEST(jumps_say_all_that_is_missing), TEST(handlers_can_start_the_program_over), TEST(the_start_has_no_caller), TEST(checks_can_choose_a_table), TEST(one_return_can_make_several_calls), TEST(routines_can_return_to_themselves), TEST(routines_can_return_to_each_other), TEST(thousands_of_routines_can_run_in_a_row), TEST(checks_count_after_paths_meet), TEST(banks_are_mostly_restored),
+                      TEST(registers_do_not_read_back_what_was_written), TEST(registers_behind_pointers_do_not_read_back), TEST(missing_ram_keeps_nothing), TEST(nothing_can_be_pushed_in_rom), TEST(stacks_can_lose_what_was_saved), TEST(stacks_of_guessed_code_are_named), TEST(half_bytes_read_back_by_half), TEST(stacks_keep_whole_addresses), TEST(work_ram_can_be_used_at_two_addresses), TEST(words_end_where_a_copy_of_ram_does), TEST(two_numbers_lead_to_no_table), TEST(loops_seem_to_run_into_the_copy), TEST(a_guess_is_no_worse_than_nothing), TEST(what_is_left_out_was_found), TEST(pointers_to_ram_are_not_zero), TEST(pushed_addresses_are_returned_to), TEST(wide_tables_end_at_nonsense), TEST(tables_behind_calls_are_no_code), TEST(calls_of_the_routine_at_38_are_no_filler), TEST(early_checks_are_not_forgotten), TEST(shared_calls_are_left_by_each_routine), TEST(what_comes_back_twice_can_be_different), TEST(tasks_do_not_share_registers), TEST(tasks_start_where_a_copied_table_says), TEST(not_every_byte_before_an_address_is_a_call), TEST(a_known_table_is_read_with_the_bank_before_a_call), TEST(cells_change_before_a_call_returns_again), TEST(switches_in_false_code_are_forgotten), TEST(ways_that_are_never_taken_do_not_count), TEST(helpers_go_back_to_their_call), TEST(a_row_of_jumps_is_a_table), TEST(gaps_in_wide_tables_are_filled), TEST(half_an_address_can_change), TEST(halves_are_put_together_in_order), TEST(interrupts_come_between_two_halves), TEST(every_byte_is_listed_anyway), TEST(a_byte_can_change_half_an_address), TEST(half_an_address_joins_what_a_pointer_stored), TEST(pointers_do_not_grow_by_themselves), TEST(words_behind_pointers_change_by_halves), TEST(something_looks_before_a_loop_goes_on), TEST(pointers_change_words_in_every_bank), TEST(pointers_can_be_found_out_late), TEST(handlers_can_leave_one_of_two_addresses), TEST(handlers_were_there_before_a_call), TEST(other_tasks_store_addresses), TEST(calls_tell_what_changed_since), TEST(clearing_an_address_does_not_hide_it), TEST(lists_of_scripts_end_where_the_first_one_starts), TEST(lists_end_there_with_an_offset_as_well), TEST(slots_behind_a_table_are_no_entries), TEST(each_table_of_a_jump_is_read_to_its_end), TEST(shared_code_is_shown_where_it_is_certain), TEST(half_an_address_is_no_table_entry), TEST(a_table_seen_from_the_middle_ends_where_its_code_starts), TEST(tables_end_where_another_jump_leads), TEST(a_carry_belongs_to_its_index), TEST(ways_that_join_come_before_what_is_older), TEST(tables_can_start_behind_a_routine), TEST(slots_anywhere_are_no_table), TEST(a_table_at_the_start_of_the_rom_has_nothing_in_front), TEST(outdated_targets_are_not_proven), TEST(outdated_targets_are_not_forgotten), TEST(targets_that_come_and_go_are_not_proven), TEST(the_surest_copy_of_a_jump_counts), TEST(targets_do_not_start_inside_better_code), TEST(hidden_entries_stay), TEST(targets_come_back), TEST(contradictions_come_to_an_end), TEST(targets_can_lead_back_to_better_code), TEST(jumps_say_all_that_is_missing), TEST(handlers_can_start_the_program_over), TEST(the_start_has_no_caller), TEST(checks_can_choose_a_table), TEST(one_return_can_make_several_calls), TEST(routines_can_return_to_themselves), TEST(routines_can_return_to_each_other), TEST(thousands_of_routines_can_run_in_a_row), TEST(checks_count_after_paths_meet), TEST(banks_are_mostly_restored), TEST(banks_of_callers_are_mostly_restored),
                       TEST(interrupts_have_been_there_before), TEST(handlers_without_a_known_end_store_something), TEST(handlers_that_do_not_restore_registers_are_noticed),
                       TEST(scratch_cells_are_followed), TEST(witnessed_targets_are_followed),
                       TEST(pointers_that_move_together_stay_apart), TEST(assumptions_are_listed), TEST(guesses_do_not_lose_registers), TEST(routines_that_do_not_return_are_told_apart), TEST(loops_are_followed_to_their_end), TEST(loops_can_be_entered_in_the_middle),

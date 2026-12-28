@@ -34,9 +34,10 @@ public:
     /// sets, and stack pointers of routines whose stack is not followed all the way up.
     mutable FxSet<Key> less_exact;
 
-    /// Addresses of code that are stored through pointers, as when a task is given
-    /// its first return address.
-    std::vector<Loc> planted();
+    /// Addresses of code that are stored through pointers to where a jump takes its address
+    /// from, as when a task is given its first return address, and the bank that is selected
+    /// where that is done, if it is known.
+    std::map<Loc, std::optional<uint16_t>> planted(const Jump& j);
     /// Where a pointer used in scope `s` can lead.
     Ranges reach(ScopeId s, E addr);
 
@@ -111,6 +112,8 @@ private:
     std::deque<Atom> queue;
     FxSet<Atom> queued;
     std::vector<Pointer> pointers;
+    /// The first scope with each of them.
+    std::vector<ScopeId> stored_in;
     /// Computed stores by the pages they can reach, and the cells asked about.
     std::array<std::vector<uint32_t>, 256> landing;
     std::array<std::vector<Atom>, 256> asked;
@@ -131,6 +134,12 @@ private:
     struct Index {
         E e;
         std::bitset<0x100> behind;
+    };
+    /// One of the ways to a place where ways join: what holds on it, and what it makes of the
+    /// symbols of that place, by their number in what is tried out.
+    struct Way {
+        Conds conds;
+        std::vector<std::pair<size_t, E>> values;
     };
     /// By the tree that reads from the tables.
     FxMap<E, std::vector<Index>> tables_in;
@@ -182,10 +191,14 @@ private:
     std::optional<E> on_stack_of(E e) const;
     const std::vector<Def>* defs_of(Atom x);
     Set value_set(Atom user, E e, const Conds& conds);
+    std::optional<Ranges> page_of(E addr) const;
+    std::vector<uint16_t> copied_words(Atom user, const Pointer& p);
     Set compute(Atom user, E e, const Conds& conds);
     std::optional<Set> each_value(Atom user, E e);
     std::optional<Index> table_of(E hi, E lo) const;
     const std::vector<Index>& tables_of(E e);
+    std::vector<std::vector<Way>> ways_to(std::span<const Unknown> unknowns);
+    bool can_meet(const std::vector<std::vector<Way>>& joins, std::span<const Pin> env);
     std::optional<Atom> moved_from(E e);
     std::optional<std::vector<Row>> checked(Atom user, std::span<const E> roots, const Conds& conds, bool any = false);
     std::optional<std::vector<Row>> rows(Atom user, std::span<const E> roots, const Conds& conds);

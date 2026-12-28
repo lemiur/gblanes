@@ -1508,10 +1508,32 @@ void Analyzer::ret(Walk& w, State st, Cause cond) {
             // to wherever the other stack says, and in time comes back here as
             // if by a normal return.
             if (!ar.is_stack_addr(*base)) {
-                for (const Loc to : indirect(w, st, v, JumpKind::Ret, cond)) {
-                    // Where a call returns to is covered by the normal return, or else by
-                    // `find_reentries`.
-                    if (!follows_call(to) || planted.contains(to)) go(w, st, to, EdgeKind::Indirect, cond);
+                // New tasks, by the bank that is selected then. Each has a stack of its own and
+                // does not come back, so it is no part of this routine.
+                std::map<std::optional<uint16_t>, std::vector<Loc>> starts;
+                const auto targets = indirect(w, st, v, JumpKind::Ret, cond);
+                const JumpId id = w.jumps.back();
+                jumps[id].assumed_banks.clear();
+                for (const Loc to : targets) {
+                    Jump& j = jumps[id];
+                    if (const auto start = j.planted.find(to); start != j.planted.end()) {
+                        std::optional<uint16_t> bank = is_banked(to) ? std::optional(bank_of(to)) : std::nullopt;
+                        // If the target is a guess anyway, so is the bank.
+                        if (!st.bank(ar) && start->second.bank && j.targets.at(to) == Proof::Guess) {
+                            j.assumed_banks.insert(*start->second.bank);
+                            if (!bank) bank = start->second.bank;
+                        }
+                        starts[bank].push_back(to);
+                    } else if (!follows_call(to)) {
+                        // Where a call returns to is covered by the normal return, or else by
+                        // `find_reentries`.
+                        go(w, st, to, EdgeKind::Indirect, cond);
+                    }
+                }
+                for (const auto& [bank, tasks] : starts) {
+                    State then = st;
+                    if (bank) then.set_bank(ar, *bank);
+                    start_over(w, then, tasks, cond);
                 }
                 w.end = {End::Edges};
                 // What the other tasks do in the meantime. What comes back is what the task that
@@ -4322,7 +4344,9 @@ bool Analyzer::find_routine_at_38() {
 }
 
 /// How far each scope is from what is certain: the fewest guesses on the way there
-/// count first (from `GUESS` on), then the fewest targets that are only likely.
+/// count first (from `GUESS` on), then the fewest targets that are only likely. In code that is a
+/// guess itself, a way that cannot be taken counts as one more: data that is taken for code has
+/// such ways, and what is behind them must not outweigh code that can be reached.
 FxMap<ScopeId, uint32_t> Analyzer::doubts() const {
     FxMap<ScopeId, uint32_t> out;
     std::map<uint32_t, std::vector<ScopeId>> todo;
@@ -4342,15 +4366,15 @@ FxMap<ScopeId, uint32_t> Analyzer::doubts() const {
         const Scope& x = sc[s];
         if (!x.entry || x.loc == EXIT || out.contains(s)) continue;
         out.insert(s, n);
-        const auto follow = [&](Loc from, ScopeId to, Loc at, bool back = false) {
+        const auto follow = [&](Loc from, ScopeId to, Loc at, bool back = false, bool never = false) {
             const Proof p = proof_of(s, from, at);
             // Code that something may have changed is one guess, not one for each instruction.
-            const bool guess = p == Proof::Guess || ((sc[to].unsure || back) && !x.unsure);
+            const bool guess = p == Proof::Guess || ((sc[to].unsure || back) && !x.unsure) || (never && n >= GUESS);
             const uint32_t next = n + (guess ? GUESS : p == Proof::Likely && n % GUESS + 1 < GUESS ? 1 : 0);
             if (!out.contains(to)) todo[next].push_back(to);
         };
         for (const Edge& e : x.succ) {
-            follow(e.from, e.to, sc[e.to].loc, e.kind == EdgeKind::AfterCall && returns_unsurely(x.sites, e.from));
+            follow(e.from, e.to, sc[e.to].loc, e.kind == EdgeKind::AfterCall && returns_unsurely(x.sites, e.from), e.dead);
         }
         for (const SiteId site : x.sites) {
             for (const FuncId g : sites[site].callees) follow(sites[site].loc, f[g].first(), f[g].entry);
@@ -4482,8 +4506,9 @@ bool Analyzer::reject_bad_targets() {
     return changed;
 }
 
-/// Walk the code in order of doubt, counted as in `doubts`. But code after a call is only reached
-/// if the routine that is called comes to its end, and needs everything that is needed for that.
+/// Walk the code in order of doubt, counted as in `doubts`. But code that is never reached does not
+/// speak against other code at all, and code after a call is only reached if the routine that is
+/// called comes to its end, and needs everything that is needed for that.
 /// If `without` is set, the targets of the jump there do not count.
 ///
 /// A `Likely` target is only compared with code that needs less than the target itself. No way to
@@ -4912,6 +4937,20 @@ bool Analyzer::follow_pointers() {
         if (solved.rows.empty()) {
             if (auto finished = finish(v, id)) solved = std::move(*finished);
         }
+        // Sometimes only the bank is not known, and it is known where the table is. Nearly all
+        // calls leave the bank as it was, so then it is the one from before them.
+        std::optional<uint16_t> one_bank;
+        if (solved.rows.empty() && opt.guess && !ar.as_const(jumps[id].bank)) {
+            const auto slot = table_read(jumps[id].dest);
+            const auto banks = slot && table_base(*slot) ? selected_banks(jumps[id].bank, true, true) : std::vector<uint16_t>();
+            if (banks.size() == 1) {
+                solved = v.solve(id, jumps[id].dest, ar.k(banks[0]), jumps[id].conds);
+                if (!solved.rows.empty()) one_bank = rom->effective_bank(banks[0]);
+                // This does not make the search complete.
+                solved.truncated = jumps[id].solved->result.truncated;
+                solved.stuck = jumps[id].solved->result.stuck;
+            }
+        }
         keep_stored_together(id, solved);
         if (solved.rows.empty()) {
             // The list can be from an earlier pass that knew less.
@@ -4919,16 +4958,16 @@ bool Analyzer::follow_pointers() {
             // The other stack can be anywhere, but what a program puts on a stack
             // for a new task is no secret.
             if (!jumps[id].switched || !opt.guess || !certain.contains(jumps[id].scope)) continue;
-            for (const Loc to : v.planted()) {
-                planted.insert(to);
+            for (const auto& [to, bank] : v.planted(jumps[id])) {
+                const bool fresh = jumps[id].targets.emplace(to, Proof::Guess).second;
                 jumps[id].latest.emplace(to, Proof::Guess);
-                if (!jumps[id].targets.emplace(to, Proof::Guess).second) continue;
+                if (!jumps[id].planted[to].set(bank) && !fresh) continue;
                 changed = true;
                 rewalk(jumps[id].scope);
             }
             continue;
         }
-        Found found = find_targets(id, solved);
+        Found found = find_targets(id, solved, one_bank);
         Jump& j = jumps[id];
         // What is left out is still found, so that is noted before.
         note_search(j, found, solved);
@@ -4942,7 +4981,7 @@ bool Analyzer::follow_pointers() {
             gone = j.keep_only(found.targets);
         }
         j.targets.insert(found.targets.begin(), found.targets.end());
-        if (!solved.truncated) j.problem = std::move(found.problem);
+        if (!solved.truncated || one_bank) j.problem = std::move(found.problem);
         j.complete = found.all;
         add_witnessed(j);
         say_withheld(j);

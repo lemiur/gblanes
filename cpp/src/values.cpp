@@ -590,7 +590,9 @@ Values::Values(Analyzer& analyzer, const Stores& stores) : a(analyzer), ar(analy
         if (ran.contains(s)) continue;
         const auto add = [&](E addr, E val, bool lower, bool upper, uint8_t exposed) {
             Pointer p{addr, val, sc.conds, lower, upper, exposed};
-            if (!contains(pointers, p)) pointers.push_back(std::move(p));
+            if (contains(pointers, p)) return;
+            pointers.push_back(std::move(p));
+            stored_in.push_back(s);
         };
         const auto& wild = sc.wild_values;
         const auto pairs = a.wild_pairs(s);
@@ -1303,6 +1305,18 @@ Ranges Values::changed_halves(Atom word) {
     return out;
 }
 
+/// All that an address can be if only its low byte is unknown and the high one is a number.
+std::optional<Ranges> Values::page_of(E addr) const {
+    const auto [base, off] = ar.base_offset(addr);
+    const Node n = base ? ar.node(*base) : Node{};
+    const auto high = base && n.op == Op::Concat ? ar.as_const(n.a) : std::nullopt;
+    const uint32_t first = (uint32_t{high.value_or(0)} << 8) + off;
+    if (!high || first > 0xFF00) return std::nullopt;
+    Ranges out;
+    out.add(static_cast<uint16_t>(first), static_cast<uint16_t>(first + 0xFF));
+    return out;
+}
+
 void Values::spread() {
     while (!queue.empty()) {
         const Atom x = queue.front();
@@ -1710,6 +1724,71 @@ std::optional<std::vector<Row>> Values::checked(Atom user, std::span<const E> ro
     return std::nullopt;
 }
 
+/// The ways to each place where ways join that one of `unknowns` is about. If `inc h` follows a
+/// carry, then `h` is one more only together with a low byte that had one.
+std::vector<std::vector<Values::Way>> Values::ways_to(std::span<const Unknown> unknowns) {
+    // Of more ways than this, every value can meet every other one: more is listed then, not less.
+    constexpr size_t MAX_ARRIVALS = 16;
+    std::vector<std::vector<Way>> out;
+    if (unknowns.size() < 2) return out;
+    std::map<ScopeId, std::vector<std::pair<size_t, E>>> joined;
+    size_t at = 0;
+    for (const Unknown& x : unknowns) {
+        for (const E e : x.pair ? std::vector<E>{x.e, x.low} : std::vector<E>{x.e}) {
+            const Node n = ar.node(e);
+            if (n.op == Op::Phi && n.b < NREG && ar.frame_of(n) == 0) joined[n.a].emplace_back(at, e);
+            at++;
+        }
+    }
+    for (const auto& [s, symbols] : joined) {
+        // Only what is older than the place is still the same there.
+        const auto still = [&](E e) {
+            if (ar.weight(e) > MAX_PIECE) return false;
+            const auto needs = ar.symbols(e);
+            return std::all_of(needs.begin(), needs.end(), [&](E x) { return ar.frame_of(ar.node(x)) == 0 && a.is_older(ar.node(x), s); });
+        };
+        const Scope& scope = a.sc[s];
+        const auto edges = a.arrivals(s);
+        if (edges.size() > MAX_ARRIVALS) continue;
+        std::vector<Way> ways;
+        const auto add = [&](const State& st, const Conds& conds) {
+            Way way;
+            for (const auto& c : conds) {
+                if (still(c.first)) way.conds.push_back(c);
+            }
+            for (const auto& [n, e] : symbols) {
+                const E v = a.value(scope.func, st, ar.node(e).b);
+                if (still(v)) way.values.emplace_back(n, v);
+            }
+            ways.push_back(std::move(way));
+        };
+        for (const Edge* e : edges) add(e->state, e->conds);
+        if (a.at_entry(scope)) add(a.f[scope.func].init, {});
+        // A way that says nothing allows everything.
+        const bool open = std::any_of(ways.begin(), ways.end(), [](const Way& w) { return w.conds.empty() && w.values.empty(); });
+        if (!ways.empty() && !open) out.push_back(std::move(ways));
+    }
+    return out;
+}
+
+/// Whether one of the ways to each of these places allows the values in `env`.
+bool Values::can_meet(const std::vector<std::vector<Way>>& joins, std::span<const Pin> env) {
+    return std::all_of(joins.begin(), joins.end(), [&](const std::vector<Way>& ways) {
+        return std::any_of(ways.begin(), ways.end(), [&](const Way& way) {
+            const bool holds = std::all_of(way.conds.begin(), way.conds.end(), [&](const auto& c) {
+                work += ar.weight(c.first);
+                const auto v = ar.eval_env(c.first, env);
+                return !v || (*v == 1) == c.second;
+            });
+            return holds && std::all_of(way.values.begin(), way.values.end(), [&](const auto& x) {
+                work += ar.weight(x.second);
+                const auto v = ar.eval_env(x.second, env);
+                return !v || *v == env[x.first].second;
+            });
+        });
+    });
+}
+
 /// Evaluate several trees together for every assignment of their symbols, or
 /// nothing if there are too many.
 std::optional<std::vector<Row>> Values::rows(Atom user, std::span<const E> roots, const Conds& all_conds) {
@@ -1756,6 +1835,7 @@ std::optional<std::vector<Row>> Values::rows(Atom user, std::span<const E> roots
             }
         }
     }
+    const auto joins = ways_to(unknowns);
     std::vector<Row> out;
     std::vector<Pin> env;
     for (size_t n = 0; n < product; n++) {
@@ -1777,7 +1857,7 @@ std::optional<std::vector<Row>> Values::rows(Atom user, std::span<const E> roots
             const auto v = ar.eval_env(c.first, env);
             return v && (*v == 1) != c.second;
         });
-        if (ruled_out) continue;
+        if (ruled_out || !can_meet(joins, env)) continue;
         const bool too_far = std::any_of(behind.begin(), behind.end(), [&](const auto& b) { return b.second.test(env[b.first].second); });
         if (too_far) {
             met_cut = true;
@@ -2068,21 +2148,77 @@ Set Values::fetch_all(Atom user, const Ranges& at, E bank, std::span<const Pin> 
 
 // ----- Results --------------------------------------------------------------
 
-std::vector<Loc> Values::planted() {
-    std::vector<Loc> out;
+std::map<Loc, std::optional<uint16_t>> Values::planted(const Jump& j) {
+    constexpr size_t MAX_STACKS = 0x400;
+    const Atom asker{Atom::Question, UINT64_MAX};
+    // Where this jump takes its address from. What is stored elsewhere is not for it.
+    const auto top = a.table_read(j.dest);
+    const auto page = top ? page_of(*top) : std::nullopt;
+    const Set stacks = page ? Set::make(*page) : top ? value_set(asker, *top, j.conds) : Set::make(Ranges());
+    const bool known = !stacks->empty() && !stacks->estimated && stacks->size() <= MAX_STACKS;
+    const auto places = known ? stacks->list() : std::vector<uint16_t>();
+    const Set banks = value_set(asker, j.bank, {});
+    std::map<Loc, std::optional<uint16_t>> out;
     for (size_t n = 0; n < pointers.size(); n++) {
         const Pointer p = pointers[n];
         if (ar.bits(p.val) <= 8) continue;
         const Atom user{Atom::Question, n};
-        const Set to = get({Atom::Pointer, n}, user), vals = value_set(user, p.val, p.conds);
-        if (to->empty() || to->estimated || to->size() > 64) continue;
-        if (vals->estimated || vals->size() < 2 || vals->size() > 64) continue;
+        Set to = get({Atom::Pointer, n}, user);
+        // How far a loop has counted can be unknown, but if only the low byte is, it stays in there.
+        if (const auto its = to->estimated ? page_of(p.addr) : std::nullopt) to = Set::make(*its);
+        if (to->empty() || to->estimated || to->size() > (known ? MAX_STACKS : 64)) continue;
+        if (known && std::none_of(places.begin(), places.end(), [&](uint16_t x) { return to->contains(x); })) continue;
+        const Set vals = value_set(user, p.val, p.conds);
+        std::vector<uint16_t> list;
+        if (!vals->estimated && vals->size() <= 64) list = vals->list();
+        else if (known) list = copied_words(user, p);
+        if (list.size() < 2) continue;
+        // The program means the code that it sees at these addresses itself. Which bank a task finds
+        // when it starts often cannot be told, because others could have changed that.
+        const auto bank = a.known_bank(stored_in[n]);
         // One entry that is no code means that it is a list of something else.
-        const auto list = vals->list();
+        std::vector<Loc> starts;
+        const auto fine = [&](Loc l) { return a.plausible(l) && a.starts_well(l); };
         const bool code = std::all_of(list.begin(), list.end(), [&](uint16_t v) {
-            return v < 0x4000 && a.plausible(v) && a.starts_well(v);
+            if (v >= 0x8000) return false;
+            std::vector<Loc> found;
+            if (v < 0x4000) {
+                found.push_back(loc(0, v));
+            } else if (bank && fine(loc(*bank, v))) {
+                found.push_back(loc(*bank, v));
+            } else if (banks->size() <= a.rom->banks) {
+                for (const uint16_t b : banks->list()) found.push_back(loc(a.rom->effective_bank(b), v));
+                sort_unique(found);
+            } else {
+                for (uint32_t b = 1; b < a.rom->banks; b++) found.push_back(loc(static_cast<uint16_t>(b), v));
+            }
+            std::erase_if(found, [&](Loc l) { return !fine(l); });
+            // Which of several banks it is cannot be told. The others can still be right.
+            if (found.size() == 1) starts.push_back(found[0]);
+            return !found.empty();
         });
-        if (code) out.insert(out.end(), list.begin(), list.end());
+        if (!code) continue;
+        for (const Loc start : starts) {
+            const auto [at, fresh] = out.emplace(start, bank);
+            if (!fresh && at->second != bank) at->second.reset();
+        }
+    }
+    return out;
+}
+
+/// The words that a store takes from a table in RAM, as a loop that was executed put them there.
+/// Other stores could have changed them, so this is only good for a guess.
+std::vector<uint16_t> Values::copied_words(Atom user, const Pointer& p) {
+    const Node n = ar.node(p.val);
+    if (n.op != Op::Concat || ar.node(n.a).op != Op::Load || ar.node(n.b).op != Op::Load) return {};
+    if (!ar.follows(ar.node(n.b).a, ar.node(n.a).a)) return {};
+    const Set from = value_set(user, ar.node(n.b).a, p.conds);
+    if (from->empty() || from->estimated || from->size() > 64) return {};
+    std::vector<uint16_t> out;
+    for (const uint16_t at : from->list()) {
+        const auto lo = a.likely_byte(at), hi = a.likely_byte(static_cast<uint16_t>(at + 1));
+        if (!lo || !hi) return {};
+        out.push_back(static_cast<uint16_t>(*hi << 8 | *lo));
     }
     sort_unique(out);
     return out;

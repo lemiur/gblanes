@@ -454,6 +454,22 @@ struct Jump {
     bool switched = false;
     /// Which byte of the opcode is not certain (`JumpKind::Code`): the one after `$CB`.
     bool second = false;
+    /// The bank that a new task starts with, if it is known: see `Values::planted`.
+    struct Start {
+        std::optional<uint16_t> bank;
+        /// Later passes know more, so this can change, but not forever.
+        uint8_t changes = 0;
+        /// Returns whether that is new.
+        bool set(std::optional<uint16_t> now) {
+            if (now == bank || changes >= MAX_REVISED) return false;
+            bank = ++changes < MAX_REVISED ? now : std::nullopt;
+            return true;
+        }
+    };
+    /// Where that starts new tasks.
+    std::map<Loc, Start> planted;
+    /// The banks that they were taken to start with because it cannot be proven.
+    std::set<uint16_t> assumed_banks;
     /// What the registers hold there, if it is.
     Registers registers{};
 };
@@ -626,6 +642,11 @@ public:
         const auto known = ram_code.find(a);
         return known == ram_code.end() ? nullptr : &known->second;
     }
+    /// What is probably in a byte of RAM when it is executed.
+    std::optional<uint8_t> likely_byte(uint16_t a) const {
+        const auto known = ram_code.find(a);
+        return known == ram_code.end() ? std::nullopt : known->second.likely;
+    }
     /// How often each byte of it turned out to be another one, and only `RamByte::guessed`.
     std::map<uint16_t, uint8_t> ram_code_changes, guessed_changes;
     /// Stores in code that is only a guess: scopes that make them, and other places, which are
@@ -793,6 +814,7 @@ public:
     /// Edges that lead to a scope, without those that are ruled out unless all
     /// of them are.
     std::vector<const Edge*> arrivals(ScopeId s) const;
+    bool is_older(const Node& n, ScopeId s);
     /// Natural loops of a routine: header and body. An edge back to a scope on
     /// the walker's own path is what makes a loop.
     std::map<ScopeId, FlatSet<ScopeId>> find_loops(FuncId id) const;
@@ -876,6 +898,7 @@ public:
     bool out_of_time();
 
     bool plausible(Loc at);
+    std::optional<uint16_t> known_bank(ScopeId s);
     std::optional<uint8_t> byte_near(Loc at, uint16_t k) const;
     bool leads_nowhere_bad(Loc at) const;
     bool holds_addresses(Loc at, int depth) const;
@@ -945,8 +968,6 @@ private:
     uint64_t simplified_at = 0;
     /// How often they may still be tried again.
     int chances = 2;
-    /// Where new tasks start.
-    FxSet<Loc> planted;
     FxMap<Loc, bool> looks_like_code;
     /// Whether certain code calls a routine at `$0038`.
     bool calls_38 = false;
@@ -1033,11 +1054,6 @@ private:
     // Walking
     bool can_hold_code(unsigned a) const;
     std::optional<uint8_t> code_byte(const State& st, Loc at, uint16_t n, Trace* trace = nullptr) const;
-    /// What is probably in a byte of RAM when it is executed.
-    std::optional<uint8_t> likely_byte(uint16_t a) const {
-        const auto known = ram_code.find(a);
-        return known == ram_code.end() ? std::nullopt : known->second.likely;
-    }
     std::optional<Instr> fetch(const State& st, Loc at, Trace* trace = nullptr);
     std::optional<Loc> land(Loc at, const State& st, uint16_t addr) const;
     bool walk(ScopeId sid);
@@ -1265,7 +1281,6 @@ private:
     FxMap<FuncId, Shape> shapes;
     const Shape& shape_of(FuncId id);
     bool comes_first(ScopeId first, ScopeId s);
-    bool is_older(const Node& n, ScopeId s);
     std::optional<std::vector<Alternative>> expand(const Alternative& from, E sym, const Stores& stores);
     std::array<uint64_t, 4> rank(const Alternative& alt, E sym) const;
     Solved solve(const std::vector<E>& roots, const Conds& conds, const Stores& stores, bool table, FuncId func);
@@ -1291,11 +1306,11 @@ private:
     std::optional<std::vector<Row>> rows_of_checks(std::span<const E> trees, const Conds& conds, bool checked) const;
     std::optional<std::vector<Row>> limited_values(E dest, E bank, const Conds& conds, bool checked) const;
     bool is_shared_word(E e) const;
-    std::vector<uint16_t> selected_banks(E bank);
+    std::vector<uint16_t> selected_banks(E bank, bool callers = false, bool before_calls = false);
     std::vector<uint16_t> banks_before_calls(JumpId id);
     std::set<Loc> given_targets(JumpId id);
     size_t drop_half_cleared(Targets& out, const std::set<Loc>& nonsense) const;
-    Found find_targets(JumpId id, const Solved& s);
+    Found find_targets(JumpId id, const Solved& s, std::optional<uint16_t> one_bank = std::nullopt);
     bool is_certain_way(JumpId id) const;
     Found find_versions(JumpId id, const Solved& s);
 };

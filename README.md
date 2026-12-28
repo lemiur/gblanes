@@ -86,6 +86,8 @@ characters is cut off with `…`.
 | `02:4100~` | likely: nothing limits the table index, but every slot is code; or only an earlier search found it, and the listing says so |
 | `02:4100?` | a guess: some values were nonsense, or the bank is not certain |
 | `02:4100!` | not found by the analysis, but seen in play (`--witnesses`) |
+| `(assumes that new tasks start in bank $01)` | a `ret` that switches between tasks: nothing proves which bank is selected when a guessed task starts, so it is the one from where its address was stored |
+| `(assumes that bank $02 is selected)` | the address or its table is known, but the bank is not, because it changes in calls before; so it is the only one that was selected before them, and the targets are guesses |
 
 ## How it works
 

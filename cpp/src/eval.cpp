@@ -1939,27 +1939,39 @@ bool Analyzer::overlap(const Targets& targets) const {
     return inside >= 4 && inside * 4 >= targets.size();
 }
 
-/// The numbers among what a bank can be where paths of the same routine meet.
-std::vector<uint16_t> Analyzer::selected_banks(E bank) {
+/// The numbers among what a bank can be where paths of the same routine meet. With `callers`,
+/// also those that calls hand over to it, without calls that are more of a guess than the routine.
+/// With `before_calls`, what a call or another task leaves counts as what was selected before.
+std::vector<uint16_t> Analyzer::selected_banks(E bank, bool callers, bool before_calls) {
     std::vector<uint16_t> out;
     bank = ar.eval(bank);
     // Few cartridges have so many banks that the upper half matters.
     const Node halves = ar.node(bank);
     const bool split = halves.op == Op::Concat;
     const uint16_t upper = split ? static_cast<uint16_t>(ar.as_const(halves.a).value_or(0) << 8) : uint16_t{0};
-    std::vector<E> todo{split ? halves.b : bank}, seen;
+    std::vector<E> todo{split ? halves.b : bank};
+    FxSet<E> seen;
     while (!todo.empty()) {
         const E e = todo.back();
         todo.pop_back();
-        if (contains(seen, e)) continue;
-        seen.push_back(e);
+        if (!seen.insert(e)) continue;
         if (const auto v = ar.as_const(e)) {
             out.push_back(static_cast<uint16_t>(upper | *v));
             continue;
         }
         const Node n = ar.node(e);
+        if (callers && n.op == Op::In && n.b < NREG) {
+            const bool guess = !certain.contains(f[n.a].first());
+            for (const SiteId x : f[n.a].callers) {
+                if (guess || certain.contains(sites[x].scope)) todo.push_back(ar.eval(sites[x].state.r[n.b]));
+            }
+        }
+        if (before_calls && n.op == Op::Out && n.b < NREG) todo.push_back(ar.eval(sites[n.a].state.r[n.b]));
+        if (before_calls && n.op == Op::Vol && n.b < NREG) todo.push_back(n.a);
         if (n.op != Op::Phi || n.b >= NREG) continue;
         for (const Edge* x : arrivals(n.a)) todo.push_back(ar.eval(x->state.r[n.b]));
+        // A loop can lead back to where the routine starts.
+        if (at_entry(sc[n.a])) todo.push_back(ar.eval(f[sc[n.a].func].init.r[n.b]));
     }
     sort_unique(out);
     return out;
@@ -1983,6 +1995,18 @@ std::vector<uint16_t> Analyzer::banks_before_calls(JumpId id) {
     }
     sort_unique(out);
     return out;
+}
+
+/// The bank that is selected in a scope, if there is only one number that it is known to be
+/// there. It can still be something else on ways where it is not known.
+std::optional<uint16_t> Analyzer::known_bank(ScopeId s) {
+    if (!sc[s].entry) return std::nullopt;
+    const E bank = ar.eval(sc[s].entry->bank_expr(ar));
+    // Not if it changes in between.
+    const auto same = [&](const Edge& e) { return ar.eval(e.state.bank_expr(ar)) == bank; };
+    if (!std::all_of(sc[s].succ.begin(), sc[s].succ.end(), same)) return std::nullopt;
+    const auto all = selected_banks(bank, true);
+    return all.size() == 1 ? std::optional(rom->effective_bank(all[0])) : std::nullopt;
 }
 
 /// Targets that callers of the routine hand over as plain numbers, bank included. If
@@ -2251,7 +2275,8 @@ Found Analyzer::find_versions(JumpId id, const Solved& s) {
 }
 
 /// Where an indirect jump can go, and why that list may be incomplete.
-Found Analyzer::find_targets(JumpId id, const Solved& s) {
+/// With `one_bank`, that is only assumed to be selected.
+Found Analyzer::find_targets(JumpId id, const Solved& s, std::optional<uint16_t> one_bank) {
     if (jumps[id].kind == JumpKind::Code) return find_versions(id, s);
     Targets out;
     Table table;
@@ -2414,6 +2439,12 @@ Found Analyzer::find_targets(JumpId id, const Solved& s) {
         if (out.empty() && addresses.size() == 1) {
             auto banks = selected_banks(jumps[id].bank);
             if (banks.empty()) banks = banks_before_calls(id);
+            // Or the only one that was selected before this routine was called.
+            if (banks.empty()) {
+                banks = selected_banks(jumps[id].bank, true, true);
+                if (banks.size() == 1) one_bank = rom->effective_bank(banks[0]);
+                else banks.clear();
+            }
             for (const uint16_t b : banks) {
                 const Loc to = loc(rom->effective_bank(b), *addresses.begin());
                 if (plausible(to)) out.emplace(to, Proof::Guess);
@@ -2454,7 +2485,7 @@ Found Analyzer::find_targets(JumpId id, const Solved& s) {
     // until its entries stop looking like code. This is for tables in ROM.
     bool read_on = false;
     if (stride == 2 && incomplete && same >= different) {
-        const auto regs = ar.as_const(jumps[id].bank);
+        const auto regs = one_bank ? one_bank : ar.as_const(jumps[id].bank);
         std::optional<Loc> start;
         if (!table.empty()) {
             start = tables.at(id).at;
@@ -2562,7 +2593,7 @@ Found Analyzer::find_targets(JumpId id, const Solved& s) {
         // An address the program itself stored as a word is not a mix-up of
         // unrelated bytes.
         const bool stored = is_ret && direct_targets.contains(t) && stored_words.contains(addr_of(t));
-        if (count[addr_of(t)] > 1 || (guess && direct > 0 && !stored && jump_row.empty())) {
+        if (one_bank || count[addr_of(t)] > 1 || (guess && direct > 0 && !stored && jump_row.empty())) {
             proof = Proof::Guess;
         } else if (guess || !jump_row.empty()) {
             proof = Proof::Likely;
@@ -2578,6 +2609,9 @@ Found Analyzer::find_targets(JumpId id, const Solved& s) {
         why += text;
     };
     if (s.assumed) note("assumes the interrupt arrives during a halt");
+    if (one_bank && std::any_of(out.begin(), out.end(), [](const auto& t) { return is_banked(t.first); })) {
+        note(std::format("assumes that bank ${:02X} is selected", *one_bank));
+    }
     if (s.half_guessed) note("code that is only a guess stores half an address here");
     if (s.restless) note("what is stored here kept changing");
     uint8_t half_changed_by = s.half_changed;
@@ -2619,10 +2653,10 @@ Found Analyzer::find_targets(JumpId id, const Solved& s) {
     if (jumble) note("the computed targets overlap");
     if (baseless) note("the code here was only reached through a guess");
     if (out.empty() && why.empty()) note("no value reaches it yet");
-    const bool all = !incomplete && bad == 0 && !cut && !unlimited && !dropped && !jumble && !baseless && !unsure && jump_row.empty() &&
+    const bool all = !incomplete && !one_bank && bad == 0 && !cut && !unlimited && !dropped && !jumble && !baseless && !unsure && jump_row.empty() &&
                      !s.half_guessed && half_changed_by == 0 && !s.assumed;
-    const bool fits = !incomplete && bad == 0 && !cut && !dropped && !jumble && !baseless && !unsure && !out.empty();
-    return {std::move(out), !incomplete, all, fits, why.empty() ? std::nullopt : std::optional(std::move(why))};
+    const bool fits = !incomplete && !one_bank && bad == 0 && !cut && !dropped && !jumble && !baseless && !unsure && !out.empty();
+    return {std::move(out), !incomplete && !one_bank, all, fits, why.empty() ? std::nullopt : std::optional(std::move(why))};
 }
 
 }  // namespace gblanes

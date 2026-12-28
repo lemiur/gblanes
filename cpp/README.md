@@ -169,7 +169,9 @@ code, `find_targets` takes them as they are.
 
 If the program works out only the low byte of a slot, next to a known high byte, it is a table
 after all, and `Solved::starts` says where it starts. What lies behind its end is left out, and
-then the list is not certain (`behind`). After a carry the slot is in the next page.
+then the list is not certain (`behind`). After a carry the slot is in the next page. The sets try
+all values of `h` with all of the index, but `h` is one more only with an index that had the
+carry (`Values::ways_to`, `carrytable`). Otherwise what lies in front of the table counts, too.
 If the index is not known, each table that the paths bring is read to its end (`twopages`).
 The sets can lose which slot a value was read from, for example if the bank is not known. If such
 a table ends where code starts, only the values of its entries count (`secondpage`). That code
@@ -223,6 +225,26 @@ addresses are certain: with others the routine could not go on.
 A task switch returns to the task that is next. Its registers are those that the other task
 had when it switched, unless the routine restores them from the stack. So what the routine
 did not set to a number becomes a symbol at its return, and callers get what any caller had.
+
+A new task starts at an address that the program puts on its stack by hand. Mostly it cannot be
+proven what is on that stack later, because the tasks use it. Then `Values::planted` takes the
+addresses that are stored where this return can find them, as a guess. If they come from a table
+in RAM that nothing is known about any more, it takes the bytes that a loop copied there
+(`copied_words`, `tasktable`). All of them must be code.
+
+Which bank such a task finds often cannot be proven either: one task that waits while it has
+another bank selected is enough. Then it is the bank that is selected where the address is
+stored, if there is only one number that it is known to be there (`known_bank`). The return then
+says `assumes that new tasks start in bank ...`. Without that, a jump in such a task went to code
+in all banks, or the search for its targets ended before it came to the right one. If no bank is
+known this way, an address in switchable ROM only counts if just one bank has code there
+(`lookalike`).
+
+Such a task is a routine of its own (`start_over`). As a part of each routine that switches to it
+there would be several copies of it, also in the one that tasks call to wait, and the search for the
+targets of its jumps would go through all of them. Where a call returns to is not walked as the
+target of such a return, but where a task starts is, even if the byte before it looks like a call
+(`lookalike`).
 
 ## Which stores count
 
@@ -495,6 +517,8 @@ going: they lead to more false code, with more jumps in it. These rules prevent 
   the code that is wrong.
 - Code that overlaps other code is dropped if it depends on more guesses, or if the
   other code is proven (`doubts`, `out_of_step`).
+  In code that is a guess itself, a way that cannot be taken counts as one more guess
+  (`neverway`).
 - A `Likely` target that points into the middle of an instruction of code that needs fewer of
   them on the way is left out (`weigh_targets`, `instep`), once nothing else changes any more.
   After each change that is judged anew, so it comes back if what spoke against it goes away
@@ -504,6 +528,12 @@ going: they lead to more false code, with more jumps in it. These rules prevent 
 - If only the bank of a jump is unknown and more than four banks fit, only those stay
   that the routine selects or that are known to be code without a guess. If it selects
   none, it is the bank from before the last call, as most routines restore it (`oldbank`).
+  If the routine has none either, it is the only number that was selected before the calls on the
+  way there, also in its callers (`selected_banks`, `callersbank`). If there are several such
+  numbers, nothing is assumed.
+- The same number is used if the search for the bank did not come to an end, but the table that the
+  jump reads is known: then the sets are asked again with this bank, and the table is read on to
+  its end (`waitbank`). What that finds is a guess. In both cases the listing names the bank.
 - A jump inside a shared routine exists once per caller. A new copy starts with the
   targets that another copy has for the same table (`copy_targets`), and is then
   checked itself.
