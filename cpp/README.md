@@ -76,7 +76,8 @@ then this one has gone its own way. The Rust version
 - goes on in bank 1 after one instruction where a small cartridge has bank 0 at `$4000`
   (`bankzero`);
 - can miss code without saying so. It takes code that calls a routine with a table behind the
-  call for data, if the table is none that could be code (`nested`). It loses the address that
+  call for data, if the table is none that could be code (`nested`), or if something else stands
+  there, such as a text (`textcall`, `skipargs`). It loses the address that
   a routine pushed by hand before it jumped to another one that was only found later
   (`pushedback`). Of several routines that one `ret` runs in a row, only the last one stays
   (`chain`). It takes code that starts with `rst $38` for unused space (`filler`). It forgets
@@ -223,6 +224,14 @@ tables is there, and if not all values are known, nothing says which: all target
 A bank where no slot leads to code does not count (`wrongbank`). Fields of records that can be anywhere
 are no such table: each can be in a bank of its own (`records`). Neither is one that starts below
 `$4000`, where the bank is known (`edgetable`).
+Whether there is code at an address is tested by reading on from there. What stands behind a call
+depends on the routine that is called (`Behind`). If it uses its return address, its own ways out show
+what it does with it, before it is walked inside its callers (`find_behind`). If it always goes on a
+fixed number of bytes behind the call, there has to be code (`skipargs`). If it jumps to an address
+that it reads there, there have to be addresses. Otherwise anything can stand there, such as a text up
+to its end, and the test is over (`textcall`). A routine that was not walked yet counts like that if
+its instructions take the return address from the stack and it never simply returns
+(`takes_return_address`): a target can hold the only call of it.
 With an index that starts at 1, the program computes with an address in front of the table. If the
 rows have more than two bytes and a routine starts and ends in the first one, the table starts
 behind it (`routine_before`, `fromone`). If the code goes on there, the table is over.

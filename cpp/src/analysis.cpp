@@ -2185,7 +2185,7 @@ void Analyzer::set_inline(FuncId id, Loc why) {
     wake_callers(id);
     // What follows a call of this routine need not be code, so targets that were
     // dropped because of what follows such a call get another chance.
-    if (rejected.empty()) return;
+    if (rejected.empty() && !f[id].uses_return) return;
     for (const JumpId j : live_jumps()) {
         const auto to = ar.as_const(jumps[j].dest);
         if (to && jumps[j].targets.empty()) rewalk(jumps[j].scope);
@@ -5001,6 +5001,46 @@ void Analyzer::find_never_run() {
     }
 }
 
+/// What stands behind a call of a routine that uses its return address, if all its ways out say the
+/// same. Before it is walked inside its callers, that address is a symbol, so this shows how far it
+/// is moved and whether that depends on what is read there.
+Behind Analyzer::find_behind(FuncId id) const {
+    // On some way it returns like any other routine.
+    if (f[id].summary) return {};
+    const auto is_own = [&](E e) {
+        const Node n = ar.node(e);
+        return n.op == Op::In && n.a == id && n.b == KEY_RET;
+    };
+    const auto way = [&](const Jump& j) -> Behind {
+        const E to = ar.eval(j.dest);
+        const auto [base, distance] = ar.base_offset(to);
+        if (base && is_own(*base)) return {Behind::Code, distance};
+        const Node word = ar.node(to);
+        if (word.op != Op::Concat || ar.node(word.a).op != Op::Load || ar.node(word.b).op != Op::Load) return {Behind::Unknown};
+        const E slot = ar.eval(ar.node(word.b).a);
+        if (!ar.follows(slot, ar.eval(ar.node(word.a).a))) return {Behind::Unknown};
+        const auto [start, first] = ar.base_offset(slot);
+        if (start && is_own(*start)) return {Behind::Addresses, first};
+        // An index is added to it. What is only read through an address there is somewhere else.
+        const auto from = ar.outer_symbols(slot);
+        return std::any_of(from.begin(), from.end(), is_own) ? Behind{Behind::Addresses, 0, true} : Behind{Behind::Unknown};
+    };
+    std::optional<Behind> all;
+    for (const ScopeId s : f[id].scopes) {
+        const Scope& x = sc[s];
+        if (x.dead) continue;
+        const bool ends = x.end.tag == End::Edges || (x.end.tag == End::Unresolved && !x.jumps.empty());
+        if (!ends || x.end.partly) return {Behind::Unknown};
+        for (const JumpId j : x.jumps) {
+            const Behind mine = way(jumps[j]);
+            if (mine.what == Behind::Unknown || (all && all->what != mine.what)) return {Behind::Unknown};
+            // If it can go to several places there, each has to be right, so one will do.
+            if (!all || mine.distance < all->distance) all = mine;
+        }
+    }
+    return all.value_or(Behind{Behind::Unknown});
+}
+
 /// Routines that use their own return address only make sense together with their
 /// callers. Do not believe that of code that is only a guess.
 bool Analyzer::inline_stack_tricks() {
@@ -5010,6 +5050,7 @@ bool Analyzer::inline_stack_tricks() {
         if (!sc[s].touched || !certain.contains(s)) continue;
         if (f[id].kind.tag != Kind::Routine || f[id].inlined) continue;
         f[id].uses_return = true;
+        f[id].behind = find_behind(id);
         looks_like_code.clear();
         set_inline(id, *sc[s].touched);
         changed = true;

@@ -190,7 +190,7 @@ Functions that look at the structure of a tree expect an evaluated one, so call 
    more with every check counted (`by_checks`). If there are still too many ways, but the program
    masks the index, the few values that are left are tried wherever it comes from (`by_masks`).
 3. `find_targets` turns values into targets. `plausible` asks whether there can be code
-   (`starts_well`, `leads_nowhere_bad`). `table_end` and `wide_table_end` say where a table ends,
+   (`starts_well`, `leads_nowhere_bad`; `behind_call` says what stands behind a call). `table_end` and `wide_table_end` say where a table ends,
    `fill_gaps` reads entries between those that were found, `row_of_jumps` recognizes rows of
    `jp`, and `given_targets` takes what callers hand over as plain numbers. `drop_half_cleared`
    takes out what is left of an address while a loop clears it.

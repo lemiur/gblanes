@@ -87,6 +87,24 @@ struct Kind {
 };
 std::string name_of(Kind k);
 
+/// What stands behind a call, going by what the routine does with its return address.
+struct Behind {
+    enum What : uint8_t {
+        /// Instructions: it returns there.
+        Code,
+        /// Addresses: it jumps to one that it reads there.
+        Addresses,
+        /// Anything: it takes the address, and how far it moves that depends on what is there.
+        Unknown,
+    };
+    What what = Code;
+    /// How many bytes behind the call they start.
+    uint16_t distance = 0;
+    /// Whether there is more than one address.
+    bool several = false;
+    bool operator==(const Behind&) const = default;
+};
+
 struct Func {
     Loc entry = 0;
     Kind kind{};
@@ -123,6 +141,8 @@ struct Func {
     bool inlined = false;
     /// It is, because it looks at its return address or what is there.
     bool uses_return = false;
+    /// What stands behind a call of it then.
+    Behind behind;
     /// In how many places it is walked inside its caller.
     uint32_t copies = 0;
     /// The instruction that made it so.
@@ -1033,7 +1053,9 @@ public:
     std::optional<uint16_t> known_bank(ScopeId s);
     std::optional<uint8_t> byte_near(Loc at, uint16_t k) const;
     bool leads_nowhere_bad(Loc at) const;
-    bool holds_addresses(Loc at, int depth) const;
+    bool holds_addresses(Loc at, bool several, int depth) const;
+    Behind behind_call(Loc to) const;
+    bool takes_return_address(Loc entry, int depth = 0) const;
     bool starts_well(Loc at, int depth = 0) const;
     bool reads_well(Loc at, int depth = 0) const;
 
@@ -1401,6 +1423,7 @@ private:
     void find_certain();
     void find_never_run();
     bool inline_stack_tricks();
+    Behind find_behind(FuncId id) const;
     std::vector<std::pair<SiteId, FuncId>> calls_off_ram() const;
     bool follow_stacks_off_ram();
     bool find_shared_returns();

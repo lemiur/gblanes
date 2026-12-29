@@ -1745,10 +1745,11 @@ bool Analyzer::leads_nowhere_bad(Loc start) const {
 }
 
 /// Whether the bytes at `at` can be the first entries of a table of code addresses.
-bool Analyzer::holds_addresses(Loc at, int depth) const {
+bool Analyzer::holds_addresses(Loc at, bool several, int depth) const {
     constexpr int MAX_DEPTH = 2;
     if (depth >= MAX_DEPTH) return false;
     for (const uint16_t k : {uint16_t{0}, uint16_t{2}}) {
+        if (k != 0 && !several) break;
         const auto lo = byte_near(at, k), hi = byte_near(at, static_cast<uint16_t>(k + 1));
         if (!lo || !hi) return false;
         const uint16_t to = static_cast<uint16_t>(*lo | *hi << 8);
@@ -1759,6 +1760,70 @@ bool Analyzer::holds_addresses(Loc at, int depth) const {
     return true;
 }
 
+/// What stands behind a call of the routine at `to`. If it was not walked yet, or only as a guess, its
+/// instructions still show whether it takes its return address.
+Behind Analyzer::behind_call(Loc to) const {
+    if (const FuncId* g = by_entry.get(to); g && f[*g].uses_return) return f[*g].behind;
+    return takes_return_address(to) ? Behind{Behind::Unknown} : Behind{};
+}
+
+/// Whether the code of a routine in ROM takes its own return address from the stack, or looks at it
+/// there, and has no way out on which it simply returns. What it calls is taken to leave the stack as
+/// it was. Where that cannot be seen, it counts as a routine that returns.
+bool Analyzer::takes_return_address(Loc entry, int depth) const {
+    // How many calls inside each other are looked at, and how many instructions of one routine.
+    constexpr int MAX_DEPTH = 3;
+    constexpr size_t MAX_SEEN = 300;
+    if (addr_of(entry) >= 0x8000 || depth >= MAX_DEPTH) return false;
+    // Each instruction with the number of bytes that were pushed before it.
+    FxSet<std::pair<Loc, int>> seen;
+    std::vector<std::pair<Loc, int>> todo{{entry, 0}};
+    bool takes = false;
+    while (!todo.empty()) {
+        const auto [at, pushed] = todo.back();
+        todo.pop_back();
+        if (!seen.insert({at, pushed})) continue;
+        if (seen.size() > MAX_SEEN) return false;
+        const auto i = decode(at, [&](uint16_t k) { return byte_near(at, k); });
+        if (!i) continue;
+        const Flow flow = i->flow();
+        int now = pushed;
+        if (i->is_push()) now += 2;
+        if (!i->cb) {
+            constexpr uint8_t LD_SP = 0x31, INC_SP = 0x33, DEC_SP = 0x3B, ADD_SP = 0xE8, LD_HL_SP = 0xF8, LD_SP_HL = 0xF9;
+            const int offset = static_cast<int8_t>(i->imm);
+            if ((i->is_pop() && pushed == 0) || (i->op == LD_HL_SP && offset == pushed)) {
+                takes = true;
+                continue;
+            }
+            if (i->is_pop()) now -= 2;
+            if (i->op == INC_SP) now--;
+            if (i->op == DEC_SP) now++;
+            if (i->op == ADD_SP) now -= offset;
+            if (i->op == LD_SP || i->op == LD_SP_HL) continue;
+        }
+        const Loc next = beside(at, i->next_addr());
+        const auto go = [&](uint16_t to) {
+            if (is_banked(at) || !in_switchable(to)) todo.emplace_back(loc(bank_of(at), to), now);
+        };
+        switch (flow.kind) {
+            case Flow::Ret: case Flow::Reti: case Flow::RetIf:
+                if (pushed == 0) return false;
+                if (flow.kind == Flow::RetIf) todo.emplace_back(next, now);
+                break;
+            case Flow::JumpIf: todo.emplace_back(next, now); [[fallthrough]];
+            case Flow::Jump: go(flow.to); break;
+            case Flow::Call:
+                // It does not come back here if the other one does the same.
+                if ((is_banked(at) || !in_switchable(flow.to)) && takes_return_address(loc(bank_of(at), flow.to), depth + 1)) break;
+                [[fallthrough]];
+            case Flow::Next: case Flow::CallIf: todo.emplace_back(next, now); break;
+            case Flow::JumpHl: case Flow::Illegal: break;
+        }
+    }
+    return takes;
+}
+
 bool Analyzer::starts_well(Loc at, int depth) const { return addr_of(at) >= FIRST_COMPUTED && reads_well(at, depth); }
 
 bool Analyzer::reads_well(Loc at, int depth) const {
@@ -1767,8 +1832,8 @@ bool Analyzer::reads_well(Loc at, int depth) const {
     if ((is_banked(at) && bank_of(at) == 0) || (a >= 0x104 && a < 0x150)) return false;
     int nops = 0;
     // What follows a call can be a table for the routine called there.
-    std::optional<Loc> table;
-    const auto no_code = [&] { return table && holds_addresses(*table, depth); };
+    std::optional<std::pair<Loc, bool>> table;
+    const auto no_code = [&] { return table && holds_addresses(table->first, table->second, depth); };
     for (int n = 0; n < 12; n++) {
         const auto i = decode(at, [&](uint16_t k) { return byte_near(at, k); });
         if (!i) return n > 0;
@@ -1781,8 +1846,13 @@ bool Analyzer::reads_well(Loc at, int depth) const {
         if (kind == Flow::Jump || kind == Flow::Ret || kind == Flow::Reti || kind == Flow::JumpHl) return true;
         at = beside(at, i->next_addr());
         if (kind == Flow::Call && !table && (is_banked(at) || !in_switchable(flow.to))) {
-            const FuncId* g = by_entry.get(loc(bank_of(at), flow.to));
-            if (g && f[*g].uses_return) table = at;
+            const Behind next = behind_call(loc(bank_of(at), flow.to));
+            // If the routine takes its return address and nothing says how far it moves that, anything
+            // can stand here, so nothing speaks against this code any more.
+            if (next.what == Behind::Unknown) return true;
+            const Loc there = beside(at, static_cast<uint16_t>(addr_of(at) + next.distance));
+            if (next.what == Behind::Addresses) table = {there, next.several};
+            else at = there;
         }
     }
     return nops < 6 || no_code();
