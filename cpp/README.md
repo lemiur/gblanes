@@ -734,8 +734,7 @@ Bytes on it are counted from the return address of the routine, down to 96 below
 To leave something out is a claim, so whatever is not known reads everything:
 
 - a jump or `ret` whose list of targets is not `complete`, a routine with an end that was not
-  found, a scope that was given up. What such code finds on the stack matters as well, so
-  registers that a caller has saved do. If the analysis was cut off, nothing is left out;
+  found, a scope that was given up. If the analysis was cut off, nothing is left out;
 - a read at an address that is not known. If the address can be one of several, each of them is
   read, also where that is an estimate. A store ends something only if it is certain which cell
   it is, and in which bank;
@@ -756,17 +755,29 @@ it. Routines that nobody is known to call keep all their results. The rest of wh
 takes for granted is taken for granted here: that a pointer leads where the listing says, that a
 stack is in RAM, and that stores through pointers do not change a return address.
 
-One place that is not known can be enough to keep almost everything. If a handler jumps somewhere
-unknown while it has saved the registers of the program, each of them matters wherever this
-handler can run.
+One place that is not known can be enough to keep almost everything. If a handler could look at
+anything while it has saved the registers of the program, each of them would matter wherever this
+handler can run. So two more things are taken for granted, and the listing says so:
+
+- Code that was not found, and a read through a pointer that can lead to a stack or somewhere
+  else, do not look at what other routines have saved on that stack (`savedabove`). That is what
+  lies above the return address that they find, and what is left below the stack pointer.
+  What the same routine has saved does count, and so does everything if it has already
+  taken its return address from the stack (`run_unknown`, `look_at_own_stack`). A read that
+  can only lead to a stack counts as well. `DMA` from an unknown page is such a read.
+- A stack does not grow into cells that the program uses for something else. `find_stacks` works
+  out how far down it can get. If a routine can call itself, or a handler can interrupt itself, only
+  time limits that. Then the stack ends above the next cell that is used at an address that is
+  certain (`nohandlerlimit`). The analysis does the same: a cell keeps its value whatever is
+  pushed. What can be on a stack always matters.
 
 `recall` checks this if `SCRAMBLE=3` is in the environment. It plays the program twice, three
 times over, with other buttons each time. In one of the two it writes garbage over everything
 that was left out whenever a routine returns, in RAM over 128 cells at a time. The same
 instructions have to run, and the same values have to be stored outside of work RAM and high RAM.
-After that it writes garbage over one result at a time that was *not* left out. Many of these
-change nothing either in such a short time, but if none ever did, the check would be worth
-nothing.
+After that it writes garbage over one result at a time that was *not* left out, for 200 of them
+picked at random. Many of these change nothing either in such a short time, but if none ever
+did, the check would be worth nothing. `WRONG=1` names them.
 
 ## How the analysis comes to an end
 

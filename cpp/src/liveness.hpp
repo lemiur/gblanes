@@ -18,6 +18,14 @@
 // not certain, and reads through addresses of which nothing is known. Interrupts arrive wherever
 // `State::arriving` says that they can. All else that the listing takes for granted is taken for
 // granted here, too: a pointer leads where its values say, and a stack is in RAM.
+//
+// Two things are only taken for granted here, and the listing says so. Otherwise one unknown
+// read in a handler would make everything matter, because the handler has saved the registers of
+// the program. What other routines have saved on a stack is only read by a `pop` or `ret`, or at an
+// address that is certainly on a stack: not by code that was not found, and not through a pointer
+// that can lead elsewhere as well. "Other" is what lies above the return address, and what calls
+// that are over have left below the stack pointer; what a routine has saved itself does count.
+// And a stack does not grow into cells that the program uses for something else.
 
 #pragma once
 

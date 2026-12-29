@@ -273,8 +273,8 @@ struct Liveness::Work {
     };
     std::vector<Place> places;
     std::map<Place, uint32_t> place_ids;
-    /// By place: whether it can be on a stack.
-    std::vector<uint8_t> on_stack;
+    /// By place: whether it can be on a stack, and whether it can be somewhere else as well.
+    std::vector<uint8_t> on_stack, also_elsewhere;
 
     /// Where the stack pointer is: at a distance from the start of the routine, at an address, at
     /// an unknown distance, or it was loaded from somewhere.
@@ -301,8 +301,9 @@ struct Liveness::Work {
         /// Interrupts that can arrive before it, and whether that depends on the caller.
         uint8_t who = 0;
         bool as_called = false;
-        /// Something that is not known can run after it.
-        bool open = false;
+        /// Something that is not known can run after it, and whether that can be another task.
+        bool open = false, switched = false;
+        /// Where the stack pointer is before it.
         Pointed sp;
     };
     /// A scope, and where control goes at its end.
@@ -511,11 +512,12 @@ struct Liveness::Work {
         b.scope = s;
         State st = a.start_of(s);
         // Jumps of which not all targets are known.
-        std::vector<Loc> open;
+        std::vector<Loc> open, switched;
         for (const JumpId id : x.jumps) {
             const Jump& j = a.jumps[id];
             // Other tasks run before a switched stack is this one again.
             if ((!j.complete && !ar.as_const(j.dest)) || j.switched) open.push_back(j.loc);
+            if (j.switched) switched.push_back(j.loc);
         }
         bool calls_at_end = false;
         for (size_t n = 0; n < x.instrs.size(); n++) {
@@ -532,6 +534,7 @@ struct Liveness::Work {
             step.as_called = ar.node(st.r[reg::IME]).op == Op::In;
             step.sp = stack(x.func, st.r[reg::SP]);
             step.open = std::erase(open, i.loc) > 0 || a.doubtful_returns.contains({s, i.loc});
+            step.switched = contains(switched, i.loc);
             if (i.addr() >= 0x8000) {
                 // Running it reads it.
                 Ranges bytes;
@@ -785,8 +788,9 @@ struct Liveness::Work {
     }
 
     /// Find the bytes that can be on a stack: from each address that the stack pointer is set to, as
-    /// far down as the routines and handlers can use it. How far that is does not end if a routine can
-    /// call itself, or a handler interrupt itself.
+    /// far down as the routines and handlers can use it. If a routine can call itself, or a handler
+    /// interrupt itself, nothing says how far that is. Then it is taken for granted that it ends before
+    /// the next cell that the program uses for something else.
     std::vector<uint8_t> find_stacks() {
         constexpr int ENDLESS = 0x2000;
         std::vector<int> depth(a.f.size(), 0);
@@ -844,6 +848,16 @@ struct Liveness::Work {
             loud_stack = true;
             return found;
         }
+        std::vector<uint8_t> used(BYTES, 0);
+        for (const Place& x : places) {
+            if (x.pushed || x.more) continue;
+            for (const auto& [y, z] : x.cells) std::fill(used.begin() + y, used.begin() + z + 1, uint8_t{1});
+        }
+        const auto is_free = [&](int at) {
+            std::vector<Span> bytes;
+            add_bytes(bytes, static_cast<uint16_t>(at), static_cast<uint16_t>(at), std::nullopt, banked);
+            return std::none_of(bytes.begin(), bytes.end(), [&](const Span& x) { return used[x.first] != 0; });
+        };
         // From the highest byte that is used down.
         const auto use = [&](uint16_t top, int bytes) {
             const uint32_t floor = is_tracked(a.rom->first_address(top)) ? (top >= 0xFF80 ? 0xFF80 : 0xC000) : UINT32_MAX;
@@ -851,9 +865,11 @@ struct Liveness::Work {
                 loud_stack = true;
                 return;
             }
-            const int low = vague || bytes >= ENDLESS ? 0 : top - bytes - by_handlers + 1;
+            const int first = static_cast<int>(floor);
+            int low = std::max(bytes >= ENDLESS ? top : top - bytes - by_handlers + 1, first);
+            while ((vague || bytes >= ENDLESS) && low > first && is_free(low - 1)) low--;
             Ranges r;
-            r.add(static_cast<uint16_t>(std::max(low, static_cast<int>(floor))), top);
+            r.add(static_cast<uint16_t>(low), top);
             for (const auto& [x, y] : places[bytes_in(r)].cells) std::fill(found.begin() + x, found.begin() + y + 1, uint8_t{1});
         };
         for (const FuncId f : order) {
@@ -896,13 +912,14 @@ struct Liveness::Work {
         for (uint32_t n = 0; n < BYTES; n++) stacked[out.facts[n]] |= stacks[n];
         for (uint32_t n = 0; n < BYTES; n++) fixed[out.facts[n]] |= stacks[n] | pinned[n];
         for (Place& x : places) {
-            bool shared = x.kind == Place::Loose || x.kind == Place::Anywhere;
+            bool shared = x.kind == Place::Loose || x.kind == Place::Anywhere, other = x.kind == Place::Anywhere || x.more;
             for (auto& [first, last] : x.cells) {
-                for (uint32_t n = first; n <= last && !shared; n++) shared = stacks[n] != 0;
+                for (uint32_t n = first; n <= last; n++) (stacks[n] != 0 ? shared : other) = true;
                 first = out.facts[first];
                 last = out.facts[last];
             }
             on_stack.push_back(shared);
+            also_elsewhere.push_back(other);
         }
     }
 
@@ -938,9 +955,41 @@ struct Liveness::Work {
         }
         return all;
     }
-    /// Something reads a place, and what it gets matters under the condition `v`.
-    void fetched(uint32_t id, Mask v, Mask* m) const {
+    /// Whether a pointer leads to a place that can be on a stack or somewhere else. Then it is taken for
+    /// granted that it does not look at what others have saved on the stack.
+    bool may_be_stack(uint32_t id) const { return !places[id].pushed && on_stack[id] != 0 && also_elsewhere[id] != 0; }
+    /// The routine reads what it has put on the stack itself, which starts at `sp`, and its return
+    /// address. If it is not known where that is, everything on a stack.
+    void look_at_own_stack(const Pointed& sp, Mask v, Mask* m) const {
+        if (sp.kind == Pointed::Relative) {
+            if (sp.at < LOWEST) m[STACK] |= v;
+            for (int n = std::max(sp.at, LOWEST); n < 2; n++) m[slot(n)] |= v;
+        } else if (sp.kind == Pointed::Fixed) {
+            for (uint32_t at = static_cast<uint16_t>(sp.at); at < 0xFFFF; at++) {
+                const uint16_t x = a.rom->first_address(static_cast<uint16_t>(at));
+                std::vector<Span> bytes;
+                if (is_tracked(x)) add_bytes(bytes, x, x, std::nullopt, banked);
+                if (bytes.empty() || stacked[out.facts[bytes[0].first]] == 0) break;
+                for (const auto& [b, _] : bytes) m[out.facts[b]] |= v;
+            }
+        } else {
+            for (uint32_t x = STACK; x < CELLS; x++) m[x] |= v;
+            for (uint32_t c = CELLS; c < count; c++) m[c] |= stacked[c] != 0 ? v : Mask{0};
+        }
+    }
+    /// Something reads a place, and what it gets matters under the condition `v`. `sp` is where the stack
+    /// pointer is, if a pointer leads there.
+    void fetched(uint32_t id, Mask v, Mask* m, const Pointed* sp = nullptr) const {
         const Place& x = places[id];
+        if (sp && may_be_stack(id)) {
+            const auto read = [&](uint32_t first, uint32_t last) {
+                for (uint32_t c = first; c <= last; c++) m[c] |= stacked[c] == 0 ? v : Mask{0};
+            };
+            if (x.kind == Place::Anywhere) read(CELLS, count - 1);
+            for (const auto& [first, last] : x.cells) read(first, last);
+            look_at_own_stack(*sp, v, m);
+            return;
+        }
         if (x.kind == Place::Slot) {
             m[slot(x.slot)] |= v;
             return;
@@ -987,8 +1036,8 @@ struct Liveness::Work {
         const auto need = [&](uint32_t from, Mask v) {
             if (v == 0) return;
             for (uint32_t r = from & ALL_REGISTERS; r != 0; r &= r - 1) m[std::countr_zero(r)] |= v;
-            if ((from & Wiring::READ) != 0) fetched(step.low, v, m);
-            if ((from & Wiring::READ_NEXT) != 0) fetched(step.high, v, m);
+            if ((from & Wiring::READ) != 0) fetched(step.low, v, m, &step.sp);
+            if ((from & Wiring::READ_NEXT) != 0) fetched(step.high, v, m, &step.sp);
             if ((from & (Wiring::READ | Wiring::READ_NEXT)) != 0) {
                 for (uint32_t r = address; r != 0; r &= r - 1) m[std::countr_zero(r)] |= v;
             }
@@ -998,7 +1047,7 @@ struct Liveness::Work {
         // With another address it would change something else.
         if (w.stores()) need(address, ALWAYS);
         if (step.code != NOWHERE) fetched(step.code, ALWAYS, m);
-        if (step.copied != NOWHERE) fetched(step.copied, ALWAYS, m);
+        if (step.copied != NOWHERE) fetched(step.copied, ALWAYS, m, &step.sp);
     }
 
     /// When something matters before a routine is entered. `made` says when it does at the start of the
@@ -1061,7 +1110,8 @@ struct Liveness::Work {
                 add_bytes(bytes, at, at, std::nullopt, banked);
                 for (const auto& [b, _] : bytes) {
                     const uint32_t c = out.facts[b];
-                    if (does_matter(m[c], c)) matters_after(g, slot(n));
+                    // Where the stack cannot get to, it is an ordinary cell.
+                    if (stacked[c] != 0 && does_matter(m[c], c)) matters_after(g, slot(n));
                     before[c] |= read;
                 }
                 continue;
@@ -1179,7 +1229,7 @@ struct Liveness::Work {
             std::vector<Span> bytes;
             add_bytes(bytes, at, at, std::nullopt, banked);
             for (const auto& [b, _] : bytes) {
-                if (does_matter(m[out.facts[b]], out.facts[b])) return true;
+                if (stacked[out.facts[b]] != 0 && does_matter(m[out.facts[b]], out.facts[b])) return true;
             }
         }
         return false;
@@ -1194,7 +1244,7 @@ struct Liveness::Work {
         for (const uint32_t id : {step.low, step.high}) {
             if (id == NOWHERE) continue;
             const Place& x = places[id];
-            if (x.kind == Place::Loose || x.kind == Place::Anywhere) return false;
+            if (x.kind == Place::Loose || x.kind == Place::Anywhere || may_be_stack(id)) return false;
             if (x.kind == Place::Slot) touched.push_back(slot(x.slot));
             for (const auto& [first, last] : x.cells) {
                 if (touched.size() + last - first > FEW) return false;
@@ -1202,6 +1252,35 @@ struct Liveness::Work {
             }
         }
         return true;
+    }
+
+    /// Code that was not found runs here, with the stack pointer at `sp`. It can read everything but what
+    /// others have saved on the stack: that is above the return address which it finds, or left over
+    /// below the stack pointer.
+    void run_unknown(const Pointed& sp) {
+        // Without its return address, the first thing it finds is what others have saved.
+        if (sp.kind == Pointed::Relative && sp.at > 0) {
+            now.assign(count, ALWAYS);
+            return;
+        }
+        for (uint32_t x = 0; x < count; x++) {
+            if (x < REGISTERS || (x >= CELLS && stacked[x] == 0)) now[x] = ALWAYS;
+        }
+        look_at_own_stack(sp, ALWAYS, now.data());
+    }
+    /// The same after an instruction, or after everything that it calls has returned.
+    void run_unknown_after(const Step& step, const Instr& i, bool returned) {
+        Pointed sp = step.sp;
+        switch (step.switched ? Flow::Next : i.flow().kind) {
+            case Flow::Jump: case Flow::JumpIf: case Flow::JumpHl: break;
+            case Flow::Ret: case Flow::RetIf: case Flow::Reti: sp.at += 2; break;
+            case Flow::Call: case Flow::CallIf:
+                // All that is on the stack is above the return address of a routine that is called.
+                if (!returned) sp = {Pointed::Relative, 0};
+                break;
+            default: sp = {Pointed::Relative, 1}; break;
+        }
+        run_unknown(sp);
     }
 
     /// Go back through a scope.
@@ -1213,14 +1292,16 @@ struct Liveness::Work {
             }
         };
         const Step* last = b.steps.empty() ? nullptr : &b.steps.back();
-        // Code that is not known can read everything.
-        now.assign(count, b.open || b.lost ? ALWAYS : Mask{0});
+        // If it is not known where the routines called at the end return to, that can be anywhere.
+        now.assign(count, b.lost || (b.open && !last) ? ALWAYS : Mask{0});
+        const std::vector<Instr>& code = a.sc[b.scope].instrs;
+        if (b.open && last) run_unknown_after(*last, code[b.steps.size() - 1], true);
         add(b.through, now);
         for (size_t n = b.steps.size(); n-- > 0;) {
             const Step& step = b.steps[n];
             if (step.count > 0) back_through_calls(step, now);
             if (&step == last) add(b.direct, now);
-            if (step.open || (&step == last && b.open)) now.assign(count, ALWAYS);
+            if (step.open || (&step == last && b.open)) run_unknown_after(step, code[n], false);
             back(step, now.data());
             if (&step == last) add(b.past, now);
             if (step.who != 0) {

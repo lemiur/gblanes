@@ -307,7 +307,10 @@ Decisions worth knowing:
   was left out. If something is not known that could read a register or cell, it stays in the
   list: code behind a jump with missing targets, a read at an address that is not known, or an
   interrupt handler that may run at that time. In many games one such place keeps nearly
-  everything in the list. The JSON leaves out the same in `results`, where flags are listed, too.
+  every cell in the list, because it could read any of them. Two things are taken for granted:
+  such code, and a read through a pointer that can lead elsewhere as well, do not look at the
+  registers that other routines have saved on the stack. And a stack does not grow into cells
+  that the program uses for something else. The JSON leaves out the same in `results`, where flags are listed, too.
   Only these lists are shorter: the instructions still say everything that they leave behind.
 
 ## Checking it

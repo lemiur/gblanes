@@ -894,17 +894,25 @@ void scramble(const Rom& rom, bool cgb, Analyzer& a, uint64_t steps, uint32_t ti
     }
     std::puts(std::format("  scrambled: {} of {} plays the same; {} instructions, {} returns, {} results without effect were overwritten {} times",
                           same, times, check.played, check.returns, check.results.size(), check.scrambled).c_str());
-    // The other way around, for some results that do have an effect.
-    const std::vector<std::pair<FuncId, Key>> used(check.could_use.begin(), check.could_use.end());
-    constexpr size_t SOME = 200;
-    size_t tried = 0, noticed = 0;
-    for (size_t n = 0; n < std::min(SOME, used.size()); n++) {
-        const auto [f, k] = used[n * used.size() / std::min(SOME, used.size())];
-        tried++;
-        const bool found = !check.play(rom, cgb, std::min<uint64_t>(steps, 1'000'000), SEEDS[0], Scrambler::Used{f, k});
-        noticed += found ? 1 : 0;
+    // The other way around, for some results that do have an effect, each by itself.
+    std::vector<std::pair<FuncId, Key>> used(check.could_use.begin(), check.could_use.end());
+    uint32_t rng = SEEDS[0];
+    for (size_t n = used.size(); n > 1; n--) {
+        rng = rng * 1'664'525 + 1'013'904'223;
+        std::swap(used[n - 1], used[(rng >> 8) % n]);
     }
-    std::puts(std::format("  scrambled: {} of {} other results changed something when they were overwritten", noticed, tried).c_str());
+    constexpr size_t SOME = 200;
+    if (used.size() > SOME) used.resize(SOME);
+    size_t noticed = 0, plays = 0;
+    for (const auto& [f, k] : used) {
+        size_t found = 0;
+        for (uint32_t n = 0; n < times; n++) found += check.play(rom, cgb, steps, SEEDS[n % 5] + n / 5, Scrambler::Used{f, k}) ? 0 : 1;
+        noticed += found > 0 ? 1 : 0;
+        plays += found;
+        if (found == 0 && std::getenv("WRONG")) std::puts(std::format("  not noticed: {} of {}", a.key_name(k), a.routine_name(f)).c_str());
+    }
+    std::puts(std::format("  scrambled: {} of {} other results changed something when they were overwritten, in {} of {} plays",
+                          noticed, used.size(), plays, used.size() * times).c_str());
 }
 
 /// Write what `gblanes` writes, under the same names.

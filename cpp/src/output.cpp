@@ -816,7 +816,9 @@ void Report::disassembly(std::ostream& to) const {
         "; callers.  X_irq@loc: an interrupt handler that does not restore X may have run there.\n"
         "; Of code with several copies the first is shown; \"other copies differ\" marks what does not hold in all.\n"
         "; \"returns\" leaves out what has no effect after the routine returns, wherever that is: as far as the code was found,\n"
-        "; nothing reads it, or only to work out what has no effect either. How long something takes does not count.\n";
+        "; nothing reads it, or only to work out what has no effect either. How long something takes does not count. It is taken for\n"
+        "; granted that code that was not found, and reads through pointers that can lead elsewhere as well, do not look at what other\n"
+        "; routines have saved on a stack, and that a stack does not grow into cells that the program uses for something else.\n";
     if (a.rom->ram_banks > 0) {
         out += "; Values assume that RAM of the cartridge is switched on when a pointer or the stack is there.\n";
     }
