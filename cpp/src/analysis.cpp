@@ -4291,6 +4291,7 @@ void Analyzer::run_passes(const std::function<void(const Analyzer&)>& progress) 
     find_certain();
     find_never_run();
     doubt_stacks();
+    doubt_callers();
     for (const auto& [x, _] : calls_off_ram()) stack_lost.push_back(sites[x].loc);
     stack_lost.insert(stack_lost.end(), doubtful_pushes.begin(), doubtful_pushes.end());
     std::sort(stack_lost.begin(), stack_lost.end());
@@ -5827,6 +5828,76 @@ void Analyzer::doubt_stacks() {
         if (!doubtful_returns.contains({j.scope, j.loc})) continue;
         for (auto& [_, proof] : j.targets) proof = std::max(proof, Proof::Likely);
         j.complete = false;
+    }
+}
+
+/// Certain code that ends with a call from which no way back was followed, although there can be one:
+/// no target was found, or not everything is known about where the routine goes.
+std::vector<ScopeId> Analyzer::find_cut_calls() const {
+    std::vector<ScopeId> out;
+    for (const ScopeId s : live_scopes()) {
+        const Scope& x = sc[s];
+        if (x.dead || x.instrs.empty() || !certain.contains(s)) continue;
+        const Instr& call = x.instrs.back();
+        const Flow flow = call.flow();
+        if (flow.kind != Flow::Call && flow.kind != Flow::CallIf) continue;
+        // Behind it can be the table that the routine reads, and no code.
+        const bool known = is_banked(call.loc) || !in_switchable(flow.to);
+        if (known && behind_call(loc(bank_of(call.loc), flow.to)).what == Behind::Addresses) continue;
+        // The routine can also be walked in here.
+        const auto within = [&](Ctx ctx) {
+            while (ctx != 0 && !(frames[ctx].parent == x.ctx && frames[ctx].site == call.loc)) ctx = frames[ctx].parent;
+            return ctx != 0;
+        };
+        const Loc behind = beside(call.loc, call.next_addr());
+        bool open = false, back = false;
+        for (const ScopeId y : f[x.func].scopes) {
+            if (sc[y].dead || (y != s && !within(sc[y].ctx))) continue;
+            open = open || open_end(y, open_ends);
+            back = back || std::any_of(sc[y].succ.begin(), sc[y].succ.end(), [&](const Edge& e) {
+                return sc[e.to].ctx == x.ctx && sc[e.to].loc == behind;
+            });
+        }
+        if (open && !back) out.push_back(s);
+    }
+    std::sort(out.begin(), out.end(), [&](ScopeId a, ScopeId b) { return sc[a].instrs.back().loc < sc[b].instrs.back().loc; });
+    return out;
+}
+
+/// Whether the checks and masks in the code let no other values through than those that were found,
+/// whoever comes here and whatever is stored in the cells.
+bool Analyzer::has_every_value(const Jump& j) const {
+    const auto& found = (j.by_sets ? *j.by_sets : j.solved->result).rows;
+    // Which bank is selected only matters for addresses in one.
+    const bool banked = std::any_of(found.begin(), found.end(), [](const auto& r) { return in_switchable(r.first[0]); });
+    const std::array trees{j.dest, j.bank};
+    const auto rows = rows_of_checks(std::span(trees).first(banked ? 2 : 1), j.conds, false, true);
+    return rows && std::all_of(rows->begin(), rows->end(), [&](const Row& r) {
+        return std::any_of(found.begin(), found.end(), [&](const auto& x) { return x.first[0] == r[0] && (!banked || x.first[1] == r[1]); });
+    });
+}
+
+/// Behind such a call there can be other callers of any routine, and other stores to any cell. So a list
+/// that depends on those does not have everything.
+void Analyzer::doubt_callers() {
+    const auto cut = find_cut_calls();
+    if (cut.empty()) return;
+    // What it calls can be cut off itself. The place where that begins says more.
+    const auto begins = std::find_if(cut.begin(), cut.end(), [&](ScopeId s) {
+        const Jump* j = jump_at(s, sc[s].instrs.back().loc);
+        return j && j->targets.empty();
+    });
+    const Loc first = sc[begins == cut.end() ? cut.front() : *begins].instrs.back().loc;
+    std::set<FuncId> inside;
+    for (const ScopeId s : cut) inside.insert(sc[s].func);
+    for (const JumpId id : live_jumps()) {
+        Jump& j = jumps[id];
+        if (!j.solved || !j.complete) continue;
+        const Deps& from = j.solved->deps;
+        // In the same routine, the way on can lead back to where paths meet.
+        const bool depends = j.by_sets || !from.funcs.empty() || !from.cells.empty() ||
+                             std::any_of(from.scopes.begin(), from.scopes.end(), [&](ScopeId s) { return inside.contains(sc[s].func); });
+        if (depends && !has_every_value(j)) j.cut_at = first;
     }
 }
 

@@ -448,6 +448,12 @@ although there may be one (`lostends`). So the listing only says that a routine 
 all ways through it end somewhere else for certain (`openreturn`). A table is no such list if nothing but the index has no limit,
 and every slot that it can get to holds code, up to the end of the table (`Jump::is_whole`,
 `openindex`): it is taken as a whole, as its `Likely` targets are taken for code.
+If certain code makes a call and no way back from it was followed, although there can be one, the code
+behind it can call any routine with other values, and store others in any cell. So `doubt_callers`
+says at the end that no list which depends on callers or cells is `complete`, unless every value that
+the index can have at all is there (`Jump::cut_at`, `cutcall`). If the routine reads a table behind
+the call, no code is missing (`tablecall`). All this says nothing against the ways on that were found,
+so the routine with the jump is not open because of it.
 The search for targets still tries what was found, but no list that rests on it is `complete`
 (`AFTER_CALL`), and an address made from it is an estimate. Before, a routine whose second way out
 was behind a `push bc; ret` that no search could solve returned without carry in all its callers. A

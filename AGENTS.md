@@ -242,7 +242,7 @@ Functions that look at the structure of a tree expect an evaluated one, so call 
 | a loop is given up although the pointer starts at a few known addresses | one bad start is enough: `table_of`, `lost` in `every_round` |
 | wrong or estimated address | `find_pointers`, `Values::reach`, `around_loop`, `through_loop`; if a loop kept its first value, `Values::waited` |
 | unknown addresses in a large game | `MAX_WORK` and `MANY_SETS` in `values.cpp`. The summary says if one was reached |
-| a list is called complete and is not | the end of `find_targets`, `keep_stored_together`; for an address in two cells `words`, `find_mixed` and `both_halves` |
+| a list is called complete and is not | the end of `find_targets`, `keep_stored_together`; if callers are missing, `find_cut_calls`; for an address in two cells `words`, `find_mixed` and `both_halves` |
 | code in RAM is missing or `not certain` | `collect_ram_code`: is `more` set, and by which store? Then `opcode`, `find_versions` |
 | `code that is only a guess stores something else here`, or it should say so | `find_real`: how is that code reached? Then `stored_code`, `not_counted` |
 | a `ret` leads nowhere, or somewhere wrong | `judge` first; `popped_words` if paths share it |

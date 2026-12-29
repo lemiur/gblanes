@@ -145,7 +145,10 @@ Decisions worth knowing:
   after a call of it is only known from other paths. The listing then says that no way
   back was found.
 - `complete` in the JSON says that every value the address of a jump can have was found
-  and is a target. A single proven target can be one of several if that is not set.
+  and is a target. A single proven target can be one of several if that is not set. If certain code
+  makes a call and no way back from it could be followed, no list that depends on callers or on cells
+  is `complete`, and the listing names such a call. What other unresolved jumps lead to is not
+  counted there.
   `indirect_jumps` also has each `ret` that leads anywhere else than behind the call that it
   ends. Its `destination` is `null` if no jump had to be solved for that.
 - Guessed code that is out of step with better code, so that instructions overlap,

@@ -142,6 +142,7 @@ struct Joined {
     /// Those that count for more than the last search says, which only guesses them.
     std::set<Loc> only_guessed;
     std::set<uint16_t> assumed_banks;
+    std::optional<Loc> cut_at;
 
     /// Add a target, with the best proof that any copy has for it.
     void add_target(Loc to, Proof proof) {
@@ -152,6 +153,7 @@ struct Joined {
     }
     void add(const Jump& j) {
         assumed_banks.insert(j.assumed_banks.begin(), j.assumed_banks.end());
+        if (j.cut_at && !j.targets.empty()) cut_at = j.cut_at;
         for (const auto& t : j.targets) {
             add_target(t.first, t.second);
             if (j.is_outdated(t)) continue;
@@ -177,6 +179,10 @@ struct Joined {
         note(only_guessed.size(), "only a guess in the last search");
         for (const uint16_t bank : assumed_banks)
             why += std::format("{}assumes that new tasks start in bank ${:02X}", why.empty() ? "" : "; ", bank);
+        if (cut_at) {
+            why += std::format("{}no way back from the call at {} was followed, so values can be missing", why.empty() ? "" : "; ",
+                               show_loc(*cut_at));
+        }
         return why.empty() ? std::nullopt : std::optional(std::move(why));
     }
 };
@@ -1896,7 +1902,7 @@ void Report::json(std::ostream& to) const {
             list(j.targets, [](const auto& t) {
                 return std::format("{{\"to\":{},\"proof\":\"{}\"}}", place(t.first), name_of(t.second));
             }),
-            j.complete, maybe(own.problem(&j), text));
+            j.has_all(), maybe(own.problem(&j), text));
     });
     o += ",\n";
 

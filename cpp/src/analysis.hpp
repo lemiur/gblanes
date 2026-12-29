@@ -506,6 +506,11 @@ struct Jump {
     std::optional<std::string> problem;
     /// Every value the address can have was found, and all of them are targets.
     bool complete = false;
+    /// A call from which no way back was followed, if other values can come from behind it: see
+    /// `Analyzer::find_cut_calls`. No way on is missing for the callers that are known.
+    std::optional<Loc> cut_at;
+    /// Whether the list has everything, whoever comes here.
+    bool has_all() const { return complete && !cut_at; }
     /// See `Found::only_index`.
     bool only_index = false;
     /// How often targets were taken out because a later search did not find them, and how often
@@ -1465,6 +1470,9 @@ private:
     std::optional<E> loose_stack(E sp) const;
     std::optional<uint16_t> stack_of(ScopeId s) const;
     void doubt_stacks();
+    std::vector<ScopeId> find_cut_calls() const;
+    bool has_every_value(const Jump& j) const;
+    void doubt_callers();
     bool follow_pointers();
     void note_search(Jump& j, const Found& found, const Solved& s) const;
     bool review_targets();

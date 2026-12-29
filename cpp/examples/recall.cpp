@@ -635,7 +635,7 @@ void compare_jumps(const std::map<Loc, Hit>& hits, Analyzer& a) {
         List& x = lists[plain(j.loc)];
         for (const auto& [to, _] : j.targets) x.targets.insert(to);
         // A target in a bank that does not matter can be listed in another one.
-        x.complete = x.complete && j.complete;
+        x.complete = x.complete && j.has_all();
     }
     // In another copy of the same code the target can be plain, so that there is no list.
     for (const ScopeId s : a.live_scopes()) {
