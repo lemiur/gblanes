@@ -580,6 +580,25 @@ Report::Report(Analyzer& analyzer) : a(analyzer), live(analyzer.live_scopes()), 
     find_stack_stores();
     find_waits(analyzer);
     find_guessed_stores();
+    find_unused_results(analyzer);
+}
+
+/// Has to come last: the order in which trees are built shows in the listing.
+void Report::find_unused_results(Analyzer& analyzer) {
+    const auto count = [&] {
+        std::array<size_t, 3> n{};
+        for (FuncId id = 0; id < a.f.size(); id++) {
+            if (a.f[id].retired) continue;
+            for (const auto& [k, _] : results(id)) {
+                if (k <= reg::FC) n[k < reg::FZ ? 0 : 1]++;
+            }
+            known_cells(id).each([&](Key, int size, Content) { n[2] += size_t{1} << size; });
+        }
+        return n;
+    };
+    all_results = count();
+    liveness.emplace(analyzer);
+    used_results = count();
 }
 
 void Report::trust(Loc at, uint8_t handlers) {
@@ -794,7 +813,9 @@ void Report::disassembly(std::ostream& to) const {
         "; back unchanged, and that a stack is in RAM if the stack pointer is not known.\n"
         "; [X]@loc#2: another reading (or call) by the instruction at loc.  X@loc'2: in one copy of a routine walked inside its\n"
         "; callers.  X_irq@loc: an interrupt handler that does not restore X may have run there.\n"
-        "; Of code with several copies the first is shown; \"other copies differ\" marks what does not hold in all.\n";
+        "; Of code with several copies the first is shown; \"other copies differ\" marks what does not hold in all.\n"
+        "; \"returns\" leaves out what has no effect after the routine returns, wherever that is: as far as the code was found,\n"
+        "; nothing reads it, or only to work out what has no effect either. How long something takes does not count.\n";
     if (a.rom->ram_banks > 0) {
         out += "; Values assume that RAM of the cartridge is switched on when a pointer or the stack is there.\n";
     }
@@ -1087,7 +1108,8 @@ std::string Report::run_text(const Run& r, const PMap::Maybe& c, FuncId func, Fu
     return a.symbol_name({routine ? Op::In : Op::Init, routine.value_or(0), r.first, 0}, name(r), within);
 }
 
-/// Registers a routine leaves behind different from what it was given.
+/// Registers a routine leaves behind different from what it was given, as far as that can have an
+/// effect.
 Report::Written Report::results(FuncId id) const {
     const auto& sum = a.f[id].summary;
     Written out;
@@ -1095,13 +1117,13 @@ Report::Written Report::results(FuncId id) const {
     for (Key r = 0; r < NREG; r++) {
         const Node n = a.ar.node(sum->r[r]);
         const bool untouched = n.op == Op::In && n.a == id && n.b == r;
-        if (r != reg::SP && !untouched) out.push_back({r, sum->r[r]});
+        if (r != reg::SP && !untouched && (!liveness || liveness->matters(id, r))) out.push_back({r, sum->r[r]});
     }
     return out;
 }
 
 /// The same for memory.
-std::vector<Report::Run> Report::cell_results(FuncId id) const {
+PMap Report::known_cells(FuncId id) const {
     const auto& sum = a.f[id].summary;
     if (!sum) return {};
     // What a call in here has left there is not certain: see `Analyzer::find_open_ends`.
@@ -1111,6 +1133,17 @@ std::vector<Report::Run> Report::cell_results(FuncId id) const {
             if (a.f[id].blurred.contains(k + n)) known.erase(k + n);
         }
     });
+    if (!liveness) return known;
+    const PMap all = known;
+    all.each([&](Key k, int size, Content) {
+        for (Key n = 0; n < Key{1} << size; n++) {
+            if (!liveness->matters(id, k + n)) known.erase(k + n);
+        }
+    });
+    return known;
+}
+std::vector<Report::Run> Report::cell_results(FuncId id) const {
+    const PMap known = known_cells(id);
     return runs(known, {&known});
 }
 
@@ -2079,6 +2112,11 @@ std::string Report::summary() const {
         put(o, "Values were followed less exactly to save time in {} earlier passes, but not in the last one; jump targets found there were kept\n",
             a.less_exact_passes);
     }
+
+    std::array<size_t, 3> unused{};
+    for (size_t n = 0; n < unused.size(); n++) unused[n] = all_results[n] - used_results[n];
+    put(o, "{} results of routines are left out because they have no effect after a return: {} of {} registers, {} of {} flags, {} of {} cells\n",
+        unused[0] + unused[1] + unused[2], unused[0], all_results[0], unused[1], all_results[1], unused[2], all_results[2]);
 
     size_t one = 0, several = 0, estimated = 0, unknown = 0;
     for (const auto& [_, lead] : leads) {

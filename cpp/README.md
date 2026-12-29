@@ -23,6 +23,7 @@ Until 23 December 2026 both versions wrote the same files, byte for byte. Since
 then this one has gone its own way. The Rust version
 
 - gives a cell a symbol only if some instruction reads it;
+- lists everything that a routine leaves behind as its result, also if nothing uses it;
 - stores the value of an AST as soon as it is made of constants only;
 - only lists writes through unknown pointers (`unresolved_writes` in the JSON), and
   does not work out where they lead;
@@ -696,6 +697,66 @@ What this does not do:
   calculated, stays unknown.
 - That a handler may run while a copy is in progress is not considered.
 
+## Results without effect
+
+When everything else is finished, `Liveness` works out which registers, flags and cells can have
+an effect after each routine returns. The others are left out of the lists of results, in the
+listing (`returns`) and in the JSON (`results`). Nothing else uses this.
+
+It goes backwards through the program. Something *matters* at a place if what it holds there can
+reach a branch, a computed jump, the address of a store, or something that is stored in hardware,
+video memory, sprites or RAM of the cartridge. The registers that switch banks and interrupts are
+hardware, too. If `ld a, b` runs, `B` matters before it only if `A` does after it. So a value
+that is only used to work out others without an effect has none either, also in a loop that only
+counts for itself (`leftout`). For this the search starts with nothing and only ever adds
+something. That is also why it ends: there is a fixed number of routines and of things that can
+matter. `Wiring` says what an instruction makes of what. A test compares it with `State::exec`
+for every opcode that does not jump or wait.
+
+A routine is gone through by itself, and what comes out holds for all its callers: something
+matters before the call in any case (`ALWAYS`), if a certain register matters after it, or if the
+same thing does (`SAME`). So a routine that saves `BC` and restores it does not make `BC` matter.
+Each call fills in what matters behind it, and passes that on to the routine: everything that
+matters behind one of its calls can matter when it returns. The stack is followed for that, too.
+Bytes on it are counted from the return address of the routine, down to 96 below and 31 above.
+
+To leave something out is a claim, so whatever is not known reads everything:
+
+- a jump or `ret` whose list of targets is not `complete`, a routine with an end that was not
+  found, a scope that was given up. What such code finds on the stack matters as well, so
+  registers that a caller has saved do. If the analysis was cut off, nothing is left out;
+- a read at an address that is not known. If the address can be one of several, each of them is
+  read, also where that is an estimate. A store ends something only if it is certain which cell
+  it is, and in which bank;
+- interrupt handlers, wherever `State::arriving` says that they can run. What they leave in
+  registers goes to the code that was interrupted, and what they leave below its stack pointer
+  can be found there;
+- `DMA`, which copies 160 bytes. If it is not known from where, or a store at an unknown address
+  could have started it, all of RAM. The copies that a Color makes to video memory go on while
+  the program runs, so what is there always matters;
+- code in RAM. To run it is to read it.
+
+The address of a store always matters, because another cell would change instead. That of a read
+only matters if the value does. Time is no effect: a routine that waits by counting leaves
+nothing behind.
+
+What is said about a routine has to hold for all its copies, and wherever other code runs into
+it. Routines that nobody is known to call keep all their results. The rest of what the listing
+takes for granted is taken for granted here: that a pointer leads where the listing says, that a
+stack is in RAM, and that stores through pointers do not change a return address.
+
+One place that is not known can be enough to keep almost everything. If a handler jumps somewhere
+unknown while it has saved the registers of the program, each of them matters wherever this
+handler can run.
+
+`recall` checks this if `SCRAMBLE=3` is in the environment. It plays the program twice, three
+times over, with other buttons each time. In one of the two it writes garbage over everything
+that was left out whenever a routine returns, in RAM over 128 cells at a time. The same
+instructions have to run, and the same values have to be stored outside of work RAM and high RAM.
+After that it writes garbage over one result at a time that was *not* left out. Many of these
+change nothing either in such a short time, but if none ever did, the check would be worth
+nothing.
+
 ## How the analysis comes to an end
 
 Each pass can find new code, and new code can change what is known. The analysis is
@@ -832,6 +893,7 @@ not from a routine back to its callers. Then the number stays, although it may b
 | `values` | same | sets of values for the whole program: pointers, hard jumps |
 | `ranges` | | such a set |
 | `sat` | | a small SAT solver |
+| `liveness` | | which results of routines have an effect on the rest of the program |
 | `output` | same | disassembly, JSON, summary, exports, what reads depend on |
 | `globals` | | names of cells in the listing |
 | `hash_map`, `flat_set`, `rc` | standard library | containers |

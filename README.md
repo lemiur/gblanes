@@ -298,6 +298,16 @@ Decisions worth knowing:
   to a certain routine, which then stores there, counts like any other.
 - Guessed code that stores half the address of a jump in RAM does not make its other
   targets less certain. What that half would make is left out, and the jump says so.
+- What a routine `returns` is only listed if it can have an effect on the rest of the program: on
+  a branch or a jump, on what is stored in hardware, video memory, sprites or RAM of the
+  cartridge, or on where something is stored. If every caller loads another number into `A` right
+  after the call, `A` is left out, and so is a value that is only used to work out others which
+  are never used. How long something takes does not count as an effect. The summary says how much
+  was left out. If something is not known that could read a register or cell, it stays in the
+  list: code behind a jump with missing targets, a read at an address that is not known, or an
+  interrupt handler that may run at that time. In many games one such place keeps nearly
+  everything in the list. The JSON leaves out the same in `results`, where flags are listed, too.
+  Only these lists are shorter: the instructions still say everything that they leave behind.
 
 ## Checking it
 
@@ -310,7 +320,8 @@ with random input for 20 million instructions and counts the ROM instructions
 that ran but were not found. It lists at most 15 places where the game left the known
 code. It also compares the values the analysis is certain of,
 the addresses that pointers can have, and the targets of computed jumps, with those that
-occurred; `WRONG=1` in the environment lists where they differ. The Rust version has fewer tests and a
+occurred; `WRONG=1` in the environment lists where they differ. `SCRAMBLE=3` checks instead that
+what the lists of results leave out has no effect. The Rust version has fewer tests and a
 simpler `recall`: `cargo test --release` and `cargo run --release --example recall`.
 
 `recall` uses an emulator of its own. The stricter check is in

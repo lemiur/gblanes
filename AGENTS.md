@@ -81,6 +81,7 @@ The files in `cpp/src`:
 | `analysis` | `Analyzer`: scopes, routines, calls, loops, interrupts, passes, rejecting false targets |
 | `eval.cpp` | `Analyzer` again: jumps back along the paths, telling code from data, jump tables |
 | `values` | `Values`: sets of values for the whole program, for pointers and hard jumps |
+| `liveness` | `Liveness`: which results of routines have an effect. Runs once, at the end of `Report` |
 | `output` | `Report`: listing, JSON, summary, exports, names of symbols |
 | `globals.cpp` | `Report` again: which cells have a fixed address, and their names in the listing |
 | `hash_map.hpp`, `flat_set.hpp`, `rc.hpp` | containers |
@@ -248,6 +249,7 @@ Functions that look at the structure of a tree expect an evaluated one, so call 
 | pass after pass walks the same scopes, and nothing is new | a check after the pass that sees something else than the walk, as `find_shared_returns` once did |
 | `never` or `never runs`, but it happens | `under`, `Arena::possible`; is it the same reading, copy or round? Is a way there missing? |
 | what a call leaves is wrong, or it is `_after` and should be known | `open_end`: which ends of a routine count as not known. Then `doubt_results` |
+| a result is not listed although something uses it, or the other way around | `Liveness`: `read` for what an instruction uses and which code is not known, `find_ways` for what comes after it |
 
 ## Build and test
 
@@ -272,7 +274,7 @@ GCC or Clang, with the programs in the build folder itself:
 
 | Suite | Covers | Takes about |
 |---|---|---|
-| `units` | ASTs against plain arithmetic, trying every value, the SAT solver, `Ranges`, `PMap`, `DiskArray`, `State`, hash map and its order | 7 s |
+| `units` | ASTs against plain arithmetic, trying every value, the SAT solver, `Ranges`, `PMap`, `DiskArray`, `State`, `Wiring`, hash map and its order | 8 s |
 | `programs` | the whole analysis of the ROMs in `tests/roms`, compared with what their sources say must happen | 30 s |
 | `sweep` | that `sweep.py compare` names what got worse or was cut off | 1 s |
 
@@ -325,6 +327,7 @@ Environment variables. The first two count as soon as they exist, even as `WRONG
 | `TRACE=bb:aaaa` | does not analyze: prints up to 60 instructions before this place ran for the first time |
 | `WITNESSES=<file>` | writes where computed jumps went, for `gblanes --witnesses <file>` |
 | `LISTING=<folder>` | also writes the `.asm` and `.json` of `gblanes`. The folder has to exist |
+| `SCRAMBLE=<n>` | compares nothing else: plays `n` times and overwrites what the lists of results leave out. `DIFFERENT` means that one of them does have an effect, or that code is missing |
 
 ### sweep.py
 
@@ -455,6 +458,7 @@ unknown.
 | the text of `recall` | `COUNTS` in `sweep.py`, `report` in `sweep_test.py` |
 | what `walk` does with a state | `Report::replay`, and `claims` in `recall.cpp`: both go through finished scopes again |
 | registers at the start | `State::at_reset`, and the constructor of `Cpu` in `recall.cpp` |
+| what an instruction does in `State::exec` | `wire` in `liveness.cpp`. A test compares them |
 
 ### Commits
 

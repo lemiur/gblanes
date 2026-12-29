@@ -176,7 +176,7 @@ void each_caller_gets_its_own_result() {
     r.has("[$C000] = $03 + $05 (= $08)");
     r.has("[$C001] = $0A + $05 (= $0F)");
     r.has("[$C002] = [DIV]@00:0163 + $05");
-    r.has("; returns A = A_in + $05");
+    r.has("; 00:0170  A = A_in + $05");
     r.has("; takes   A = $03 | $0A | [DIV]@00:0163");
 }
 
@@ -1927,8 +1927,74 @@ void names_are_listed_for_programs() {
     analyze("contradict").has_named(", only by code that cannot run\n");
 }
 
+/// The registers and cells that the header of a routine lists as returned, in that order.
+std::string returned_by(const Result& r, const std::string& label) {
+    const std::string name = "Sub_00_" + r.at(label).substr(3) + ":", start = "; returns ";
+    std::string all;
+    for (const std::string& l : lines(r.text)) {
+        if (l == name) return all;
+        if (l.starts_with("; ====")) all.clear();
+        if (l.starts_with(start)) all += (all.empty() ? "" : " ") + l.substr(start.size(), l.find(" = ") - start.size());
+    }
+    check(false, label + " is no routine:\n" + r.text);
+    return all;
+}
+void returns(const Result& r, const std::string& label, const std::string& wanted) {
+    const std::string all = returned_by(r, label);
+    check(all == wanted, label + " returns '" + all + "', not '" + wanted + "':\n" + r.text);
+}
+
+void results_without_an_effect_are_left_out() {
+    const Result r = analyze("leftout");
+    // Each caller loads A right after the call. The other cell is never read.
+    returns(r, "Unused", "[$C000]");
+    // One of two callers uses it.
+    returns(r, "Shared", "A");
+    // It is read, but ends where nobody looks. So does a counter that only counts itself.
+    returns(r, "Faint", "");
+    // B and C are saved and restored by the next call, and only B is used after that.
+    returns(r, "Pair", "B");
+    returns(r, "Saves", "");
+    // A routine that ends with a jump to another one returns what that leaves.
+    returns(r, "Tail", "E");
+    returns(r, "Last", "E");
+    // The same if the other one was found later, and is walked in both.
+    returns(r, "Early", "L");
+    returns(r, "Late", "L");
+    r.has("21 results of routines are left out because they have no effect after a return: 13 of 19 registers, 6 of 6 flags, 2 of 3 cells\n");
+    r.json_has("\"results\":{\"B\":\"[DIV]@" + r.at("Pair") + "\",\"ROMbank\"");
+}
+
+void what_handlers_read_has_an_effect() {
+    const Result r = analyze("handleruse");
+    returns(r, "Hidden", "");
+    returns(r, "Seen", "[$C000]");
+}
+
+void what_can_be_read_has_an_effect() {
+    // A page that a pointer leads to, and one that is copied to the sprites.
+    returns(analyze("readspage"), "Stores", "[$C180] [$C280]");
+    // Any cell, and what the caller has pushed.
+    const Result r = analyze("readsall");
+    returns(r, "Stores", "[$C000]");
+    returns(r, "Pushed", "B");
+    // Code that is not known, behind a jump or behind a `ret` that may lead elsewhere.
+    returns(analyze("jumpsaway"), "Gives", "B [$C000]");
+    returns(analyze("partly"), "Shares", "D E");
+    // A call that ends a piece of code, but not the routine.
+    check(returned_by(analyze("behindcall"), "Copy").starts_with("D E H L "), "the next call uses them");
+}
+
+void stores_in_another_bank_end_nothing() {
+    Options color;
+    color.cgb = true;
+    returns(analyze("bankuse", color), "Stores", "[?:$D000-$D001]");
+    // Any other Game Boy has only one bank, so there the store after the call ends it.
+    returns(analyze("bankuse"), "Stores", "[$D001]");
+}
+
 void json_is_well_formed() {
-    for (const std::string name : {"merge", "calls", "hram", "states", "tables", "banks", "ints", "openend", "lostway", "lostends", "openindex", "longhalves", "longknown", "bigrecords", "knownrecords", "ownrecords", "wrongbank", "records", "edgetable", "walkedtoooften", "fillwalk", "nothingat38", "longat38", "pushjump", "stack", "openreturn", "lastround", "counted", "everyround", "far", "ramtable", "unread", "pointers", "bounds", "byhand", "tableend", "copies", "contradict", "rounds", "halfpatch", "alias", "polls", "repeats", "wide", "handover", "shared", "turns", "twocopies", "rambanks", "rammode", "quiet", "clobber", "scratch", "copyloop", "doubts", "noreturn", "hook", "workbank", "readback", "pushedback", "overread", "otherbank", "nested", "helper", "checked", "oldbank", "chain", "onehalf", "whichtable", "jumprow", "gaps", "shifted", "filler", "manychecks", "joined", "comeback", "twotasks", "between", "notask", "apart", "cleared", "mixture", "softreset", "regptr", "halfbytes", "halfjump", "halfstack", "echo", "echobank", "echojump", "echopair", "pastram", "planted", "maybenull", "inorder", "slots", "interrupted", "halfbyte", "eitherhalf", "otherway", "latehit", "afterdi", "passedon", "taskword", "preempt", "aftercall", "taskturns", "anybyte", "newstart", "guessedway", "bankzero", "scenes", "offsets", "behind", "twopages", "secondpage", "carrytable", "carrylater", "databehind", "chosen", "inside", "operand", "after", "saved", "stub", "farcall", "recovered", "masked", "farback", "sharedret", "deepret", "smashed", "partly", "laterway", "commands", "unevenret", "nextstate", "hiddenstore", "movedback", "roundabout", "latejump", "latecond", "insidetext", "latecall", "condret", "toomany", "evenly", "nostack", "anybank", "ownbank", "fixedbank", "mainbank", "eitherbank", "idleway", "badcallee", "manycalls", "somecopies", "noreset", "fromone", "luck", "nullslot", "operands", "versions", "rehook", "overlaid", "overwritten", "builtup", "buffer", "bitops", "pastend", "reused", "handed", "unrolled", "aimed", "array", "restless", "unsure", "picture", "picturehook", "behindcall", "carries", "outdated", "lookups", "swing", "anyorder", "instep", "instep2", "instep3", "instep4", "instep5", "instep6", "twonotes", "midway", "halves", "sharedend", "bankword", "lonehalf", "runastray", "midloop", "noram", "waitbank", "callersbank", "neverway", "stepbystep", "pointedword", "lookbetween", "wholeword", "withbank", "bankpairs", "bankstays", "behindguess", "lowzero", "firsttime", "selfmade", "blamed", "guessedstack", "neverset", "nevertested", "stackloop", "oldstack", "somestack", "maybestack", "globals"}) {
+    for (const std::string name : {"merge", "calls", "hram", "states", "tables", "banks", "ints", "openend", "lostway", "lostends", "openindex", "longhalves", "longknown", "bigrecords", "knownrecords", "ownrecords", "wrongbank", "records", "edgetable", "walkedtoooften", "fillwalk", "nothingat38", "longat38", "pushjump", "stack", "openreturn", "lastround", "counted", "everyround", "far", "ramtable", "unread", "pointers", "bounds", "byhand", "tableend", "copies", "contradict", "rounds", "halfpatch", "alias", "polls", "repeats", "wide", "handover", "shared", "turns", "twocopies", "rambanks", "rammode", "quiet", "clobber", "scratch", "copyloop", "doubts", "noreturn", "hook", "workbank", "readback", "pushedback", "overread", "otherbank", "nested", "helper", "checked", "oldbank", "chain", "onehalf", "whichtable", "jumprow", "gaps", "shifted", "filler", "manychecks", "joined", "comeback", "twotasks", "between", "notask", "apart", "cleared", "mixture", "softreset", "regptr", "halfbytes", "halfjump", "halfstack", "echo", "echobank", "echojump", "echopair", "pastram", "planted", "maybenull", "inorder", "slots", "interrupted", "halfbyte", "eitherhalf", "otherway", "latehit", "afterdi", "passedon", "taskword", "preempt", "aftercall", "taskturns", "anybyte", "newstart", "guessedway", "bankzero", "scenes", "offsets", "behind", "twopages", "secondpage", "carrytable", "carrylater", "databehind", "chosen", "inside", "operand", "after", "saved", "stub", "farcall", "recovered", "masked", "farback", "sharedret", "deepret", "smashed", "partly", "laterway", "commands", "unevenret", "nextstate", "hiddenstore", "movedback", "roundabout", "latejump", "latecond", "insidetext", "latecall", "condret", "toomany", "evenly", "nostack", "anybank", "ownbank", "fixedbank", "mainbank", "eitherbank", "idleway", "badcallee", "manycalls", "somecopies", "noreset", "fromone", "luck", "nullslot", "operands", "versions", "rehook", "overlaid", "overwritten", "builtup", "buffer", "bitops", "pastend", "reused", "handed", "unrolled", "aimed", "array", "restless", "unsure", "picture", "picturehook", "behindcall", "carries", "outdated", "lookups", "swing", "anyorder", "instep", "instep2", "instep3", "instep4", "instep5", "instep6", "twonotes", "midway", "halves", "sharedend", "bankword", "lonehalf", "runastray", "midloop", "noram", "waitbank", "callersbank", "neverway", "stepbystep", "pointedword", "lookbetween", "wholeword", "withbank", "bankpairs", "bankstays", "behindguess", "lowzero", "firsttime", "selfmade", "blamed", "guessedstack", "neverset", "nevertested", "stackloop", "oldstack", "somestack", "maybestack", "globals", "leftout", "handleruse", "readspage", "readsall", "jumpsaway", "bankuse"}) {
         std::string open;
         bool text = false, escaped = false;
         for (const char c : analyze(name).json) {
@@ -1992,6 +2058,7 @@ int main(int argc, char** argv) {
                       TEST(the_listing_is_plain_text), TEST(a_time_limit_still_gives_a_labelled_result),
                       TEST(cells_with_a_fixed_address_have_a_name), TEST(hardware_registers_have_a_name), TEST(numbers_are_not_taken_for_addresses),
                       TEST(names_are_listed_for_programs),
+                      TEST(results_without_an_effect_are_left_out), TEST(what_handlers_read_has_an_effect), TEST(what_can_be_read_has_an_effect), TEST(stores_in_another_bank_end_nothing),
                       TEST(json_is_well_formed)},
                      argc, argv);
 }

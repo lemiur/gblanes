@@ -5,6 +5,7 @@
 #include "disk.hpp"
 #include "expr.hpp"
 #include "hash_map.hpp"
+#include "liveness.hpp"
 #include "pmap.hpp"
 #include "ranges.hpp"
 #include "state.hpp"
@@ -590,6 +591,122 @@ void banks_are_those_of_the_controller() {
     check(!large.can_map(128), "there is no such bank");
 }
 
+/// `Wiring` has to name everything that an instruction makes something of, and nothing else. So change
+/// one thing at a time and see what comes out differently.
+void instructions_use_what_their_wiring_says() {
+    std::vector<uint8_t> bytes(0x8000);
+    bytes[0x100] = 0x18, bytes[0x101] = 0xFE;
+    Analyzer a(Rom(std::move(bytes)), Options{});
+    a.run_passes();
+    uint32_t seed = 815;
+    const auto next = [&] {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        return seed;
+    };
+    const auto some = [&] {
+        constexpr uint8_t NEAR[] = {0x00, 0x01, 0x0F, 0x10, 0x7F, 0x80, 0x99, 0xFF};
+        const uint32_t n = next();
+        return static_cast<uint8_t>(n % 3 == 0 ? n >> 8 : NEAR[n >> 8 & 7]);
+    };
+    // The registers and flags, and then the byte at the address and the one behind it.
+    constexpr uint32_t FIRST = reg::FC + 1, SECOND = FIRST + 1, ALL = SECOND + 1;
+    using Values = std::array<uint8_t, ALL>;
+    const auto is_flag = [](uint32_t x) { return x >= reg::FZ && x < FIRST; };
+    for (uint32_t op = 0; op < 0x200; op++) {
+        Instr i;
+        i.op = static_cast<uint8_t>(op);
+        i.cb = op > 0xFF;
+        const Wiring& w = wiring_of(i);
+        // `stop` and `halt` wait, and `$CB` is only a half.
+        if (i.flow().kind != Flow::Next || op == 0x10 || op == 0x76 || op == 0xCB) continue;
+        // For each thing: what it was seen to depend on, and what the wiring says.
+        std::array<uint32_t, ALL> seen{}, said{};
+        for (uint32_t x = 0; x < ALL; x++) said[x] = 1u << x;
+        const auto to_bits = [](uint32_t named, bool stored) {
+            uint32_t all = named & ((1u << FIRST) - 1);
+            if ((named & (stored ? Wiring::STORED : Wiring::READ)) != 0) all |= 1u << FIRST;
+            if ((named & (stored ? Wiring::STORED_NEXT : Wiring::READ_NEXT)) != 0) all |= 1u << SECOND;
+            return all;
+        };
+        for (uint8_t n = 0; n < w.count; n++) {
+            for (uint32_t x = 0; x < ALL; x++) {
+                if ((to_bits(w.parts[n].to, true) >> x & 1) != 0) said[x] = to_bits(w.parts[n].from, false);
+            }
+        }
+        // Some things are rare, such as a lower half that decides about the carry of the upper one.
+        for (int round = 0; round < 40 || (round < 20000 && seen != said); round++) {
+            Values before{};
+            for (uint32_t x = 0; x < ALL; x++) before[x] = is_flag(x) ? next() >> 9 & 1 : some();
+            // Each address is in work RAM or high RAM. What it is made of stays as it is.
+            uint32_t fixed = 0;
+            const auto point = [&](uint32_t high, uint32_t low) {
+                before[high] = 0xC1;
+                fixed = 1u << high | 1u << low;
+            };
+            i.imm = some();
+            const uint16_t sp = static_cast<uint16_t>(0xC002 | (some() & 0x0F) << 8 | some());
+            uint16_t at = 0;
+            switch (w.at) {
+                case Wiring::Bc: point(reg::B, reg::C); break;
+                case Wiring::De: point(reg::D, reg::E); break;
+                case Wiring::Hl: point(reg::H, reg::L); break;
+                case Wiring::HighC: before[reg::C] = 0x90, fixed = 1u << reg::C, at = 0xFF90; break;
+                case Wiring::HighOperand: i.imm = 0x90, at = 0xFF90; break;
+                case Wiring::Operand: i.imm = at = 0xC3FE; break;
+                case Wiring::Push: at = static_cast<uint16_t>(sp - 2); break;
+                case Wiring::Pop: at = sp; break;
+                case Wiring::Nowhere: at = 0xC500; break;
+            }
+            if (fixed != 0 && at == 0) {
+                const uint32_t high = w.at == Wiring::Bc ? reg::B : w.at == Wiring::De ? reg::D : reg::H;
+                at = static_cast<uint16_t>(before[high] << 8 | before[high + 1]);
+            }
+            const auto run = [&](const Values& from) {
+                Arena& ar = a.ar;
+                State st = State::at_reset(ar, false);
+                for (Key r = 0; r < FIRST; r++) st.r[r] = ar.k(from[r]);
+                st.r[reg::SP] = ar.k(sp);
+                const Origin origin = a.origin(0);
+                for (uint16_t n = 0; n < 2; n++) st.set(ar, origin, mem_key(0, static_cast<uint16_t>(at + n)), ar.k(from[FIRST + n]));
+                Log log;
+                Env env = a.env(0, 0, loc(0, 0x200), log);
+                st.exec(env, i);
+                Values out{};
+                for (uint32_t x = 0; x < ALL; x++) {
+                    const Key k = x < FIRST ? x : mem_key(0, static_cast<uint16_t>(at + x - FIRST));
+                    const auto v = ar.number(st.get(ar, origin, false, a.leads, k));
+                    // The code that pops something forgets the cells.
+                    check(v || w.at == Wiring::Pop, std::format("op {:03X} leaves something unknown in {}", op, x));
+                    out[x] = static_cast<uint8_t>(v.value_or(from[x]));
+                }
+                return out;
+            };
+            const Values plain = run(before);
+            for (uint32_t y = 0; y < ALL; y++) {
+                Values changed = before;
+                changed[y] ^= is_flag(y) ? 1 : static_cast<uint8_t>(some() | 1);
+                // With another address it is about another byte.
+                if ((fixed >> y & 1) != 0) continue;
+                const Values other = run(changed);
+                for (uint32_t x = 0; x < ALL; x++) {
+                    if (plain[x] != other[x]) seen[x] |= 1u << y;
+                }
+            }
+            for (uint32_t x = 0; x < ALL; x++) {
+                if ((fixed >> x & 1) == 0) continue;
+                // These are only looked at where they stay the same or count.
+                seen[x] |= said[x] & fixed;
+                for (uint32_t y = 0; y < ALL; y++) seen[y] |= said[y] & 1u << x;
+            }
+        }
+        for (uint32_t x = 0; x < ALL; x++) {
+            check(seen[x] == said[x], std::format("op {:03X}: {} depends on {:X}, not on {:X}", op, x, seen[x], said[x]));
+        }
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -606,6 +723,7 @@ int main(int argc, char** argv) {
                       {"banks_are_told_apart_in_blocks", banks_are_told_apart_in_blocks},
                       {"runs_of_cells_are_stored_once", runs_of_cells_are_stored_once},
                       {"hash_map_behaves_like_a_map", hash_map_behaves_like_a_map},
-                      {"hash_map_order_is_fixed", hash_map_order_is_fixed}},
+                      {"hash_map_order_is_fixed", hash_map_order_is_fixed},
+                      {"instructions_use_what_their_wiring_says", instructions_use_what_their_wiring_says}},
                      argc, argv);
 }

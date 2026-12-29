@@ -3,6 +3,7 @@
 #pragma once
 
 #include "analysis.hpp"
+#include "liveness.hpp"
 
 #include <ostream>
 
@@ -130,6 +131,10 @@ private:
     /// Every instruction of the scopes that can run, by place. One that belongs to a routine
     /// walked inside its callers is there once for each copy.
     std::vector<std::tuple<Loc, ScopeId, uint32_t>> places;
+    /// Which results of routines have an effect. How many registers, flags and cells they are, first
+    /// all of them and then only those that do.
+    std::optional<Liveness> liveness;
+    std::array<size_t, 3> all_results{}, used_results{};
 
     static std::vector<Effects> replay(Analyzer& a, ScopeId s);
     static std::vector<E> definitions(Analyzer& a, E sym);
@@ -141,6 +146,7 @@ private:
     void find_waits(Analyzer& analyzer);
     void find_guessed_stores();
     void trust(Loc at, uint8_t handlers);
+    void find_unused_results(Analyzer& analyzer);
 
     const Kept& effects_of(ScopeId s, size_t n) const { return effects[*first_effect.get(s) + n]; }
     std::span<const Stored> writes(const Kept& k) const { return {stored.data() + k.first, k.writes}; }
@@ -168,6 +174,7 @@ private:
     std::string run_text(const Run& r, const PMap::Maybe& c, FuncId func, FuncId within) const;
     std::vector<Run> runs(const PMap& where, const std::vector<const PMap*>& sources) const;
     Written results(FuncId id) const;
+    PMap known_cells(FuncId id) const;
     std::vector<Run> cell_results(FuncId id) const;
     std::vector<Inputs> inputs_of(FuncId id) const;
     std::string lead_text(const Lead& lead, size_t max) const;

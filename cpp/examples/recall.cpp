@@ -16,10 +16,13 @@
 // and why. WITNESSES=file writes where computed jumps went, for `gblanes --witnesses`.
 // LISTING=folder also writes the files that `gblanes` writes, so that a large game
 // does not have to be analyzed twice.
+//
+// SCRAMBLE=n checks what the listing leaves out of the results of routines: see `Scrambler`.
 
 #define _CRT_SECURE_NO_WARNINGS
 
 #include "analysis.hpp"
+#include "liveness.hpp"
 #include "output.hpp"
 
 #include <algorithm>
@@ -62,6 +65,9 @@ struct Cpu {
     uint32_t dot = 0, div = 0xABCC;
     uint8_t keys = 0;
     uint32_t rng = 0x1234'5678;
+    /// Stores that can be seen from outside, if someone wants to know: everything but work RAM and
+    /// high RAM.
+    std::vector<std::pair<uint16_t, uint8_t>>* seen = nullptr;
 
     Cpu(const Rom& image, bool color) : rom(image), cgb(color) {
         // What the boot ROM leaves behind, as in `State::at_reset`.
@@ -149,6 +155,7 @@ struct Cpu {
     }
 
     void write(uint16_t a, uint8_t v) {
+        if (seen && (a < 0xC000 || a == 0xFFFF || (a >= 0xFE00 && a < 0xFF80))) seen->emplace_back(a, v);
         if (a < 0x8000) return write_mbc(a, v);
         if (a < 0xA000) return void(vram[vbank() * 0x2000 + a - 0x8000] = v);
         if (a < 0xC000) {
@@ -161,7 +168,10 @@ struct Cpu {
         if (a == 0xFF04) return void(div = 0);
         ram[a] = v;
         if (a == 0xFF46) {
-            for (int k = 0; k < 0xA0; k++) ram[0xFE00 + k] = read(u16(v << 8 | k));
+            for (int k = 0; k < 0xA0; k++) {
+                ram[0xFE00 + k] = read(u16(v << 8 | k));
+                if (seen) seen->emplace_back(u16(0xFE00 + k), ram[0xFE00 + k]);
+            }
         } else if (a == 0xFF02 && (v & 0x81) == 0x81) {
             // A transfer clocked by this side finishes at once, receiving $FF.
             ram[0xFF01] = 0xFF;
@@ -667,6 +677,236 @@ void compare_jumps(const std::map<Loc, Hit>& hits, Analyzer& a) {
     }
 }
 
+/// Check what the listing leaves out because it has no effect after a routine returns. The program is
+/// played twice with the same buttons. In one of them, garbage is written over all of that each time
+/// that a routine returns. Nothing may come of it: the same instructions have to run, and every store
+/// has to be the same that can be seen from outside.
+class Scrambler {
+public:
+    /// With `used`, a single result that does have an effect is overwritten instead. Then the two
+    /// should become different, or this check would not notice anything.
+    struct Used {
+        FuncId f;
+        Key what;
+    };
+
+    Scrambler(const Analyzer& analyzer, const Liveness& live) : a(analyzer) {
+        for (FuncId f = 0; f < a.f.size(); f++) {
+            const Func& x = a.f[f];
+            if (x.retired || x.kind.tag == Kind::Main || version_of(x.entry) != 0) continue;
+            Routine r;
+            for (Key k = 0; k <= reg::FC; k++) {
+                if (!live.matters(f, k)) r.registers.push_back(k);
+                const Node n = x.summary ? a.ar.node(x.summary->r[k]) : Node{};
+                const bool result = x.summary && (n.op != Op::In || n.a != f || n.b != k);
+                if (!result) continue;
+                (live.matters(f, k) ? r.used : r.results).insert(k);
+            }
+            const auto cell = [&](uint8_t bank, unsigned at) {
+                const Key k = mem_key(bank, static_cast<uint16_t>(at));
+                const bool result = x.summary && (x.summary->mem.contains(k) || x.summary->mem.contains(a.leads.banks.any(k)));
+                if (live.matters(f, k)) return;
+                (result ? r.known_cells : r.other_cells).push_back({k, bank, static_cast<uint16_t>(at)});
+            };
+            const uint8_t banks = a.opt.cgb ? 7 : 1;
+            for (unsigned at = 0xC000; at < 0xD000; at++) cell(0, at);
+            for (uint8_t bank = 1; bank <= banks; bank++) {
+                for (unsigned at = 0xD000; at < 0xE000; at++) cell(a.opt.cgb ? bank : uint8_t{0}, at);
+            }
+            for (unsigned at = 0xFF80; at < 0xFFFF; at++) cell(0, at);
+            routines.emplace(x.entry, std::pair(f, std::move(r)));
+        }
+        // A jump to the start of the routine that it is in is a loop and enters nothing.
+        for (const Site& x : a.sites) {
+            for (const FuncId g : x.callees) ways_in.emplace(plain(x.loc), a.f[g].entry);
+        }
+        for (const ScopeId s : a.live_scopes()) {
+            const Scope& x = a.sc[s];
+            const FuncId own = x.ctx != 0 ? a.frames[x.ctx].func : x.func;
+            const auto note = [&](Loc from, Loc to) {
+                const auto known = routines.find(to);
+                if (known != routines.end() && known->second.first != own) ways_in.emplace(plain(from), to);
+            };
+            for (size_t n = 1; n < x.instrs.size(); n++) note(x.instrs[n - 1].loc, x.instrs[n].loc);
+            for (const Edge& e : x.succ) {
+                if (!x.instrs.empty()) note(x.instrs.back().loc, a.sc[e.to].loc);
+            }
+        }
+    }
+
+    /// Play for that many instructions. Returns whether everything was the same.
+    bool play(const Rom& rom, bool cgb, uint64_t steps, uint32_t seed, std::optional<Used> only = std::nullopt) {
+        Cpu plain(rom, cgb), mixed(rom, cgb);
+        plain.rng = mixed.rng = seed;
+        std::vector<std::pair<uint16_t, uint8_t>> here, there;
+        plain.seen = &here;
+        mixed.seen = &there;
+        entered.clear();
+        last.clear();
+        for (uint64_t n = 0; n < steps; n++) {
+            here.clear();
+            there.clear();
+            const uint16_t before = plain.sp;
+            plain.interrupt();
+            mixed.interrupt();
+            if (plain.sp != before) enter(plain, std::nullopt);
+            const auto same = [&] {
+                return plain.pc == mixed.pc && plain.sp == mixed.sp && plain.ime == mixed.ime && plain.halted == mixed.halted &&
+                       plain.bank() == mixed.bank() && here == there;
+            };
+            Loc at = loc(plain.bank(), plain.pc);
+            if (same() && plain.halted) {
+                plain.tick(1);
+                mixed.tick(1);
+                continue;
+            }
+            if (same()) {
+                const Instr i = plain.fetch(), j = mixed.fetch();
+                const uint16_t sp = plain.sp;
+                if (!plain.step(i)) return true;
+                played++;
+                mixed.step(j);
+                const Flow flow = i.flow();
+                const bool returned = (flow.kind == Flow::Ret || flow.kind == Flow::RetIf || flow.kind == Flow::Reti) && plain.sp != sp;
+                if (same()) {
+                    if (returned) leave(mixed, sp, only);
+                    if (!i.cb && (i.op == 0x31 || i.op == 0xF9)) entered.clear();
+                    enter(plain, at);
+                    continue;
+                }
+            }
+            wrong = std::format("after {} instructions, at {}", n, show_loc(at));
+            return false;
+        }
+        return true;
+    }
+
+    /// Instructions, returns of routines that are known, and how often one of the results was overwritten.
+    size_t played = 0, returns = 0, scrambled = 0;
+    std::set<std::pair<FuncId, Key>> results;
+    std::string wrong;
+    /// The routines that have returned last, and where their return address was.
+    std::deque<std::pair<FuncId, uint16_t>> last;
+    /// Results with an effect of routines that have returned.
+    std::set<std::pair<FuncId, Key>> could_use;
+
+private:
+    struct Routine {
+        struct Cell {
+            Key key;
+            uint8_t bank;
+            uint16_t at;
+        };
+        /// What has no effect. The first cells are those that the listing would name.
+        std::vector<Key> registers;
+        std::vector<Cell> known_cells, other_cells;
+        /// The registers that it would name, and those that it does name.
+        std::set<Key> results, used;
+    };
+    const Analyzer& a;
+    std::map<Loc, std::pair<FuncId, Routine>> routines;
+    /// Instructions that lead to the start of a routine.
+    std::set<std::pair<Loc, Loc>> ways_in;
+    /// Routines that are running, with the stack pointer they started with.
+    std::vector<std::pair<const std::pair<FuncId, Routine>*, uint16_t>> entered;
+    uint32_t rng = 0x9E37'79B9;
+
+    uint8_t garbage() {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        return u8(1 + rng % 255);
+    }
+
+    /// Control has come from the instruction at `from`, or an interrupt has arrived.
+    void enter(const Cpu& cpu, std::optional<Loc> from) {
+        const auto x = routines.find(loc(cpu.bank(), cpu.pc));
+        if (x == routines.end() || (from && !ways_in.contains({*from, x->first}))) return;
+        const std::pair now(&x->second, cpu.sp);
+        if (std::find(entered.begin(), entered.end(), now) == entered.end()) entered.push_back(now);
+        if (entered.size() > 1000) entered.erase(entered.begin());
+    }
+
+    void overwrite(Cpu& cpu, Key k) {
+        const uint8_t by = garbage();
+        switch (k) {
+            case reg::A: cpu.r[Cpu::A] ^= by; break;
+            case reg::FZ: cpu.z = !cpu.z; break;
+            case reg::FN: cpu.n = !cpu.n; break;
+            case reg::FH: cpu.h = !cpu.h; break;
+            case reg::FC: cpu.c = !cpu.c; break;
+            default: cpu.r[k - reg::B] ^= by; break;
+        }
+    }
+
+    void note(FuncId f, Key k) {
+        results.emplace(f, k);
+        scrambled++;
+    }
+
+    /// A `ret` has taken its address from `sp`.
+    void leave(Cpu& cpu, uint16_t sp, const std::optional<Used>& only) {
+        std::erase_if(entered, [&](const auto& x) {
+            if (x.second > sp) return false;
+            if (x.second < sp) return true;
+            const auto& [f, r] = *x.first;
+            returns++;
+            for (const Key k : r.used) could_use.emplace(f, k);
+            if (only) {
+                if (only->f == f) overwrite(cpu, only->what);
+                return true;
+            }
+            for (const Key k : r.registers) {
+                overwrite(cpu, k);
+                if (r.results.contains(k)) note(f, k);
+            }
+            for (const auto* cells : {&r.known_cells, &r.other_cells}) {
+                // Not all of them each time, or it would take forever.
+                constexpr size_t MANY = 64;
+                const size_t first = cells->empty() ? 0 : (garbage() << 8 | garbage()) % cells->size();
+                for (size_t n = 0; n < std::min(MANY, cells->size()); n++) {
+                    const auto [k, bank, at] = (*cells)[(first + n) % cells->size()];
+                    if (at >= 0xFF80) cpu.ram[at] ^= garbage();
+                    else cpu.wram[at < 0xD000 ? at - 0xC000u : std::max<unsigned>(bank, 1) * 0x1000u + at - 0xD000u] ^= garbage();
+                    if (cells == &r.known_cells) note(f, k);
+                }
+            }
+            last.emplace_back(f, sp);
+            if (last.size() > 6) last.pop_front();
+            return true;
+        });
+    }
+};
+
+/// Play several times, each with other buttons.
+void scramble(const Rom& rom, bool cgb, Analyzer& a, uint64_t steps, uint32_t times) {
+    const Liveness live(a);
+    Scrambler check(a, live);
+    constexpr uint32_t SEEDS[] = {0x1234'5678, 0x0BAD'CAFE, 0x7E57'AB1E, 0x5EED'0001, 0xC0FF'EE11};
+    size_t same = 0;
+    for (uint32_t n = 0; n < times; n++) {
+        if (check.play(rom, cgb, steps, SEEDS[n % 5] + n / 5)) {
+            same++;
+            continue;
+        }
+        std::puts(std::format("  scrambled: DIFFERENT {}", check.wrong).c_str());
+        for (const auto& [f, sp] : check.last) std::puts(std::format("    after {}, called at ${:04X}", a.routine_name(f), sp).c_str());
+    }
+    std::puts(std::format("  scrambled: {} of {} plays the same; {} instructions, {} returns, {} results without effect were overwritten {} times",
+                          same, times, check.played, check.returns, check.results.size(), check.scrambled).c_str());
+    // The other way around, for some results that do have an effect.
+    const std::vector<std::pair<FuncId, Key>> used(check.could_use.begin(), check.could_use.end());
+    constexpr size_t SOME = 200;
+    size_t tried = 0, noticed = 0;
+    for (size_t n = 0; n < std::min(SOME, used.size()); n++) {
+        const auto [f, k] = used[n * used.size() / std::min(SOME, used.size())];
+        tried++;
+        const bool found = !check.play(rom, cgb, std::min<uint64_t>(steps, 1'000'000), SEEDS[0], Scrambler::Used{f, k});
+        noticed += found ? 1 : 0;
+    }
+    std::puts(std::format("  scrambled: {} of {} other results changed something when they were overwritten", noticed, tried).c_str());
+}
+
 /// Write what `gblanes` writes, under the same names.
 void write_listing(const std::filesystem::path& folder, const std::filesystem::path& rom, Analyzer& a) {
     const Report report(a);
@@ -736,6 +976,7 @@ void run(const std::vector<const char*>& args) {
     Analyzer a(rom, options);
     a.run_passes();
     if (const char* folder = std::getenv("LISTING")) write_listing(folder, args[0], a);
+    if (const char* times = std::getenv("SCRAMBLE")) return scramble(rom, cgb, a, steps, static_cast<uint32_t>(std::strtoul(times, nullptr, 10)));
     // Instructions found, and whether only on paths thought impossible.
     std::map<Loc, bool> known;
     for (const ScopeId s : a.live_scopes()) {

@@ -41,6 +41,7 @@ add_library(gblanes_core STATIC
   src/globals.cpp
   src/sat.cpp
   src/expr.cpp
+  src/liveness.cpp
   src/output.cpp
   src/pmap.cpp
   src/rom.cpp
