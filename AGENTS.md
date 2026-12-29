@@ -532,7 +532,7 @@ Do not reopen these. The owner has decided them.
 
 ## Tried and measured
 
-On 26 and 27 December 2026, with 14 small and 13 larger games. None of these is in the program. Do not
+From 26 to 28 December 2026, with up to 14 small and 13 larger games. None of these is in the program. Do not
 try them again without a new idea. Add what you measure yourself.
 
 | Idea | Result |
@@ -543,6 +543,10 @@ try them again without a new idea. Add what you measure yourself.
 | Take out targets that only an earlier search found, if the last one was complete but did not take the value for a target | 70 targets fewer in 8 games, none of them was taken in play; but it can lose real code (`lookups`) |
 | Give such jumps a last search with all 1500 steps, not 300 | helps a quarter of them at most. `World Cup Striker` was not finished after 30 minutes instead of 4 |
 | Keep 256 MB per table in memory instead of 8 | same results, same time: the system needs about 3% of the time, also in games that run for an hour |
+| Walk the routine around a table jump for each caller, too | `Mazekko Monster` gets back its last missed instruction and `NHL Hockey '95` 4,574 certain ones, but `Monster Max` gets 37 wrong addresses and takes twice as long |
+| Let `scan` follow a counter in a register | `Nikkan Berutomo Club` gets 9,130 certain instructions instead of 2,978, but misses 120 and has 2 wrong registers. `Dr. Franken II` loses 2,303 certain ones |
+| Take it for granted that a pointer does not read what its own routine has pushed (`Liveness`) | 1,124 instead of 939 of 1,179 registers left out in `Tetris`. Routines do read their own stack, so nothing speaks for it |
+| Follow loops that count the low byte of an address on every page | `Sa-Ga 2` loses 5,027 certain instructions: indexes without a limit look like something that is known |
 
 ## When to stop
 

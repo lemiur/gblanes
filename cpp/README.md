@@ -906,9 +906,9 @@ going: they lead to more false code, with more jumps in it. These rules prevent 
   (`Analyzer::Meanings`), at most three times for each scope.
 
 This is no proof that every game comes to an end. On 28 December 2026, 119 games were tried with
-nine others next to each: 108 were done within 40 minutes, 27 of them within one, and 11 were cut
-off then. Four of these had been run without a limit the same night, and all four came to an end.
-`Swamp Thing` took longest: 214 passes in 111 minutes. For the other seven it is not known.
+nine others next to each: 107 were done within 40 minutes, 25 of them within one, and 12 were cut
+off then. Five of these were run without a limit, four of them a day earlier, and all five came to an
+end. `Swamp Thing` took longest: 214 passes in 111 minutes. For the other seven it is not known.
 
 ## Names of cells
 
