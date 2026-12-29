@@ -50,31 +50,32 @@ footer{border-top:1px solid var(--line);color:var(--mute);font-size:15px;padding
 <h1>gblanes reads Game Boy games without running them</h1>
 <p>It takes the machine code of a game and works out, for each instruction, what the registers and the memory can contain and where each jump can go. The result is a commented listing. This page explains how the tool came about, what each step brought, and what does not work yet.</p>
 <p class="go"><a href="https://github.com/lemiur/gblanes">Source code</a><a href="#timeline">Timeline</a></p>
-<pre>    ldh a, [$FF90]     ; A = [$FF90]_in
+<pre>    ldh a, [g_FF90]    ; A = [g_FF90]_in
     rst $28
     …
-    add a, a           ; A = [$FF90]_in * 2
+    add a, a           ; A = [g_FF90]_in * 2
     pop hl             ; HL = $015E
     …
-    jp hl              ; to word[lo([$FF90]_in * 2) + $015E], <b>= 00:0166 00:016B 00:0170</b></pre>
-<p>Part of a real listing, slightly shortened. The number of the current screen is in <code>$FF90</code>, and the program jumps through a table of four addresses. gblanes lists three targets, because nothing in this program ever selects the fourth. The program is <a href="https://github.com/lemiur/gblanes/blob/main/tests/roms/states.asm">one of the tests</a>.</p>
+    jp hl              ; to word[lo([g_FF90]_in * 2) + $015E], <b>= 00:0166 00:016B 00:0170</b></pre>
+<p>Part of a real listing, slightly shortened. The number of the current screen is in the memory cell <code>$FF90</code>, which gblanes names <code>g_FF90</code>, and the program jumps through a table of four addresses. gblanes lists three targets, because nothing in this program ever selects the fourth. The program is <a href="https://github.com/lemiur/gblanes/blob/main/tests/roms/states.asm">one of the tests</a>.</p>
 </section></div>
 
 <div class="tint"><section class="in">
 <h2>Where it stands</h2>
 <p>Games are played with random buttons in an emulator, and every instruction that runs is looked up in the listing. This is how much of that code the listing contains:</p>
 <div class="bars">
-<div><span>25 December, 3 pm</span><i style="--v:84.8%" data-v="84.8%"></i></div>
-<div><span>25 December, 4 pm</span><i style="--v:84.8%" data-v="84.8%"></i></div>
-<div><span>26 December, noon</span><i style="--v:89.1%" data-v="89.1%"></i></div>
-<div><span>28 December</span><i style="--v:94.5%" data-v="94.5%"></i></div>
+<div><span>25 December, 3 pm</span><i style="--v:85.0%" data-v="85.0%"></i></div>
+<div><span>25 December, 4 pm</span><i style="--v:85.0%" data-v="85.0%"></i></div>
+<div><span>26 December, noon</span><i style="--v:89.4%" data-v="89.4%"></i></div>
+<div><span>28 December, 6 am</span><i style="--v:94.5%" data-v="94.5%"></i></div>
+<div><span>28 December, midnight</span><i style="--v:96.9%" data-v="96.9%"></i></div>
 </div>
-<p>All four versions were given the same 120 ROMs, a random sample from a set of 1,606. The numbers are for the 102 that each of them finished within the time limit of the test, which was 40 minutes at most. Between the first two, five errors were corrected. That made claims more reliable, but found hardly any additional code.</p>
+<p>All five versions were given the same 120 ROMs, a random sample from a set of 1,606. The numbers are for the 101 that each of them finished within the time limit of the test, which was 40 minutes at most. Between the first two, five errors were corrected. That made claims more reliable, but found hardly any additional code.</p>
 <div class="nums">
-<div><b>76 of 102</b>sample ROMs with every executed instruction found, up from 59</div>
-<div><b>4 of 102</b>with less than half of it found, down from 8</div>
-<div><b>226</b>wrong register values in these ROMs, down from 1,664. Each is one register at one instruction that held something else than the listing says</div>
-<div><b>190</b>tests, which pass with two compilers</div>
+<div><b>77 of 101</b>sample ROMs with every executed instruction found, up from 59</div>
+<div><b>2 of 101</b>with less than half of it found, down from 8</div>
+<div><b>151</b>wrong register values in these ROMs, down from 1,585. Each is one register at one instruction that held something else than the listing says</div>
+<div><b>226</b>tests, which pass with two compilers</div>
 </div>
 </section></div>
 
@@ -148,13 +149,29 @@ footer{border-top:1px solid var(--line);color:var(--mute);font-size:15px;padding
 <div class="got"><p>All but one of these errors are fixed, each with a test. Still open: an address made of the halves of two others can be called proven. Where something cannot be known, the listing now says so more often.</p></div>
 </div></li>
 
-<li class="now"><div class="when"><b>27–28 December</b>night</div><div class="what">
+<li><div class="when"><b>27–28 December</b>night</div><div class="what">
 <h3>Returns, stacks and code in RAM</h3>
 <p>Many games use <code>ret</code> for more than coming back: to switch between tasks, to call a routine in another bank, or as a jump. If several paths share such a <code>ret</code>, gblanes now goes back to where they met and follows each of them. Code that a program copies to RAM and changes there is followed in up to 16 versions, and it is only called certain where nothing else can be stored.</p>
 <div class="got"><p>Executed instructions that are missing from the listing:</p>
 <dl class="ch"><dt><i>Monster Max</i></dt><dd>6,691</dd><span>→</span><dd class="a">259</dd><dt><i>DuckTales</i></dt><dd>2,337</dd><span>→</span><dd class="a">0</dd><dt><i>Tintin: Prisoners of the Sun</i></dt><dd>827</dd><span>→</span><dd class="a">237</dd><dt>All 102 sample ROMs</dt><dd>23,272</dd><span>→</span><dd class="a">11,743</dd></dl>
 <p style="margin-top:10px">Since noon on 26 December, wrong register values in these 102 ROMs went down from 911 to 226, and wrong addresses from 167 to 41.</p>
 <p style="margin-top:10px">The price is time. Half of the sample was done within 200 seconds, but 11 ROMs were not after 40 minutes. Four of these were run without a limit, and took between 49 and 111 minutes.</p></div>
+</div></li>
+
+<li><div class="when"><b>28 December</b>daytime</div><div class="what">
+<h3>Data behind a call, and interrupts that never come</h3>
+<p>Some routines read data that stands right behind the call, such as a text. gblanes took such data for code, found that it made no sense, and threw out the right jump target with it. Now it looks at what the routine does with its return address first. It also works out which interrupts a program can switch on at all, and no longer counts the others.</p>
+<div class="got"><p>Executed instructions that are missing from the listing:</p>
+<dl class="ch"><dt><i>Garfield Labyrinth</i></dt><dd>2,336</dd><span>→</span><dd class="a">0</dd><dt><i>Mickey Mouse IV</i></dt><dd>2,400</dd><span>→</span><dd class="a">0</dd><dt><i>Tintin: Prisoners of the Sun</i></dt><dd>237</dd><span>→</span><dd class="a">61</dd><dt>All 101 sample ROMs</dt><dd>11,588</dd><span>→</span><dd class="a">6,642</dd></dl>
+<p style="margin-top:10px">Since the morning, wrong register values in these 101 ROMs went down from 226 to 151, and wrong addresses from 38 to 19.</p>
+<p style="margin-top:10px">Not everything improved. Two ROMs miss more than before, 1 and 35 instructions. Two others were not done after 40 minutes any more, and one of them took 89 minutes without a limit. If code behind a call may be missing, lists of jump targets are no longer called complete, so there are fewer such lists.</p></div>
+</div></li>
+
+<li class="now"><div class="when"><b>28 December</b>evening</div><div class="what">
+<h3>Names for memory cells, and results that nothing uses</h3>
+<p>If an instruction always stores to the same address, that cell now has a name at the top of the listing, and the name stands wherever the program uses the cell. Hardware registers have their usual names.</p>
+<p>The listing also says what each routine leaves behind in registers and memory. A last step now goes backwards through the whole program and leaves out what has no effect, for example because it is overwritten before anything reads it. To check this, a game is played twice, once with garbage in everything that was left out. Both have to run in the same way.</p>
+<div class="got"><p>In <i>Tetris</i>, 167 memory cells and 37 hardware registers have names, and 939 of 1,179 register results are left out. In most other games it is far fewer: where code is unknown, it might read anything.</p></div>
 </div></li>
 </ol>
 </section>
