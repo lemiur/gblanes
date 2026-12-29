@@ -86,7 +86,8 @@ then this one has gone its own way. The Rust version
   address (`gaps`). It does not see that a cell can be different when a call returns a second
   time (`between`);
 - says that code never runs if all ways there contradict themselves, even if they start in
-  code that is only a guess (`guessedway`);
+  code that is only a guess (`guessedway`), and that a call never returns if it does not know
+  where the `ret` of the routine goes (`openreturn`);
 - does not follow a return behind the data after a call if other code runs before the `ret`,
   or to an address that the routine has written over its own return address, and says that the
   program never takes this (`databehind`, `farcall`, `saved`). It takes a single byte for a
@@ -410,7 +411,8 @@ about what its callers find afterwards. `find_open_ends` looks for these routine
 changes any more, and `doubt_results` makes `Vol` symbols of what a call of one leaves (`lostway`).
 A `ret` that seems to take a saved register from the stack counts as well, and so do a list of
 targets that is not complete, unknown code in RAM, and a call from which no way back was found
-although there may be one (`lostends`). A table is no such list if nothing but the index has no limit,
+although there may be one (`lostends`). So the listing only says that a routine never returns if
+all ways through it end somewhere else for certain (`openreturn`). A table is no such list if nothing but the index has no limit,
 and every slot that it can get to holds code, up to the end of the table (`Jump::is_whole`,
 `openindex`): it is taken as a whole, as its `Likely` targets are taken for code.
 The search for targets still tries what was found, but no list that rests on it is `complete`

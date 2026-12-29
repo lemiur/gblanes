@@ -665,6 +665,14 @@ std::optional<std::string> Report::end_text(ScopeId s) const {
                        std::string(out->code ? "it is not certain what is in RAM at " : "not all targets are known at ") +
                        show_loc(out->at);
             }
+            // Or it ends where nobody knows how it goes on: see `Analyzer::open_end`.
+            for (const SiteId x : a.sc[s].sites) {
+                for (const FuncId g : a.sites[x].callees) {
+                    const auto open = a.open_ends.find(g);
+                    if (open == a.open_ends.end()) continue;
+                    return "no way back from the routine called here was found, but one may be missing: see " + show_loc(open->second);
+                }
+            }
             return "the routine called here never returns";
         case End::Illegal:
             if (const auto& code = a.sc[s].instrs; !code.empty() && a.in_filler(code.back().loc)) {
