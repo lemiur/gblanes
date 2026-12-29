@@ -316,6 +316,7 @@ bool Analyzer::out_of_time() {
 
 /// Walk until nothing changes, or time runs out.
 void Analyzer::settle() {
+    rounds++;
     while (!out_of_time()) {
         if (f.size() > ranked + ranked / 16 + 4) rank_routines();
         if (queue.empty()) break;
@@ -576,6 +577,42 @@ std::pair<State, Conds> Analyzer::merge(ScopeId s, const std::vector<Incoming>& 
     return {std::move(st), std::move(conds)};
 }
 
+/// Whether merging `edges` again gives what is there already: since the last time, only registers and
+/// cells have changed that are symbols of scope `s` anyway. Where hundreds of calls return to the same
+/// place, that is so nearly always, and merging all of them takes long.
+bool Analyzer::merged_before(ScopeId s, const std::vector<Incoming>& edges, bool dead) {
+    Scope& x = sc[s];
+    // What else a merge depends on only changes between two rounds.
+    if (!x.merged || !x.entry || x.merged->round != rounds || x.merged->dead != dead) return false;
+    auto& ways = x.merged->ways;
+    // The conditions are in the order of the first one.
+    if (ways.size() != edges.size() || ways[0].from != edges[0].from) return false;
+    const auto same = [&](const State& a, const State& b) {
+        for (Key r = 0; r < NREG; r++) {
+            if (a.r[r] != b.r[r] && (x.phi_regs >> r & 1) == 0) return false;
+        }
+        if (!(a.blurred == b.blurred)) return false;
+        bool all = true;
+        a.mem.diff(b.mem, [&](Key k, int size, auto, auto) {
+            if (all) x.phi_cells.within(k, size, [&](Key, int, PMap::Maybe symbol) { all = all && symbol; });
+        });
+        return all;
+    };
+    // A parent that was walked again has moved to the end.
+    std::vector<bool> used(ways.size());
+    size_t at = 0;
+    for (const Incoming& e : edges) {
+        size_t tries = 0;
+        while (tries < ways.size() && (used[at] || ways[at].from != e.from)) {
+            at = (at + 1) % ways.size();
+            tries++;
+        }
+        if (tries == ways.size() || ways[at].conds != *e.conds || !same(ways[at].state, *e.state)) return false;
+        used[at] = true;
+    }
+    return true;
+}
+
 /// Recompute a scope's entry state. Returns whether it changed.
 bool Analyzer::merge_parents(ScopeId s) {
     static const Conds NO_CONDS;
@@ -595,8 +632,16 @@ bool Analyzer::merge_parents(ScopeId s) {
         return had;
     }
     if (sc[s].loop) try_fixed_loop(s, edges);
+    if (merged_before(s, edges, all_dead)) return false;
     auto [st, conds] = merge(s, edges, true);
     Scope& x = sc[s];
+    // Merging a few takes no longer than keeping them would.
+    constexpr size_t MANY = 8;
+    x.merged.reset();
+    if (edges.size() >= MANY) {
+        x.merged = std::make_unique<Merged>(Merged{{}, all_dead, rounds});
+        for (const Incoming& e : edges) x.merged->ways.push_back({e.from, *e.state, *e.conds});
+    }
     // Something keeps changing around a loop without the parents ever
     // disagreeing at the same time. A symbol for it settles the matter.
     if (x.walks > RESTLESS && x.entry) {
@@ -2939,6 +2984,7 @@ void Analyzer::reset(FuncId id) {
         unwalk(s);
         sc[s].phi_regs = 0;
         sc[s].phi_cells = {};
+        sc[s].merged.reset();
         sc[s].parents.clear();
         sc[s].entry.reset();
     }

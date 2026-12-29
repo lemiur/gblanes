@@ -246,6 +246,19 @@ struct Loop {
     std::optional<Fixed> fixed;
 };
 
+/// What many paths brought to a scope when they were last merged.
+struct Merged {
+    struct Way {
+        ScopeId from;
+        State state;
+        Conds conds;
+    };
+    std::vector<Way> ways;
+    bool dead;
+    /// Which `settle` this was.
+    uint64_t round;
+};
+
 struct Scope {
     FuncId func;
     Ctx ctx;
@@ -258,6 +271,7 @@ struct Scope {
     /// and the memory cells with their symbols, ready to overlay.
     uint32_t phi_regs = 0;
     PMap phi_cells;
+    std::unique_ptr<Merged> merged;
     std::vector<ScopeId> parents;
     std::vector<Edge> succ;
     std::vector<Instr> instrs;
@@ -886,6 +900,8 @@ public:
     FxMap<Loc, Loc> start_end;
     std::optional<uint8_t> wram_bank = uint8_t{1};
     uint64_t walks = 0;
+    /// How often `settle` was called.
+    uint64_t rounds = 0;
     /// Why the analysis ended before everything was settled, if it did.
     std::optional<std::string> stopped;
     size_t passes = 0;
@@ -1193,6 +1209,7 @@ private:
     std::optional<E> merge_register(ScopeId s, const std::vector<Incoming>& states, Key r);
     std::pair<State, Conds> merge(ScopeId s, const std::vector<Incoming>& states, bool remember);
     bool merge_parents(ScopeId s);
+    bool merged_before(ScopeId s, const std::vector<Incoming>& edges, bool dead);
 
     // Walking
     bool can_hold_code(unsigned a) const;

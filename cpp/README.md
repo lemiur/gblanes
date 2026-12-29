@@ -748,6 +748,9 @@ going: they lead to more false code, with more jumps in it. These rules prevent 
 - A jump inside a shared routine exists once per caller. A new copy starts with the
   targets that another copy has for the same table (`copy_targets`), and is then
   checked itself.
+- Where hundreds of far calls return to the same place, merging their states took most of the time,
+  and nearly always gave what was there already. So the states are kept, and it is only done again
+  if they differ in something that is no symbol there yet (`merged_before`). The listings are the same.
 - A jump that takes long to evaluate and keeps giving the same answer waits for a few
   passes. Before the analysis ends, all of them are evaluated again.
 - Where a pointer leads can shrink from one pass to the next, because later passes
