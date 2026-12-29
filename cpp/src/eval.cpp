@@ -99,8 +99,9 @@ Stores Analyzer::stores() {
     return out;
 }
 
-/// Which interrupt handlers run each scope, themselves or in what they call.
-FxMap<ScopeId, uint8_t> Analyzer::run_by_handlers() const {
+/// Which interrupt handlers run each scope, themselves or in what they call. Without `guess`, only
+/// what they reach without one.
+FxMap<ScopeId, uint8_t> Analyzer::run_by_handlers(bool guess) const {
     FxMap<ScopeId, uint8_t> out;
     for (const Func& x : f) {
         if (x.kind.tag != Kind::Interrupt) continue;
@@ -113,11 +114,16 @@ FxMap<ScopeId, uint8_t> Analyzer::run_by_handlers() const {
             uint8_t& who = out[s];
             if ((who & bit) != 0) continue;
             who |= bit;
+            const auto counts = [&](Loc from, ScopeId to) {
+                return guess || ((sc[s].unsure || !sc[to].unsure) && proof_of(s, from, sc[to].loc) != Proof::Guess);
+            };
             for (const Edge& e : sc[s].succ) {
-                if (!e.dead) todo.push_back(e.to);
+                if (!e.dead && counts(e.from, e.to)) todo.push_back(e.to);
             }
             for (const SiteId site : sc[s].sites) {
-                for (const FuncId g : sites[site].callees) todo.push_back(f[g].first());
+                for (const FuncId g : sites[site].callees) {
+                    if (counts(sites[site].loc, f[g].first())) todo.push_back(f[g].first());
+                }
             }
         }
     }
@@ -174,7 +180,7 @@ Words Analyzer::words() {
             out.together[k].emplace_back(lo, hi);
         }
     }
-    const auto by_handlers = run_by_handlers();
+    const auto by_handlers = run_by_handlers(), surely = run_by_handlers(false);
     for (const auto& [s, who] : by_handlers) {
         out.run_by[sc[s].func] |= who;
         for (size_t n = 0; n < out.read.size(); n++) {
@@ -233,7 +239,7 @@ Words Analyzer::words() {
                 });
                 const bool alone = !with && (next == end || next > i + 2);
                 const E theirs = with ? ar.eval(writes[*with].second) : 0;
-                Words::Stored now{std::nullopt, std::nullopt, 0};
+                Words::Stored now{std::nullopt, std::nullopt, 0, 0};
                 (low ? now.low : now.high) = mine;
                 if (with) (low ? now.high : now.low) = theirs;
                 // If the next store follows at once, only a handler can see what there is until then.
@@ -258,6 +264,7 @@ Words Analyzer::words() {
                 if (handler) {
                     auto& list = out.by_handlers[at];
                     now.who = *handler;
+                    if (const uint8_t* sure = surely.get(s)) now.surely = *sure;
                     if (!contains(list, now)) list.push_back(now);
                 }
             }
@@ -499,7 +506,7 @@ uint64_t Words::version(Key k) const {
     add(by_handlers.get(k), [&](const Stored& x) {
         fx.add(x.low.value_or(UINT32_MAX));
         fx.add(x.high.value_or(UINT32_MAX));
-        fx.add(x.who);
+        fx.add(x.who | x.surely << 8);
     });
     add(whole.get(k), [&](const auto& x) { hash_into(fx, x); });
     add(torn.get(k), [&](const auto& x) { hash_into(fx, x); });
@@ -749,6 +756,7 @@ std::optional<std::vector<std::pair<E, E>>> Analyzer::both_halves(E sym, E other
     // Another task can have run since, and may have stored anything, as in `also_stored`.
     const bool tasks = shared && in_a_task(low.b);
     const bool interrupts = shared && (!ar.only_pointers(low.c) || !ar.only_pointers(high.c));
+    std::vector<Words::Stored> by_guess;
     if (shared) {
         // What this routine knows, unless an interrupt got there first.
         add(low.a, high.a);
@@ -782,7 +790,8 @@ std::optional<std::vector<std::pair<E, E>>> Analyzer::both_halves(E sym, E other
             saw_ways = true;
             if (!follow_ways) continue;
             for (const auto& w : of(neighbors.by_handlers, low.b)) {
-                if ((w.who >> x.kind.n & 1) != 0) left(w.low, w.high);
+                if ((w.surely >> x.kind.n & 1) != 0) left(w.low, w.high);
+                else if ((w.who >> x.kind.n & 1) != 0) by_guess.push_back(w);
             }
         }
         if (tasks) {
@@ -869,6 +878,9 @@ std::optional<std::vector<std::pair<E, E>>> Analyzer::both_halves(E sym, E other
     if (!shared) {
         if (can_be_mixed(neighbors, low, high)) half_changed |= BY_INTERRUPT;
         return out;
+    }
+    for (const auto& w : by_guess) {
+        if (!w.low || !w.high || is_new(framed(*w.low), framed(*w.high))) half_changed |= BY_GUESS;
     }
     if ((!interrupts && !tasks) || (half_changed & BY_INTERRUPT) != 0) return out;
     // The halves of a word that an interrupt or task came between, unless that is among these anyway.
@@ -2986,6 +2998,7 @@ Found Analyzer::find_targets(JumpId id, const Solved& s, std::optional<uint16_t>
     }
     if ((half_changed_by & BY_MANY_WAYS) != 0) note("what a handler stores there on different ways is too much to try, and was left out");
     if ((half_changed_by & BY_POINTER) != 0) note("a store through a pointer can change only one half of this address, and what that makes was left out");
+    if ((half_changed_by & BY_GUESS) != 0) note("a handler that runs code which is only a guess can store something else there, and that was left out");
     if ((half_changed_by & BEFORE_CALL) != 0) note("a handler can have stored something else before a call with interrupts off, and that was left out");
     if ((half_changed_by & AFTER_CALL) != 0) note("it depends on a call that can also return in a way that was not found");
     if (other_banks) note("several banks are possible, and those that nothing else speaks for were left out");

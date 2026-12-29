@@ -624,10 +624,11 @@ struct Words {
     /// the next cell before anything else runs: they change both.
     std::array<FxMap<Key, std::vector<E>>, 2> either;
     /// The same for what interrupt handlers store, with the handlers that do so, one bit for
-    /// each. Without one half it stays as it was.
+    /// each, and those of them that get there without a guess. Without one half it stays as it was.
     struct Stored {
         std::optional<E> low, high;
         uint8_t who;
+        uint8_t surely;
         bool operator==(const Stored&) const = default;
     };
     FxMap<Key, std::vector<Stored>> by_handlers;
@@ -670,6 +671,8 @@ enum HalfBy : uint8_t {
     BEFORE_CALL = 8,
     /// A register or cell: see `Analyzer::find_open_ends`.
     AFTER_CALL = 16,
+    /// Both halves, in code that the handler only reaches through a guess.
+    BY_GUESS = 32,
 };
 
 class Analyzer {
@@ -1420,7 +1423,7 @@ private:
     Stores stores();
     std::optional<E> other_half(const Alternative& from, E sym) const;
     std::optional<std::vector<std::pair<E, E>>> both_halves(E sym, E other, const Stores& stores, uint32_t then);
-    FxMap<ScopeId, uint8_t> run_by_handlers() const;
+    FxMap<ScopeId, uint8_t> run_by_handlers(bool guess = true) const;
     /// The second half of a word, or one that is stored over, where interrupts can arrive.
     struct Half {
         /// The word when it is stored, without a half that is from before.

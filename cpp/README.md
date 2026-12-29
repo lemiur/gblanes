@@ -488,7 +488,10 @@ depends on a word that can be mixed gets a note (`Solved::half_changed`, in the 
 What a handler leaves in both cells is one word (`both_halves`). If there are several ways
 through the handler, the words that are stored on these ways count (`otherway`), but only in a
 second search that has to get to the end (`solve_target`). In large games it does not, and it
-found less than the first one, for example in Kid Dracula. A routine
+found less than the first one, for example in Kid Dracula. Ways that lead through a guess do not
+count (`run_by_handlers`, `behindguess`): a handler that calls the start of an unknown bank seems to
+run the main program if that is in one of the banks, and then every address that is stored anywhere
+came to each far call. The jump gets a note instead. A routine
 that is called after `di` can also find what a handler left before. `handed_over` does not
 count that, and a jump only gets a note (`handler_came_before`, `afterdi`, `passedon`): in
 `harvestmoon`
