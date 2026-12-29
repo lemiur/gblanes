@@ -72,6 +72,7 @@ then this one has gone its own way. The Rust version
 - takes what a call leaves behind for certain although other code returns to the same place
   with something else (`comeback`), and the registers of one task for those of the other
   (`twotasks`), and does not know that another task can have stored an address (`taskword`);
+- does not notice that a store through a pointer can enable an interrupt (`latemask`);
 - goes on in bank 1 after one instruction where a small cartridge has bank 0 at `$4000`
   (`bankzero`);
 - can miss code without saying so. It takes code that calls a routine with a table behind the
@@ -405,13 +406,21 @@ it since.
 
 `Handlers` says which interrupt handlers write to a cell or behind an address, and which
 registers they leave changed. `State::arriving` tells which interrupts can come at the
-moment, from `IME` and `IE`. When that becomes fewer, `stop_expecting` marks what their
-handlers write as changed (`State::blurred`); after that, a cell keeps the value that was
-read first (`State::load`). If one way out of a handler restores a register, only code that
-is certain can say that another one does not (`Analyzer::loses`). A wrong target in a handler
-would otherwise make everything unknown wherever the program waits. The listing names such
-registers at the top. If it is not known where a handler returns to, it has no summary, and
-everything that it stores on any way counts (`openend`).
+moment, from `IME` and `IE`. If `IE` is not known, it has at most the bits that anything in the
+program stores there. Many programs save `IE`, change it and put it back, so that depends on
+itself: `find_enabled` starts with the numbers that are stored and adds what follows from them, also
+through the cells where `IE` was saved, until there is nothing new (`saveints`, `otherints`).
+A store through a pointer counts as well (`latemask`). If it can be what a cell held before
+anything was saved there, or it comes from RAM of the cartridge, it can be anything
+(`Values::may_be_old`, `startvalue`, `startsaved`). When fewer interrupts can come,
+`stop_expecting` marks what their handlers write as changed (`State::blurred`); after that, a
+cell keeps the value that was read first (`State::load`).
+
+If one way out of a handler restores a register, only code that is certain can say that another
+one does not (`Analyzer::loses`). A wrong target in a handler would otherwise make everything
+unknown wherever the program waits. The listing names such registers at the top. If it is not
+known where a handler returns to, it has no summary, and everything that it stores on any way
+counts (`openend`).
 
 A routine can contain a jump or a `ret` whose targets are not all known. Then it can
 return in a way that was not found, and what is known of its other ways out says nothing for certain
@@ -586,7 +595,9 @@ every round and something counts the rounds. For all other loops,
 `Values::through_loop` goes through the scopes of the loop with numbers: from every
 value the pointer and the counters can start with, along every way that the
 conditions allow, until nothing new turns up. A condition on something else holds if
-any known value of that allows it.
+any known value of that allows it. A loop can also count only the low byte of an address, for
+`ldh [c], a` or because the cells are on one page. `Values::low_bytes` are the bytes that are used
+like this. Without it, every such loop could reach `IE` (`lowloop`).
 
 It gives up after 65536 steps, or if the pointer depends on something unknown. It also
 does if the pointer leaves the memory it started in and something unknown decides

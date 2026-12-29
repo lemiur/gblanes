@@ -40,6 +40,10 @@ public:
     std::map<Loc, std::optional<uint16_t>> planted(const Jump& j);
     /// Where a pointer used in scope `s` can lead.
     Ranges reach(ScopeId s, E addr);
+    /// Whether `e` in scope `s` can be something that was in memory before the program has stored
+    /// anything there. After power-up that is anything, and RAM of a cartridge can keep what was there
+    /// when it ran the last time. The sets leave this out, because hardly a program relies on it.
+    bool may_be_old(ScopeId s, E e);
 
     /// Values of a jump's destination, bank and table address.
     /// `slot` is the address in a table that `dest` was read from, if it is known.
@@ -147,6 +151,11 @@ private:
     bool met_cut = false;
     /// How many symbols of each cell have a set, and of all that is on the stack of a routine.
     FxMap<Key, uint32_t> symbols_of;
+    /// Bytes that are the lower half of an address whose upper half is a number, as in `ldh [c], a`,
+    /// and the symbols that these come from. A loop moves such a pointer, too.
+    FxSet<E> low_bytes;
+    /// Symbols of which `may_be_old` has found out that they are not.
+    FxSet<E> never_old;
     /// The areas of memory that a pointer started in.
     FxMap<Atom, uint16_t> home;
     FxMap<E, std::optional<Atom>> moved;

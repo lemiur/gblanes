@@ -134,8 +134,8 @@ uint8_t Analyzer::arriving(ScopeId s, std::span<const uint16_t> exposed) const {
     unsigned all = 0;
     for (const uint16_t x : exposed) all |= x;
     const unsigned who = (all & 0xFF) | (f[sc[s].func].ime_on ? all >> 8 : 0);
-    // What the program has stored in `IE` says nothing if a handler changes it.
-    return who != 0 && handlers.writers.contains(mem_key(0, 0xFFFF)) ? uint8_t{0x1F} : static_cast<uint8_t>(who & 0x1F);
+    // What the program has stored in `IE` last says nothing if a handler changes it.
+    return who != 0 && handlers.writers.contains(mem_key(0, 0xFFFF)) ? handlers.enabled : static_cast<uint8_t>(who & 0x1F);
 }
 
 std::vector<Analyzer::WildPair> Analyzer::wild_pairs(ScopeId s) const {
@@ -1664,8 +1664,9 @@ bool Analyzer::try_all(const Alternative& alt, const std::vector<E>& syms, Solve
     return all_known;
 }
 
-/// Every bit that could be set in a byte.
-uint16_t Analyzer::possible_bits(E e, const Stores& all) {
+/// Every bit that could be set in a byte. Nothing if there are too many ways to it, or something on
+/// them is not known.
+std::optional<uint16_t> Analyzer::possible_bits(E e, const Stores& all) {
     auto& known = known_bits[e];
     if (!known || !still_valid(*known, all)) {
         deps = {};
@@ -1675,7 +1676,7 @@ uint16_t Analyzer::possible_bits(E e, const Stores& all) {
             Jump::Cached{e, e, {}, std::move(result), std::exchange(deps, {}), walks});
     }
     const Solved& s = known->result;
-    if (!s.stuck.empty() || s.truncated) return 0x1F;
+    if (!s.stuck.empty() || s.truncated || s.half_changed != 0) return std::nullopt;
     uint16_t bits = 0;
     for (const auto& [r, _] : s.rows) bits = static_cast<uint16_t>(bits | r[0]);
     return bits;

@@ -632,6 +632,15 @@ Values::Values(Analyzer& analyzer, const Stores& stores) : a(analyzer), ar(analy
         }
     }
     for (size_t n = 0; n < pointers.size(); n++) wake({Atom::Pointer, n});
+    const auto note_low_byte = [&](E addr) {
+        if (page_of(addr)) low_bytes.insert_all(ar.symbols(addr));
+    };
+    for (const ScopeId s : a.live_scopes()) {
+        for (const auto* list : {&a.sc[s].wild, &a.sc[s].wild_reads}) {
+            for (const auto& [_, addr] : *list) note_low_byte(addr);
+        }
+        for (const Settled& x : a.sc[s].settled) note_low_byte(x.addr);
+    }
     // The number as a whole. When only one half is stored, the other stays. Two cells can also be a
     // word only because one is stored there through a pointer.
     FxSet<Key> places;
@@ -1430,7 +1439,11 @@ void Values::spread() {
         const bool loops = std::any_of(all.begin(), all.end(), [](const Def& d) { return d.back; });
         std::optional<Ranges> whole;
         if (loops) whole = around_loop(x, tree, all, sum);
-        if (loops && !whole && !pending && bits > 8 && !before->estimated) {
+        const bool points = bits > 8 || (x.tag == Atom::Sym && low_bytes.contains(tree));
+        if (bits <= 8 && points) {
+            for (const Def& d : all) low_bytes.insert_all(ar.symbols(d.e));
+        }
+        if (loops && !whole && !pending && points && !before->estimated) {
             // Following it round by round is right as well, just endless. So this does
             // not have to be tried each time something it depends on has changed.
             const Rounds* known = gone_through.get(tree);
@@ -2275,6 +2288,66 @@ Ranges Values::reach(ScopeId s, E addr) {
         known = value_set(user, addr, a.sc[s].conds);
     }
     return *known;
+}
+
+bool Values::may_be_old(ScopeId s, E e) {
+    FxSet<E> seen;
+    FxSet<Key> cells;
+    std::vector<E> todo{e};
+    while (!todo.empty()) {
+        const E tree = todo.back();
+        todo.pop_back();
+        for (const E x : ar.symbols(tree)) {
+            if (never_old.contains(x) || !seen.insert(x)) continue;
+            const Node n = ar.node(x);
+            // What the hardware says has nothing to do with memory.
+            if (n.op == Op::Hw) continue;
+            if (n.op == Op::Init) return true;
+            if (n.op == Op::Long) {
+                todo.push_back(n.c);
+                continue;
+            }
+            if (n.op == Op::Load && !atom(x)) {
+                const Ranges from = reach(s, n.a);
+                if (from.empty() || from.cut || from.max() >= 0x8000) return true;
+                continue;
+            }
+            if (is_mem(n.b)) {
+                const uint16_t at = static_cast<uint16_t>(n.b);
+                if (at >= 0xA000 && at < 0xC000) return true;
+                const Key any = a.leads.banks.any(n.b);
+                if (cells.insert(any)) {
+                    if (const auto* stored = defs.get({Atom::Cell, any})) {
+                        for (const Def& d : *stored) todo.push_back(d.e);
+                    }
+                    const auto same = a.leads.banks.alike(any);
+                    for (size_t p = 0; p < pointers.size(); p++) {
+                        // Only those that count everywhere else, too.
+                        const auto* to = a.pointers.get({stored_in[p], pointers[p].addr});
+                        const auto is_hit = [&](Key k) { return to->cells.contains(k); };
+                        if (to && std::any_of(same.begin(), same.end(), is_hit)) todo.push_back(pointers[p].val);
+                    }
+                }
+                if (n.op == Op::Vol) {
+                    todo.push_back(n.a);
+                    continue;
+                }
+                if (n.op == Op::In && a.f[n.a].kind.tag == Kind::Interrupt) {
+                    // An interrupt can arrive before anything is stored there. `IE` is 0 then.
+                    if (at != 0xFFFF) return true;
+                    continue;
+                }
+            }
+            // Where it is not known who calls, or what is called, it can be anything.
+            if (n.op == Op::In && a.f[n.a].kind.tag == Kind::Routine && a.f[n.a].callers.empty()) return true;
+            if (n.op == Op::Out && a.sites[n.a].callees.empty()) return true;
+            const auto from = sources(x);
+            if (!from) return true;
+            for (const Def& d : *from) todo.push_back(d.e);
+        }
+    }
+    never_old.insert_all(seen);
+    return false;
 }
 
 Solved Values::solve(JumpId id, E dest, E bank, const Conds& conds, std::optional<E> slot) {

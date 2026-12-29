@@ -230,7 +230,8 @@ Decisions worth knowing:
   before it loads the stack pointer.
 - What a handler changes can have changed for as long as its interrupt is enabled, also if
   the program looks only after `di`. From then on it stays the same. Which interrupts are
-  enabled is known if `IE` is.
+  enabled is known if `IE` is. If not, they are those that the program enables anywhere. A
+  value that it has saved and puts back there enables nothing that was not enabled before.
 - Handlers are assumed to restore the registers. Those that do not are listed at the top,
   with the registers they lose. If one way out restores them and only code that is a guess
   loses them, that is listed too, also where the program waits, but the handler is taken to

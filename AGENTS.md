@@ -133,8 +133,8 @@ repeat, `_long@`).
 7. `simplify` turns symbols that only stand for one value back into it, followed by `settle`,
    until there are none left.
 8. Only if nothing has changed so far: `resolve_jumps` for the jumps that were left to rest, then
-   `follow_pointers`, which looks up every computed address, stacks at a symbol and the hard jumps
-   in `Values`. If that changes nothing either, `review_targets` judges the marks of all targets
+   `follow_pointers`, which looks up every computed address, stacks at a symbol, the hard jumps and
+   what else is stored in `IE` (`find_enabled`) in `Values`. If that changes nothing either, `review_targets` judges the marks of all targets
    anew. After that, rejected targets get another chance, twice at most.
 
 It ends after a pass that changed nothing and left the queue empty, or as `INCOMPLETE` if a limit
@@ -247,6 +247,7 @@ Functions that look at the structure of a tree expect an evaluated one, so call 
 | `code that is only a guess stores something else here`, or it should say so | `find_real`: how is that code reached? Then `stored_code`, `not_counted` |
 | a `ret` leads nowhere, or somewhere wrong | `judge` first; `popped_words` if paths share it |
 | pass after pass walks the same scopes, and nothing is new | a check after the pass that sees something else than the walk, as `find_shared_returns` once did |
+| an interrupt is taken for enabled that never is, or the other way round | `add_interrupts`, `find_enabled` |
 | `never` or `never runs`, but it happens | `under`, `Arena::possible`; is it the same reading, copy or round? Is a way there missing? |
 | what a call leaves is wrong, or it is `_after` and should be known | `open_end`: which ends of a routine count as not known. Then `doubt_results` |
 | a result is not listed although something uses it, or the other way around | `Liveness`: `read` for what an instruction uses and which code is not known, `find_ways` for what comes after it |

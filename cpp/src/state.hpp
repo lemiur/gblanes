@@ -117,6 +117,8 @@ struct Handlers {
     std::array<uint32_t, 5> registers{};
     /// Which of them can change what is behind a computed address.
     FxMap<E, uint8_t> behind;
+    /// Those that the program can enable at all, by anything that it stores in `IE`.
+    uint8_t enabled = 0;
 
     uint8_t write(const Banks& banks, Key k) const {
         const uint8_t* who = writers.get(banks.any(k));
@@ -410,7 +412,8 @@ private:
     }
     /// Note that the content of `k` is about to be used, or replaced.
     void look(Env& env, Key k) const;
-    /// Which interrupts `IE` lets through, as far as that is known.
+    /// Which interrupts `IE` lets through. If that is not known, it is made of what the program stores
+    /// there.
     uint8_t enabled(Env& env) const;
     /// Whether a cell can hold something else than `mem` says.
     bool unsure(Env& env, Key k) const;

@@ -1063,6 +1063,15 @@ private:
     FxMap<std::pair<Spot, uint32_t>, JumpId> jump_ids;
     /// What is known about the values stored to IE.
     std::map<E, std::unique_ptr<const Jump::Cached>> known_bits;
+    /// Stores in `IE` of a value that `solve` did not work out, and whether certain code does it.
+    std::vector<std::tuple<ScopeId, E, bool>> hard_enables;
+    /// What these can enable, and what stores through pointers can: see `find_enabled`. In `sure`, only what
+    /// certain code does.
+    struct Enabled {
+        uint8_t all = 0, sure = 0;
+        bool operator==(const Enabled&) const = default;
+    } enabled_by_sets;
+    uint32_t enabled_changed = 0;
     /// The copies of each computed jump.
     FxMap<Loc, std::vector<JumpId>> copies;
     FxMap<Place, Ctx> frame_ids;
@@ -1421,6 +1430,7 @@ private:
     Proof proof_of(ScopeId s, Loc from, Loc to) const;
     bool guessed(ScopeId s, Loc from, Loc to) const { return proof_of(s, from, to) == Proof::Guess; }
     bool find_pointers(class Values& v);
+    bool find_enabled(Values& v);
     bool find_stacks(class Values& v);
     std::optional<E> loose_stack(E sp) const;
     std::optional<uint16_t> stack_of(ScopeId s) const;
@@ -1480,7 +1490,7 @@ private:
     bool try_all(const Alternative& alt, const std::vector<E>& syms, Solved& out, std::vector<Row>& rows);
     void add_witnessed(Jump& j) const;
     std::optional<Solved> finish(class Values& v, JumpId id);
-    uint16_t possible_bits(E e, const Stores& all);
+    std::optional<uint16_t> possible_bits(E e, const Stores& all);
     bool starts_table(Loc at) const;
     bool high_first(E dest, const Solved& s, std::optional<uint16_t> table_bank) const;
     uint16_t entry(Loc at, bool high_first) const;

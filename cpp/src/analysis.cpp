@@ -4376,23 +4376,31 @@ bool Analyzer::add_interrupts() {
         return std::any_of(is.begin(), is.end(), [](const Instr& i) { return !i.cb && (i.op == 0xFB || i.op == 0xD9); });
     });
     bool changed = false;
+    // What certain code enables, and what any code does.
+    unsigned sure = 0, mask = 0;
+    hard_enables.clear();
     if (ei) {
-        // What certain code enables, and what any code does.
-        unsigned sure = 0, mask = 0;
         if (const auto* vals = run_writes.get(IE)) {
             for (const uint8_t v : *vals) mask |= v;
         }
-        std::map<E, bool> exprs;
+        std::map<E, std::pair<ScopeId, bool>> exprs;
         for (const ScopeId s : live) {
             for (const auto& [k, e] : sc[s].writes) {
-                if (k == IE) exprs[e] |= certain.contains(s);
+                if (k == IE) exprs.try_emplace(ar.eval(e), s, false).first->second.second |= certain.contains(s);
             }
         }
         if (!exprs.empty()) {
             const Stores all = stores();
-            for (const auto& [e, known] : exprs) (known ? sure : mask) |= possible_bits(ar.eval(e), all);
+            for (const auto& [e, from] : exprs) {
+                const auto bits = possible_bits(e, all);
+                if (!bits) hard_enables.emplace_back(from.first, e, from.second);
+                (from.second ? sure : mask) |= bits.value_or(0);
+            }
         }
-        mask |= sure;
+        // The others count once `Values` has said what they store. Until then, there may be a handler
+        // missing, but none that is never used.
+        sure |= enabled_by_sets.sure;
+        mask |= sure | enabled_by_sets.all;
         for (Func& x : f) {
             if (x.kind.tag == Kind::Interrupt) x.guess = (sure >> x.kind.n & 1) == 0;
         }
@@ -4409,6 +4417,7 @@ bool Analyzer::add_interrupts() {
     }
     Volatile now;
     Handlers fresh_handlers;
+    fresh_handlers.enabled = mask & 0x1F;
     maybe_lost = {};
     for (const Func& x : f) {
         if (x.kind.tag != Kind::Interrupt || !x.summary) continue;
@@ -4499,6 +4508,119 @@ bool Analyzer::add_interrupts() {
     return use_handlers(std::move(fresh_handlers)) || changed;
 }
 
+/// Work out what is stored in `IE` where that is hard: by code that has saved it and puts it back,
+/// and through pointers that can lead there. That is made of numbers and of what was there before, or
+/// in the cells where it was saved. So a bit can only be set if one of the numbers has it: start
+/// with none and go on until there is no new one. Everything else is left to `Values`. If it can be
+/// what a cell held before anything was stored there, it can be anything. Returns whether that says
+/// something else than before.
+bool Analyzer::find_enabled(Values& v) {
+    constexpr Key IE = mem_key(0, 0xFFFF);
+    constexpr uint8_t ALL = 0xFF;
+    struct Store {
+        ScopeId scope;
+        E addr, val;
+        const PMap* cells;
+    };
+    const auto live = live_scopes();
+    std::vector<Store> wild;
+    for (const ScopeId s : live) {
+        for (const auto& [addr, val] : sc[s].wild_values) {
+            const Pointer* p = pointers.get({s, addr});
+            if (p && !p->cells.empty()) wild.push_back({s, addr, ar.eval(val), &p->cells});
+        }
+    }
+    struct Cell {
+        std::vector<std::pair<ScopeId, E>> stored;
+        uint8_t bits = 0;
+    };
+    std::map<Key, Cell> cells;
+    std::vector<Key> fresh;
+    const auto look_at = [&](Key k) -> uint8_t {
+        const auto [at, is_new] = cells.try_emplace(k);
+        if (is_new) fresh.push_back(k);
+        return at->second.bits;
+    };
+    // The bits that a tree can have, as far as is known by now.
+    const auto bits_of = [&](const auto& self, ScopeId s, E e) -> uint8_t {
+        const Node n = ar.node(e);
+        switch (n.op) {
+            case Op::Const: return static_cast<uint8_t>(n.a);
+            case Op::And: return self(self, s, n.a) & self(self, s, n.b);
+            case Op::Or: case Op::Xor: return self(self, s, n.a) | self(self, s, n.b);
+            case Op::In: case Op::Phi: case Op::Out: case Op::Vol:
+                if (is_mem(n.b) && reads_back(*rom, static_cast<uint16_t>(n.b), opt.cgb)) return look_at(leads.banks.any(n.b));
+                break;
+            default: break;
+        }
+        const Ranges its = v.reach(s, e);
+        if (its.empty() || !its.certain()) return ALL;
+        uint8_t bits = 0;
+        for (const uint16_t x : its.list()) bits |= static_cast<uint8_t>(x);
+        return bits;
+    };
+    // What was in a cell before the first store is not among its bits. If it can be that, it is anything.
+    Enabled old;
+    for (const auto& [s, e, known] : hard_enables) {
+        if (!v.may_be_old(s, e)) continue;
+        old.all = 0x1F;
+        if (known) old.sure = 0x1F;
+    }
+    for (const Store& w : wild) {
+        if (w.cells->contains(IE) && v.may_be_old(w.scope, w.val)) old.all = 0x1F;
+    }
+    Enabled now;
+    for (bool changed = true; changed;) {
+        changed = false;
+        look_at(IE);
+        while (!fresh.empty()) {
+            const Key k = fresh.back();
+            fresh.pop_back();
+            Cell& c = cells[k];
+            for (const Key x : leads.banks.alike(k)) {
+                if (const auto* vals = run_writes.get(x)) {
+                    for (const uint8_t n : *vals) c.bits |= n;
+                }
+                for (const ScopeId s : live) {
+                    for (const auto& [to, e] : sc[s].writes) {
+                        if (to == x) c.stored.emplace_back(s, ar.eval(e));
+                    }
+                }
+                for (const Store& w : wild) {
+                    if (w.cells->contains(x)) c.stored.emplace_back(w.scope, w.val);
+                }
+            }
+            changed = true;
+        }
+        for (auto& [k, c] : cells) {
+            uint8_t bits = 0;
+            for (const auto& [s, e] : c.stored) bits |= bits_of(bits_of, s, e);
+            changed = changed || (bits & ~c.bits) != 0;
+            c.bits |= bits;
+        }
+        now = old;
+        for (const auto& [s, e, known] : hard_enables) {
+            const uint8_t bits = bits_of(bits_of, s, e) & 0x1F;
+            now.all |= bits;
+            if (known) now.sure |= bits;
+        }
+        for (const Store& w : wild) {
+            // It may just as well have been another cell, so that does not make a handler certain.
+            if (w.cells->contains(IE)) now.all |= bits_of(bits_of, w.scope, w.val) & 0x1F;
+        }
+        changed = changed || !fresh.empty();
+    }
+    // Later passes know more, so this can shrink, but not forever.
+    if (enabled_changed >= 4) {
+        now.all |= enabled_by_sets.all;
+        now.sure |= enabled_by_sets.sure;
+    }
+    if (now == enabled_by_sets) return false;
+    enabled_changed++;
+    enabled_by_sets = now;
+    return true;
+}
+
 /// Whether a scope has an instruction whose effect depends on which interrupts there are.
 bool Analyzer::meets_interrupts(const Scope& s) const {
     return std::any_of(s.instrs.begin(), s.instrs.end(),
@@ -4515,6 +4637,7 @@ bool Analyzer::use_handlers(Handlers now) {
             now.cells[n].overlay(handlers.cells[n]);
             now.registers[n] |= handlers.registers[n];
         }
+        now.enabled |= handlers.enabled;
     }
     for (const auto& [addr, cells] : leads.to) {
         uint8_t who = 0;
@@ -4536,9 +4659,9 @@ bool Analyzer::use_handlers(Handlers now) {
         return false;
     };
     const bool cells = differ(now.writers, handlers.writers), behind = differ(now.behind, handlers.behind);
-    const bool registers = now.registers != handlers.registers;
-    if (!cells && !behind && !registers) return false;
-    handlers_changed += cells || registers;
+    const bool registers = now.registers != handlers.registers, enabled = now.enabled != handlers.enabled;
+    if (!cells && !behind && !registers && !enabled) return false;
+    handlers_changed += cells || registers || enabled;
     behind_shrunk += std::any_of(handlers.behind.begin(), handlers.behind.end(), [&](const auto& x) {
         const uint8_t* who = now.behind.get(x.first);
         return ((who ? *who : 0) & x.second) != x.second;
@@ -4549,7 +4672,8 @@ bool Analyzer::use_handlers(Handlers now) {
         const Scope& x = sc[s];
         const bool waits =
             x.instrs.size() <= 8 && std::any_of(x.succ.begin(), x.succ.end(), [&](const Edge& e) { return e.to == s; });
-        const bool affected = std::any_of(x.reads.begin(), x.reads.end(), other) || meets_interrupts(x) ||
+        // Where interrupts are on, every instruction notes which of them can arrive.
+        const bool affected = enabled || std::any_of(x.reads.begin(), x.reads.end(), other) || meets_interrupts(x) ||
                               (registers && waits) ||
                               std::any_of(x.wild_reads.begin(), x.wild_reads.end(), [&](const auto& r) {
                                   const uint8_t *a = handlers.behind.get(r.second), *b = old.behind.get(r.second);
@@ -5532,7 +5656,7 @@ bool Analyzer::find_pointers(Values& v) {
             if (affected) rewalk(s);
         }
     }
-    if (use_handlers(Handlers{handlers.writers, handlers.cells, handlers.registers, {}})) changed = true;
+    if (use_handlers(Handlers{handlers.writers, handlers.cells, handlers.registers, {}, handlers.enabled})) changed = true;
     if (changed) forget_runs();
     return changed;
 }
@@ -5693,6 +5817,7 @@ bool Analyzer::follow_pointers() {
     } note{*this, v};
     v.spread();
     bool changed = find_pointers(v);
+    changed |= find_enabled(v);
     changed |= find_stacks(v);
     for (const JumpId id : live_jumps()) {
         if (out_of_time()) return true;

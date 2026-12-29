@@ -507,10 +507,9 @@ uint16_t State::exposure(Env& env) const {
 
 uint8_t State::enabled(Env& env) const {
     constexpr Key IE = mem_key(0, 0xFFFF);
-    constexpr uint8_t ALL = 0x1F;
-    if (env.handlers.writers.contains(IE) || is_blurred(env.leads, IE) || may_be_hit(env.ar, env.leads, IE)) return ALL;
+    if (env.handlers.writers.contains(IE) || is_blurred(env.leads, IE) || may_be_hit(env.ar, env.leads, IE)) return env.handlers.enabled;
     const auto enabled = env.ar.number(cell(env, IE));
-    return enabled ? static_cast<uint8_t>(*enabled & ALL) : ALL;
+    return enabled ? static_cast<uint8_t>(*enabled & 0x1F) : env.handlers.enabled;
 }
 
 void State::stop_expecting(Env& env, uint8_t gone) {
