@@ -210,7 +210,9 @@ The index is in a sum several times then (`Arena::terms`). Such a table also end
 starts that one of its rows leads to (`ownrecords`).
 If the bank is not known, the same slots are read in each bank that is possible. Only one of these
 tables is there, and if not all values are known, nothing says which: all targets are guesses then.
-A bank where no slot leads to code does not count (`wrongbank`).
+A bank where no slot leads to code does not count (`wrongbank`). Fields of records that can be anywhere
+are no such table: each can be in a bank of its own (`records`). Neither is one that starts below
+`$4000`, where the bank is known (`edgetable`).
 With an index that starts at 1, the program computes with an address in front of the table. If the
 rows have more than two bytes and a routine starts and ends in the first one, the table starts
 behind it (`routine_before`, `fromone`). If the code goes on there, the table is over.

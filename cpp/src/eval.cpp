@@ -2787,14 +2787,16 @@ Found Analyzer::find_targets(JumpId id, const Solved& s, std::optional<uint16_t>
     for (const auto& [t, _] : out) count[addr_of(t)]++;
     const bool unsure = std::any_of(count.begin(), count.end(), [](const auto& c) { return c.second > 1; });
     // If not all values are known, and the same slots were read in several banks, only one of them has
-    // the table, and nothing says which. A bank where no slot leads to code has none.
+    // the table, and nothing says which. A bank where no slot leads to code has none. Without a start
+    // it is no table: a field of a record in one bank says nothing about records in others. One that
+    // starts in the first bank is there, even if slots behind its end are not.
     std::map<uint16_t, uint32_t> bank_of_slot;
     std::set<uint32_t> with_code;
     for (const auto& [at, tos] : table) {
         if (std::any_of(tos.begin(), tos.end(), [&](const auto& t) { return plausible(t.first); })) with_code.insert(bank_of(at));
     }
     const bool open = incomplete || (s.half_changed & AFTER_CALL) != 0;
-    const bool several_tables = open && std::any_of(table.begin(), table.end(), [&](const auto& row) {
+    const bool several_tables = open && s.base.value_or(0) >= 0x4000 && std::any_of(table.begin(), table.end(), [&](const auto& row) {
         if (!with_code.contains(bank_of(row.first))) return false;
         const auto [known, fresh] = bank_of_slot.try_emplace(addr_of(row.first), bank_of(row.first));
         return !fresh && known->second != bank_of(row.first);
