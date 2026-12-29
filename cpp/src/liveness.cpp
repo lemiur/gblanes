@@ -459,13 +459,20 @@ struct Liveness::Work {
         return all;
     }
 
+    /// What the hardware can copy to the sprite table if it is not known from where. High RAM is not
+    /// among it: the highest addresses are those of work RAM, too.
+    uint32_t any_page() {
+        Ranges all;
+        all.add(0x0000, 0xDFFF);
+        return bytes_in(all);
+    }
+
     /// What the hardware copies when `v` is stored in `DMA`: 160 bytes to the sprite table.
     uint32_t sprites_from(E v) {
         const auto pages = numbers(v, 4);
-        if (!pages) return anywhere();
+        if (!pages) return any_page();
         Ranges all;
         for (const uint16_t page : *pages) {
-            // The highest addresses are those of work RAM, too.
             const uint16_t first = static_cast<uint16_t>((page >= 0xE0 ? page - 0x20 : page) << 8);
             all.merge([&] {
                 Ranges r;
@@ -556,7 +563,7 @@ struct Liveness::Work {
                     const Ranges* reach = nullptr;
                     if (const Pointer* p = ar.as_const(*addr) ? nullptr : a.pointers.get({s, *addr}); p && !p->only) reach = &p->reach;
                     const bool anywhere_else = places[step.low].kind == Place::Anywhere;
-                    if (anywhere_else || (reach && reach->contains(FF46))) step.copied = anywhere();
+                    if (anywhere_else || (reach && reach->contains(FF46))) step.copied = any_page();
                     if (a.opt.cgb && (anywhere_else || (reach && reach->contains(FF55)))) std::fill(pinned.begin(), pinned.end(), uint8_t{1});
                 }
             }

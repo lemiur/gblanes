@@ -633,7 +633,9 @@ Values::Values(Analyzer& analyzer, const Stores& stores) : a(analyzer), ar(analy
     }
     for (size_t n = 0; n < pointers.size(); n++) wake({Atom::Pointer, n});
     const auto note_low_byte = [&](E addr) {
-        if (page_of(addr)) low_bytes.insert_all(ar.symbols(addr));
+        const auto base = ar.base_offset(addr).first;
+        if (!base || ar.node(*base).op != Op::Concat || atom(*base)) return;
+        low_bytes.insert_all(ar.symbols(ar.node(*base).b));
     };
     for (const ScopeId s : a.live_scopes()) {
         for (const auto* list : {&a.sc[s].wild, &a.sc[s].wild_reads}) {

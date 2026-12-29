@@ -168,8 +168,11 @@ struct Cpu {
         if (a == 0xFF04) return void(div = 0);
         ram[a] = v;
         if (a == 0xFF46) {
+            // The copy never sees high RAM: the highest pages are those of work RAM, too, and give $FF on
+            // a Color.
+            const unsigned page = v >= 0xE0 ? v - 0x20u : v;
             for (int k = 0; k < 0xA0; k++) {
-                ram[0xFE00 + k] = read(u16(v << 8 | k));
+                ram[0xFE00 + k] = cgb && page != v ? 0xFF : read(u16(page << 8 | k));
                 if (seen) seen->emplace_back(u16(0xFE00 + k), ram[0xFE00 + k]);
             }
         } else if (a == 0xFF02 && (v & 0x81) == 0x81) {
@@ -763,7 +766,10 @@ public:
             if (same()) {
                 const Instr i = plain.fetch(), j = mixed.fetch();
                 const uint16_t sp = plain.sp;
-                if (!plain.step(i)) return true;
+                if (!plain.step(i)) {
+                    ended.push_back(std::format("  scrambled: a play ended at an illegal opcode after {} steps, at {}", n, show_loc(at)));
+                    return true;
+                }
                 played++;
                 mixed.step(j);
                 const Flow flow = i.flow();
@@ -785,6 +791,8 @@ public:
     size_t played = 0, returns = 0, scrambled = 0;
     std::set<std::pair<FuncId, Key>> results;
     std::string wrong;
+    /// Plays that were over too soon. What would have come after that was not compared.
+    std::vector<std::string> ended;
     /// The routines that have returned last, and where their return address was.
     std::deque<std::pair<FuncId, uint16_t>> last;
     /// Results with an effect of routines that have returned.
@@ -894,6 +902,7 @@ void scramble(const Rom& rom, bool cgb, Analyzer& a, uint64_t steps, uint32_t ti
     }
     std::puts(std::format("  scrambled: {} of {} plays the same; {} instructions, {} returns, {} results without effect were overwritten {} times",
                           same, times, check.played, check.returns, check.results.size(), check.scrambled).c_str());
+    for (const std::string& line : check.ended) std::puts(line.c_str());
     // The other way around, for some results that do have an effect, each by itself.
     std::vector<std::pair<FuncId, Key>> used(check.could_use.begin(), check.could_use.end());
     uint32_t rng = SEEDS[0];

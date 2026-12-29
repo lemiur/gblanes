@@ -597,7 +597,8 @@ value the pointer and the counters can start with, along every way that the
 conditions allow, until nothing new turns up. A condition on something else holds if
 any known value of that allows it. A loop can also count only the low byte of an address, for
 `ldh [c], a` or because the cells are on one page. `Values::low_bytes` are the bytes that are used
-like this. Without it, every such loop could reach `IE` (`lowloop`).
+like this, also if the upper half comes from a caller (`lowhanded`). Without it, every such loop
+could reach `IE` (`lowloop`).
 
 It gives up after 65536 steps, or if the pointer depends on something unknown. It also
 does if the pointer leaves the memory it started in and something unknown decides
@@ -742,8 +743,9 @@ To leave something out is a claim, so whatever is not known reads everything:
   registers goes to the code that was interrupted, and what they leave below its stack pointer
   can be found there;
 - `DMA`, which copies 160 bytes. If it is not known from where, or a store at an unknown address
-  could have started it, all of RAM. The copies that a Color makes to video memory go on while
-  the program runs, so what is there always matters;
+  could have started it, all of work RAM. The hardware cannot copy high RAM (`anypage`). The
+  copies that a Color makes to video memory go on while the program runs, so what is there
+  always matters;
 - code in RAM. To run it is to read it.
 
 The address of a store always matters, because another cell would change instead. That of a read
@@ -775,6 +777,7 @@ handler can run. So two more things are taken for granted, and the listing says 
 times over, with other buttons each time. In one of the two it writes garbage over everything
 that was left out whenever a routine returns, in RAM over 128 cells at a time. The same
 instructions have to run, and the same values have to be stored outside of work RAM and high RAM.
+A play that ends early at an illegal opcode is named, because the rest of it was not compared.
 After that it writes garbage over one result at a time that was *not* left out, for 200 of them
 picked at random. Many of these change nothing either in such a short time, but if none ever
 did, the check would be worth nothing. `WRONG=1` names them.

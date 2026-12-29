@@ -304,7 +304,8 @@ Decisions worth knowing:
   cartridge, or on where something is stored. If every caller loads another number into `A` right
   after the call, `A` is left out, and so is a value that is only used to work out others which
   are never used. How long something takes does not count as an effect. The summary says how much
-  was left out. If something is not known that could read a register or cell, it stays in the
+  was left out, for cells only of those in work RAM and high RAM: what is stored elsewhere always
+  has an effect. If something is not known that could read a register or cell, it stays in the
   list: code behind a jump with missing targets, a read at an address that is not known, or an
   interrupt handler that may run at that time. In many games one such place keeps nearly
   every cell in the list, because it could read any of them. Two things are taken for granted:

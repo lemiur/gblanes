@@ -151,8 +151,9 @@ private:
     bool met_cut = false;
     /// How many symbols of each cell have a set, and of all that is on the stack of a routine.
     FxMap<Key, uint32_t> symbols_of;
-    /// Bytes that are the lower half of an address whose upper half is a number, as in `ldh [c], a`,
-    /// and the symbols that these come from. A loop moves such a pointer, too.
+    /// Bytes that are the lower half of an address and not one number with its upper half, as in
+    /// `ldh [c], a` or if a loop counts with `inc e`, and the symbols that these come from. A loop moves
+    /// such a pointer, too.
     FxSet<E> low_bytes;
     /// Symbols of which `may_be_old` has found out that they are not.
     FxSet<E> never_old;

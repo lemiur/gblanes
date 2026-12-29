@@ -592,7 +592,13 @@ void Report::find_unused_results(Analyzer& analyzer) {
             for (const auto& [k, _] : results(id)) {
                 if (k <= reg::FC) n[k < reg::FZ ? 0 : 1]++;
             }
-            known_cells(id).each([&](Key, int size, Content) { n[2] += size_t{1} << size; });
+            // Everything that is stored elsewhere has an effect, so it would only hide how many there are.
+            known_cells(id).each([&](Key k, int size, Content) {
+                for (Key x = k; x < k + (Key{1} << size); x++) {
+                    const uint16_t at = static_cast<uint16_t>(x);
+                    n[2] += is_mem(x) && ((at >= 0xC000 && at < 0xE000) || (at >= 0xFF80 && at != 0xFFFF));
+                }
+            });
         }
         return n;
     };
@@ -2118,7 +2124,7 @@ std::string Report::summary() const {
 
     std::array<size_t, 3> unused{};
     for (size_t n = 0; n < unused.size(); n++) unused[n] = all_results[n] - used_results[n];
-    put(o, "{} results of routines are left out because they have no effect after a return: {} of {} registers, {} of {} flags, {} of {} cells\n",
+    put(o, "{} results of routines are left out because they have no effect after a return: {} of {} registers, {} of {} flags, {} of {} cells in work RAM and high RAM\n",
         unused[0] + unused[1] + unused[2], unused[0], all_results[0], unused[1], all_results[1], unused[2], all_results[2]);
 
     size_t one = 0, several = 0, estimated = 0, unknown = 0;
