@@ -1061,6 +1061,22 @@ bool Analyzer::walk_patched(Walk& w, State& st) {
     return true;
 }
 
+/// Whether a walk has come to unused space. The byte that fills it is `rst $38`, so it is none if there
+/// is a routine. But if that is walked inside each caller, each of these bytes needs a copy of it, and
+/// mostly a pass of its own. Nobody calls the same routine this many times in a row.
+bool Analyzer::in_filler(Loc at) const {
+    constexpr uint8_t RST_38 = 0xFF;
+    constexpr uint16_t MANY = 8;
+    if (addr_of(at) >= 0x8000 || rom->byte(at) != RST_38) return false;
+    if (nothing_at_38) return true;
+    const FuncId* g = by_entry.get(loc(0, 0x38));
+    if (!g || !f[*g].inlined) return false;
+    for (uint16_t n = 1; n < MANY; n++) {
+        if (byte_near(at, n) != RST_38) return false;
+    }
+    return true;
+}
+
 /// Walk over one instruction. Returns whether the walk goes on at `w.at`.
 bool Analyzer::step(Walk& w, State& st, const Instr& i) {
     const Flow flow = i.flow();
@@ -1094,6 +1110,10 @@ bool Analyzer::step(Walk& w, State& st, const Instr& i) {
             edge(w, w.ctx, next, EdgeKind::Fall, std::move(st), opposite(cond));
             return false;
         case Flow::Call: {
+            if (in_filler(w.at)) {
+                w.end = {End::Illegal};
+                return false;
+            }
             auto after = call(w, std::move(st), flow.to, next, std::nullopt);
             if (!after) return false;
             w.log.cut();
@@ -4850,11 +4870,35 @@ bool Analyzer::follow_stacks_off_ram() {
     return changed;
 }
 
+/// Whether what is at $38 is no routine: without any jump it runs into the handler of an interrupt.
+/// Mostly there are only zeros.
+bool Analyzer::runs_into_handler() const {
+    constexpr uint16_t VECTOR = 0x40;
+    const Kind handler{Kind::Interrupt, 0};
+    if (std::none_of(f.begin(), f.end(), [&](const Func& x) { return x.kind == handler; })) return false;
+    uint16_t at = 0x38;
+    while (at < VECTOR) {
+        const auto i = decode(loc(0, at), [&](uint16_t k) { return byte_near(loc(0, at), k); });
+        if (!i || i->flow().kind != Flow::Next) return false;
+        at = i->next_addr();
+    }
+    return true;
+}
+
 /// The byte that fills unused space is also the instruction `rst $38`. It only counts as code
 /// if the program is known to have a routine there. Returns whether that is new.
 bool Analyzer::find_routine_at_38() {
     constexpr uint8_t RST_38 = 0xFF;
-    if (calls_38 || rom->byte(0x38) == RST_38) return false;
+    if (nothing_at_38 || rom->byte(0x38) == RST_38) return false;
+    if (runs_into_handler()) {
+        nothing_at_38 = true;
+        for (const ScopeId s : live_scopes()) {
+            const auto& code = sc[s].instrs;
+            if (std::any_of(code.begin(), code.end(), [&](const Instr& i) { return in_filler(i.loc); })) rewalk(s);
+        }
+        return true;
+    }
+    if (calls_38) return false;
     for (const ScopeId s : live_scopes()) {
         if (!certain.contains(s) || sc[s].dead) continue;
         const auto& code = sc[s].instrs;

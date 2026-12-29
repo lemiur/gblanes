@@ -235,7 +235,9 @@ Decisions worth knowing:
   number is no address of code. If only some of its slots were seen and not where it starts,
   the entries in front of them count for this, too. The byte `$FF` fills unused space, but it is also `rst $38`.
   It counts as code if the program certainly calls that routine, and there are not two in a
-  row. A routine that takes its return address, like `rst $00` in many games, can have a table
+  row. Code that runs into eight or more of them is taken for data if that routine is walked inside
+  each caller. If what is at $38 runs into the interrupt handler at $40, there is no routine, and `$FF`
+  is never code. A routine that takes its return address, like `rst $00` in many games, can have a table
   behind each call. Those bytes do not speak against the code before.
 - If there are too many ways to an index to follow them all, the entries of a table between
   those that were found are read as well. For entries that also hold a bank, those that

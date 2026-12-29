@@ -666,7 +666,11 @@ std::optional<std::string> Report::end_text(ScopeId s) const {
                        show_loc(out->at);
             }
             return "the routine called here never returns";
-        case End::Illegal: return "illegal opcode: probably not code";
+        case End::Illegal:
+            if (const auto& code = a.sc[s].instrs; !code.empty() && a.in_filler(code.back().loc)) {
+                return a.nothing_at_38 ? "there is no routine at $38: probably not code" : "unused space from here on: probably not code";
+            }
+            return "illegal opcode: probably not code";
         case End::NoCode:
             for (const JumpId id : a.sc[s].jumps) {
                 const Jump& j = a.jumps[id];
@@ -2032,7 +2036,7 @@ std::string Report::summary() const {
         leads.size(), one, several, estimated, unknown);
 
     constexpr std::pair<End::Tag, const char*> TROUBLE[] = {
-        {End::Illegal, "lanes ran into illegal opcodes"},
+        {End::Illegal, "lanes ran into illegal opcodes or unused space"},
         {End::GaveUp, "scopes did not settle"},
         {End::NoCode, "lanes ran into RAM with unknown contents"},
     };

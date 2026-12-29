@@ -898,6 +898,9 @@ public:
     bool handler_came_before(const Site& s, Key k);
     std::vector<ScopeId> live_scopes() const;
     std::vector<JumpId> live_jumps() const;
+    bool in_filler(Loc at) const;
+    /// What is at $38 is no routine, so `rst $38` is never code.
+    bool nothing_at_38 = false;
     /// Whether a scope is where its routine starts, so that control can also
     /// come from the routine's callers.
     bool at_entry(const Scope& s) const { return s.ctx == 0 && s.loc == f[s.func].entry; }
@@ -1350,6 +1353,7 @@ private:
     std::vector<std::pair<SiteId, FuncId>> calls_off_ram() const;
     bool follow_stacks_off_ram();
     bool find_shared_returns();
+    bool runs_into_handler() const;
     bool find_routine_at_38();
     static constexpr uint32_t GUESS = 0x10000;
     FxMap<ScopeId, uint32_t> doubts() const;
