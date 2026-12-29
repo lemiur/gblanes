@@ -3013,7 +3013,7 @@ Found Analyzer::find_targets(JumpId id, const Solved& s, std::optional<uint16_t>
     if (jumble) note("the computed targets overlap");
     if (baseless) note("the code here was only reached through a guess");
     if (out.empty() && why.empty()) note("no value reaches it yet");
-    const bool all = !incomplete && !one_bank && bad == 0 && !cut && !unlimited && !dropped && !jumble && !baseless && !unsure && jump_row.empty() &&
+    const bool all = !incomplete && !one_bank && bad == 0 && !cut && !unlimited && !dropped && !jumble && !baseless && !unsure && !other_banks && jump_row.empty() &&
                      !s.half_guessed && half_changed_by == 0 && !s.assumed;
     const bool fits = !incomplete && !one_bank && bad == 0 && !cut && !dropped && !jumble && !baseless && !unsure && !out.empty();
     // Everything that a note above says speaks against it, except for the index.

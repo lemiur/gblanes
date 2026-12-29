@@ -727,6 +727,7 @@ going: they lead to more false code, with more jumps in it. These rules prevent 
   If every path to the jump has selected its bank like that, only these banks stay, however many
   fit, and also if there is known code at that address in another (`mainbank`). In one game the
   main program was there, and each far call got a copy of all of it.
+  Then the list is not `complete` (`fixedbank`).
   That is for the address that the path has stored itself. An address from a handler or another task
   goes with the bank that is stored along with it (`banks_of_others`, `bankpairs`), and also with the
   one of the path if any code stores the address alone (`bankstays`). In one game each far call got
