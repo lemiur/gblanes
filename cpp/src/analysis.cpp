@@ -6132,9 +6132,11 @@ bool Analyzer::resolve_jumps() {
         const auto fixed = ar.as_const(dest);
         if (fixed && (!in_switchable(*fixed) || ar.as_const(bank))) continue;
         // A small helper that jumps where its caller says is clearer when walked
-        // separately for each caller.
+        // separately for each caller. `push bc; ret` is one, too, if the caller says BC.
         const JumpKind kind = jumps[id].kind;
-        const bool steered = kind != JumpKind::Ret && sc[scope].ctx == 0;
+        const Node pair = ar.node(ar.eval(dest));
+        const bool handed = pair.op == Op::Concat && ar.node(pair.a).op == Op::In && is_register_pair(ar.node(pair.a), ar.node(pair.b));
+        const bool steered = (kind != JumpKind::Ret || handed) && sc[scope].ctx == 0;
         // The caller of code in RAM often has just put it there, or a part of it.
         const bool in_ram = kind == JumpKind::Vector || kind == JumpKind::Code;
         if (steered && certain.contains(scope) && f[func].kind.tag == Kind::Routine && !f[func].inlined &&
