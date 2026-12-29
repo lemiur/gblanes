@@ -727,6 +727,10 @@ going: they lead to more false code, with more jumps in it. These rules prevent 
   If every path to the jump has selected its bank like that, only these banks stay, however many
   fit, and also if there is known code at that address in another (`mainbank`). In one game the
   main program was there, and each far call got a copy of all of it.
+  That is for the address that the path has stored itself. An address from a handler or another task
+  goes with the bank that is stored along with it (`banks_of_others`, `bankpairs`), and also with the
+  one of the path if any code stores the address alone (`bankstays`). In one game each far call got
+  the addresses of all others, but in its own bank, and the analysis did not come to an end.
   If the address is not known either and there are more than 32 targets, that holds for each
   address that fits in several banks (`anybank`). A far call whose caller nobody knew led to
   371 places in one game. The code there gave 200 more jumps as many targets, and the analysis

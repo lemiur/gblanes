@@ -247,7 +247,7 @@ Words Analyzer::words() {
                     const E w = ar.bin(Op::Concat, *now.high, *now.low);
                     if (const auto v = ar.as_const(w)) {
                         stored_words.insert(*v);
-                        if (unsure && *unsure < GUESS) out.numbers[at].emplace_back(*v, s);
+                        out.numbers[at].push_back({*v, s, unsure && *unsure < GUESS});
                     }
                     auto& list = out.together[at];
                     if (!contains(list, std::pair(*now.low, *now.high))) list.emplace_back(*now.low, *now.high);
@@ -2269,6 +2269,51 @@ std::set<Loc> Analyzer::given_targets(JumpId id) {
     return out;
 }
 
+/// The bank that the jump goes to with what the code in `s` stores. Nothing if that is not known.
+std::optional<uint16_t> Analyzer::bank_along(const Jump& j, ScopeId s) {
+    FxMap<E, E> memo;
+    const auto stored = [&](E, const Node& n) -> std::optional<E> {
+        std::optional<E> out;
+        if (!is_symbol(n.op) || !is_mem(n.b)) return out;
+        const auto cells = leads.banks.alike(n.b);
+        for (const auto& [k, e] : sc[s].writes) {
+            if (!contains(cells, k)) continue;
+            const E v = ar.eval(e);
+            // Else there is no telling which of them belongs to the address.
+            if (out && *out != v) return std::nullopt;
+            out = v;
+        }
+        return out;
+    };
+    const auto n = ar.number(ar.subst(ar.eval(j.bank), memo, stored));
+    return n ? std::optional(rom->effective_bank(*n)) : std::nullopt;
+}
+
+/// The banks that go with addresses which the jump finds in two cells, but which no path to it has
+/// left there itself: a handler or another task has. What stores the bank along with the address says
+/// which one it is. `own` are those that the paths select, for another address, and they only count
+/// here if some code stores the address alone. Leaves out addresses of which nothing is known.
+std::map<uint16_t, std::set<uint16_t>> Analyzer::banks_of_others(const Jump& j, const std::set<uint16_t>& own) {
+    std::map<uint16_t, std::set<uint16_t>> out;
+    const Node word = ar.node(ar.eval(j.dest));
+    if (word.op != Op::Concat) return out;
+    const Node hi = ar.node(word.a), lo = ar.node(word.b);
+    if (!is_symbol(hi.op) || !is_symbol(lo.op) || !is_mem(lo.b) || hi.b != lo.b + 1) return out;
+    bool known = true;
+    const auto highs = selected_banks(word.a, false, false, &known), lows = selected_banks(word.b, false, false, &known);
+    if (!known) return out;
+    std::set<uint16_t> open;
+    for (const auto& [n, who, _] : in_any_bank(neighbors.numbers, lo.b)) {
+        if (!in_switchable(n) || (contains(highs, static_cast<uint16_t>(n >> 8)) && contains(lows, static_cast<uint16_t>(n & 0xFF)))) continue;
+        if (const auto bank = bank_along(j, who)) out[n].insert(*bank);
+        else open.insert(n);
+    }
+    for (auto& [n, banks] : out) {
+        if (open.contains(n)) banks.insert(own.begin(), own.end());
+    }
+    return out;
+}
+
 /// Those of the targets that code which is no guess stores as one number in the two cells that the
 /// jump reads, with that code. They are no mix-up of unrelated bytes, whatever else the search
 /// finds. But if such a number is no code, the cells are also used for something else. If the bank
@@ -2280,34 +2325,17 @@ std::map<Loc, std::vector<ScopeId>> Analyzer::stored_whole(const Jump& j, const 
     if (!is_symbol(hi.op) || !is_symbol(lo.op) || !is_mem(lo.b) || hi.b != lo.b + 1) return {};
     const auto numbers = in_any_bank(neighbors.numbers, lo.b);
     std::map<uint16_t, std::vector<ScopeId>> by;
-    for (const auto& [n, who] : numbers) {
+    for (const auto& [n, who, sure] : numbers) {
+        if (!sure) continue;
         if (n != 0 && !in_switchable(n) && !plausible(n) && !rejected.contains(n)) return {};
         by[n].push_back(who);
     }
-    const auto in_bank = [&](ScopeId s, uint16_t bank) {
-        FxMap<E, E> memo;
-        const auto stored = [&](E, const Node& n) -> std::optional<E> {
-            std::optional<E> out;
-            if (!is_symbol(n.op) || !is_mem(n.b)) return out;
-            const auto cells = leads.banks.alike(n.b);
-            for (const auto& [k, e] : sc[s].writes) {
-                if (!contains(cells, k)) continue;
-                const E v = ar.eval(e);
-                // Else there is no telling which of them belongs to the address.
-                if (out && *out != v) return std::nullopt;
-                out = v;
-            }
-            return out;
-        };
-        const auto n = ar.number(ar.subst(ar.eval(j.bank), memo, stored));
-        return n && rom->effective_bank(*n) == bank;
-    };
     std::map<Loc, std::vector<ScopeId>> out;
     for (const Loc t : found) {
         const auto same = by.find(addr_of(t));
         if (same == by.end()) continue;
         std::vector<ScopeId> who = same->second;
-        if (is_banked(t)) std::erase_if(who, [&](ScopeId s) { return !in_bank(s, static_cast<uint16_t>(bank_of(t))); });
+        if (is_banked(t)) std::erase_if(who, [&](ScopeId s) { return bank_along(j, s) != static_cast<uint16_t>(bank_of(t)); });
         if (!who.empty()) out.emplace(t, std::move(who));
     }
     return out;
@@ -2703,11 +2731,15 @@ Found Analyzer::find_targets(JumpId id, const Solved& s, std::optional<uint16_t>
     bool selected = true;
     std::set<uint16_t> own, in_own;
     for (const uint16_t b : selected_banks(jumps[id].bank, false, false, &selected)) own.insert(rom->effective_bank(b));
+    const auto others = selected ? banks_of_others(jumps[id], own) : std::map<uint16_t, std::set<uint16_t>>{};
     for (const auto& [t, _] : out) {
         if (selected && own.contains(static_cast<uint16_t>(bank_of(t)))) in_own.insert(addr_of(t));
     }
     other_banks = std::erase_if(out, [&](const auto& t) {
-        return is_banked(t.first) && in_own.contains(addr_of(t.first)) && !own.contains(static_cast<uint16_t>(bank_of(t.first)));
+        const uint16_t bank = static_cast<uint16_t>(bank_of(t.first));
+        const auto along = others.find(addr_of(t.first));
+        if (is_banked(t.first) && along != others.end()) return !along->second.contains(bank);
+        return is_banked(t.first) && in_own.contains(addr_of(t.first)) && !own.contains(bank);
     }) > 0;
     if (incomplete && direct > (addresses.size() == 1 ? 4u : 32u)) {
         const auto likely = selected_banks(jumps[id].bank);

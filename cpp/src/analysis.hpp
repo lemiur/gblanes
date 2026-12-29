@@ -609,8 +609,13 @@ using Stores = FxMap<Key, std::vector<E>>;
 /// is stored over is in none of them.
 struct Words {
     FxMap<Key, std::vector<std::pair<E, E>>> together;
-    /// Those of them that are numbers, with the code that stores them if it is no guess.
-    FxMap<Key, std::vector<std::pair<uint16_t, ScopeId>>> numbers;
+    /// Those of them that are numbers, with the code that stores them, and whether that is no guess.
+    struct Number {
+        uint16_t value;
+        ScopeId who;
+        bool sure;
+    };
+    FxMap<Key, std::vector<Number>> numbers;
     FxMap<Key, std::vector<E>> without_next, without_previous;
     /// Values stored through pointers that can change one half of the word at a cell, and never
     /// the other one: the low half, or the high one.
@@ -1477,6 +1482,8 @@ private:
     std::vector<uint16_t> selected_banks(E bank, bool callers = false, bool before_calls = false, bool* all = nullptr);
     std::vector<uint16_t> banks_before_calls(JumpId id);
     std::set<Loc> given_targets(JumpId id);
+    std::optional<uint16_t> bank_along(const Jump& j, ScopeId s);
+    std::map<uint16_t, std::set<uint16_t>> banks_of_others(const Jump& j, const std::set<uint16_t>& own);
     std::map<Loc, std::vector<ScopeId>> stored_whole(const Jump& j, const std::set<Loc>& found);
     size_t drop_half_cleared(Targets& out, const std::set<Loc>& nonsense) const;
     Found find_targets(JumpId id, const Solved& s, std::optional<uint16_t> one_bank = std::nullopt);
