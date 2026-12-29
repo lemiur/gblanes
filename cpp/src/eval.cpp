@@ -1201,6 +1201,34 @@ std::optional<uint16_t> Analyzer::table_base(E addr) const {
     return fine ? std::optional(off) : std::nullopt;
 }
 
+/// How far the entries of a table are apart, if one number selects them: `x * 16 + c`. 0 if that is
+/// not known.
+uint32_t Analyzer::table_stride(E addr) const {
+    constexpr uint32_t MAX_RECORD = 0x40;
+    const auto index = ar.base_offset(addr).first;
+    if (!index) return 0;
+    // What `Arena::scale` takes for a number of its own has to be the same everywhere.
+    std::optional<E> number;
+    std::vector<E> todo{*index};
+    while (!todo.empty()) {
+        const E e = todo.back();
+        todo.pop_back();
+        const Node n = ar.node(e);
+        switch (n.op) {
+            case Op::Const: break;
+            case Op::Add: case Op::Add16: case Op::Concat:
+                todo.push_back(n.b);
+                [[fallthrough]];
+            case Op::Shl: case Op::Rlc: case Op::Lo: case Op::And: todo.push_back(n.a); break;
+            default:
+                if (number.value_or(e) != e) return 0;
+                number = e;
+        }
+    }
+    const uint32_t by = ar.scale(*index);
+    return by <= MAX_RECORD ? by : 0;
+}
+
 /// Where a table starts if the program works out only the low byte of the slot: `x * 2 + c`
 /// next to a known high byte. A carry out of that sum is a way of its own.
 uint16_t Analyzer::table_in_page(E addr) const {
@@ -1237,7 +1265,11 @@ Solved Analyzer::solve(const std::vector<E>& roots, const Conds& conds, const St
         if (!read) {
             out.base = base;
             // Without a start, the start is still one of the symbols in the index.
-            if (base) out.stride = ar.scale(*index);
+            if (base) {
+                out.stride = table_stride(addr);
+                // A sum of several numbers can also select what is between two records.
+                if (const uint32_t by = ar.scale(*index); out.stride == 0 && by <= 8) out.stride = by;
+            }
         }
         one_base = one_base && out.base == base;
         read = true;
@@ -1694,6 +1726,9 @@ uint16_t Analyzer::entry(Loc at, bool high_first) const {
     return static_cast<uint16_t>(rom->byte(at) | rom->byte(high_first ? at - 1 : at + 1) << 8);
 }
 
+/// How many bytes of a table are read at most: as far as a byte can select, or a bit more.
+static uint32_t longest_table(uint32_t stride) { return stride == 2 ? 0x200 : std::max<uint32_t>(0x300, stride * 0x100); }
+
 /// Whether a table seems to go on at `at`: a good entry, and at most one of the next
 /// four is not in use.
 template <class F>
@@ -1731,7 +1766,7 @@ Loc Analyzer::table_end(Loc start, bool high_first, JumpId id, bool own_bank, bo
         if (code_at(slot) || !usable(slot)) break;
         ends_at(slot);
     }
-    while (addr_of(at) < 0x7FFF && at < end && at - start < 0x200) {
+    while (addr_of(at) < 0x7FFF && at < end && at - start < longest_table(2)) {
         if (at != start && starts_table(at)) break;
         // Where code starts, the table is over. But if that code is only a guess and
         // the table goes on well, it is the code that must be wrong.
@@ -1765,14 +1800,14 @@ static bool never_code(uint16_t a) {
 /// The same for entries of more than two bytes, whose targets are only known from
 /// the values found so far.
 Loc Analyzer::wide_table_end(Loc start, uint32_t stride, bool high_first, const Table& table, JumpId id) {
-    Loc last = start;
+    Loc last = start, end = UINT32_MAX;
     int holes = 0;
     // Where the address is stored as it is, an index that does not occur can be looked up.
     const bool plain = std::all_of(table.begin(), table.end(), [&](const auto& row) {
         const uint16_t here = entry(row.first, high_first);
         return std::all_of(row.second.begin(), row.second.end(), [&](const auto& t) { return addr_of(t.first) == here; });
     });
-    for (Loc at = start; at - start < 0x300 && holes < 4 && (at == start || !starts_table(at)); at += stride) {
+    for (Loc at = start; at < end && at - start < longest_table(stride) && holes < 4 && (at == start || !starts_table(at)); at += stride) {
         // The other bytes of an entry can be on either side.
         if (at != start) {
             const auto code = code_starts(at - stride + 2, at + 1, id);
@@ -1791,6 +1826,10 @@ Loc Analyzer::wide_table_end(Loc start, uint32_t stride, bool high_first, const 
         if (std::any_of(tos.begin(), tos.end(), [&](const auto& t) { return plausible(t.first); })) {
             last = at;
             holes = 0;
+            // The code that the table leads to is often right behind it.
+            for (const auto& [to, _] : tos) {
+                if (to > at && bank_of(to) == bank_of(at)) end = std::min(end, to);
+            }
         } else if (std::all_of(tos.begin(), tos.end(), [](const auto& t) { return never_code(addr_of(t.first)); })) {
             // Not an address at all, and not an unused entry either.
             break;
@@ -2626,7 +2665,7 @@ Found Analyzer::find_targets(JumpId id, const Solved& s, std::optional<uint16_t>
     };
     // Entries are two bytes apart, or more if they also hold a bank.
     uint32_t stride = 0;
-    if (s.stride >= 3 && s.stride <= 8) {
+    if (s.stride >= 3) {
         stride = s.stride;
     } else {
         std::optional<Loc> prev;
@@ -2706,11 +2745,13 @@ Found Analyzer::find_targets(JumpId id, const Solved& s, std::optional<uint16_t>
     bool cut = behind;
     // A slot within the table that holds no code, not only one behind its end.
     bool holes = false;
+    // Records that one number selects are one table, however far the last ones are away.
+    const bool one_table = stride > 2 && stride == s.stride && s.base && s.bases.size() <= 1;
     std::optional<std::pair<Loc, Loc>> limit;  // first and last usable slot
     size_t entries = 0;
     const Targets without_table = out;
     for (const auto& [at, tos] : table) {
-        if (!limit || at > limit->first + 0x200 || (at > limit->first && (s.bases.contains(addr_of(at)) || begins.contains(at)))) {
+        if (!limit || (at > limit->first + 0x200 && !one_table) || (at > limit->first && (s.bases.contains(addr_of(at)) || begins.contains(at)))) {
             const Loc known = tables.at(id).at;
             Loc start = begins.contains(at) ? at : !limit && at < known + 0x200 ? known : at;
             // If the index starts at 1, the program computes with an address in front of the
@@ -2745,6 +2786,19 @@ Found Analyzer::find_targets(JumpId id, const Solved& s, std::optional<uint16_t>
     std::map<uint16_t, int> count;
     for (const auto& [t, _] : out) count[addr_of(t)]++;
     const bool unsure = std::any_of(count.begin(), count.end(), [](const auto& c) { return c.second > 1; });
+    // If not all values are known, and the same slots were read in several banks, only one of them has
+    // the table, and nothing says which. A bank where no slot leads to code has none.
+    std::map<uint16_t, uint32_t> bank_of_slot;
+    std::set<uint32_t> with_code;
+    for (const auto& [at, tos] : table) {
+        if (std::any_of(tos.begin(), tos.end(), [&](const auto& t) { return plausible(t.first); })) with_code.insert(bank_of(at));
+    }
+    const bool open = incomplete || (s.half_changed & AFTER_CALL) != 0;
+    const bool several_tables = open && std::any_of(table.begin(), table.end(), [&](const auto& row) {
+        if (!with_code.contains(bank_of(row.first))) return false;
+        const auto [known, fresh] = bank_of_slot.try_emplace(addr_of(row.first), bank_of(row.first));
+        return !fresh && known->second != bank_of(row.first);
+    });
     // A target is only proven if every computed value was a usable one.
     const bool guess = cut || unlimited || bad > 0 || s.assumed || other_banks;
     // Where a guess was wrong, the code is not code and the stack is not a stack,
@@ -2758,7 +2812,7 @@ Found Analyzer::find_targets(JumpId id, const Solved& s, std::optional<uint16_t>
         // An address the program itself stored as a word is not a mix-up of
         // unrelated bytes.
         const bool stored = is_ret && direct_targets.contains(t) && stored_words.contains(addr_of(t));
-        if (one_bank || count[addr_of(t)] > 1 || (guess && direct > 0 && !stored && jump_row.empty())) {
+        if (one_bank || several_tables || count[addr_of(t)] > 1 || (guess && direct > 0 && !stored && jump_row.empty())) {
             proof = Proof::Guess;
         } else if (guess || !jump_row.empty()) {
             proof = Proof::Likely;
@@ -2806,7 +2860,7 @@ Found Analyzer::find_targets(JumpId id, const Solved& s, std::optional<uint16_t>
     if ((half_changed_by & BEFORE_CALL) != 0) note("a handler can have stored something else before a call with interrupts off, and that was left out");
     if ((half_changed_by & AFTER_CALL) != 0) note("it depends on a call that can also return in a way that was not found");
     if (other_banks) note("several banks are possible, and those that nothing else speaks for were left out");
-    else if (unsure) note("several banks are possible");
+    else if (unsure || several_tables) note("several banks are possible");
     if (!s.stuck.empty()) {
         std::string names;
         int n = 0;

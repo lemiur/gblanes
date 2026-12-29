@@ -880,8 +880,9 @@ E Arena::simplify(Op op, E a, E b, E c) {
 }
 
 /// The terms of a sum of bytes, and its constant part. Nothing if there are too
-/// many.
+/// many: `x * 5` is five of them.
 std::optional<std::pair<std::vector<E>, uint16_t>> Arena::terms(E root) const {
+    constexpr size_t MAX_TERMS = 32;
     std::vector<E> out, todo{root};
     unsigned k = 0;
     while (!todo.empty()) {
@@ -896,7 +897,7 @@ std::optional<std::pair<std::vector<E>, uint16_t>> Arena::terms(E root) const {
         } else {
             out.push_back(e);
         }
-        if (out.size() + todo.size() > 6) return std::nullopt;
+        if (out.size() + todo.size() > MAX_TERMS) return std::nullopt;
     }
     return std::pair(std::move(out), static_cast<uint16_t>(k & 0xFF));
 }

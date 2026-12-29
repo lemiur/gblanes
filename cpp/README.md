@@ -201,6 +201,16 @@ If the index is not known, each table that the paths bring is read to its end (`
 The sets can lose which slot a value was read from, for example if the bank is not known. If such
 a table ends where code starts, only the values of its entries count (`secondpage`). That code
 must be there without any target of this jump (`code_without`).
+How long a row is comes from the slots that were found, if that is 8 bytes at most. If a single number
+selects the row, its factor in the address says it (`table_stride`): then rows of 16 bytes work, too,
+and all of them are one table (`knownrecords`). Taken for a table of addresses two bytes apart, the rest of each row
+gave targets that were likely, and real code that was only a guess gave way to them (`bigrecords`).
+The start of the table is found as well if the program works out both bytes of the address by itself.
+The index is in a sum several times then (`Arena::terms`). Such a table also ends where the code
+starts that one of its rows leads to (`ownrecords`).
+If the bank is not known, the same slots are read in each bank that is possible. Only one of these
+tables is there, and if not all values are known, nothing says which: all targets are guesses then.
+A bank where no slot leads to code does not count (`wrongbank`).
 With an index that starts at 1, the program computes with an address in front of the table. If the
 rows have more than two bytes and a routine starts and ends in the first one, the table starts
 behind it (`routine_before`, `fromone`). If the code goes on there, the table is over.

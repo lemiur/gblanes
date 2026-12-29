@@ -972,6 +972,7 @@ public:
     /// Where a table starts, if its address is a constant plus an index.
     std::optional<uint16_t> table_base(E addr) const;
     uint16_t table_in_page(E addr) const;
+    uint32_t table_stride(E addr) const;
 
     // ----- Text (output.cpp) -----
 
