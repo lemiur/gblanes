@@ -815,7 +815,8 @@ void Report::disassembly(std::ostream& to) const {
         "; Values assume that a store \"at anywhere\", \"at about ...\" or at more than 8192 addresses does not hit a\n"
         "; cell with a known value, and that one which goes on from work RAM into its copy at $E000 does not get that far.\n"
         "; Reads that depend on that say \"if loc did not change it\". The lists of jump targets and of the interrupts that can be\n"
-        "; enabled assume it, too, and do not say so.\n"
+        "; enabled assume it, too, and do not say so. A store that could be anywhere from $FF00 to $FFFF is taken not to\n"
+        "; enable an interrupt.\n"
         "; They also assume that what was stored through a pointer that could be anywhere, or in ROM as well as in RAM, is read\n"
         "; back unchanged, and that a stack is in RAM if the stack pointer is not known.\n"
         "; [X]@loc#2: another reading (or call) by the instruction at loc.  X@loc'2: in one copy of a routine walked inside its\n"
@@ -1996,7 +1997,7 @@ std::string Report::summary() const {
     put(o, "{} loops, {} of them run in full\n", loops.size(), fixed);
     std::vector<std::string> ints;
     for (const Func& x : a.f) {
-        if (x.kind.tag == Kind::Interrupt) ints.push_back(INTERRUPTS[x.kind.n]);
+        if (x.kind.tag == Kind::Interrupt && !x.retired) ints.push_back(INTERRUPTS[x.kind.n]);
     }
     put(o, "Interrupts that can be enabled: {}\n",
         ints.empty() ? "none" : join(ints, ", ", [](const std::string& x) { return x; }));

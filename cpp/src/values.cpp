@@ -635,6 +635,12 @@ Values::Values(Analyzer& analyzer, const Stores& stores) : a(analyzer), ar(analy
     const auto note_low_byte = [&](E addr) {
         const auto base = ar.base_offset(addr).first;
         if (!base || ar.node(*base).op != Op::Concat || atom(*base)) return;
+        // The last page has the registers of the hardware and `IE`, so there it matters most. On a page
+        // of work RAM, an index without a limit is recognized because it can be all of the page (see
+        // `only_in_general`). If it was followed in steps, it would look like something that is known.
+        constexpr uint16_t LAST_PAGE = 0xFF;
+        const auto page = ar.as_const(ar.node(*base).a);
+        if (page && *page != LAST_PAGE) return;
         low_bytes.insert_all(ar.symbols(ar.node(*base).b));
     };
     for (const ScopeId s : a.live_scopes()) {
@@ -2327,7 +2333,7 @@ bool Values::may_be_old(ScopeId s, E e) {
                         // Only those that count everywhere else, too.
                         const auto* to = a.pointers.get({stored_in[p], pointers[p].addr});
                         const auto is_hit = [&](Key k) { return to->cells.contains(k); };
-                        if (to && std::any_of(same.begin(), same.end(), is_hit)) todo.push_back(pointers[p].val);
+                        if (to && to->reach.can_enable() && std::any_of(same.begin(), same.end(), is_hit)) todo.push_back(pointers[p].val);
                     }
                 }
                 if (n.op == Op::Vol) {

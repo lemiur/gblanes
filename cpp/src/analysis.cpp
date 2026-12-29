@@ -3853,7 +3853,7 @@ FxSet<ScopeId> Analyzer::find_real() const {
     FxSet<ScopeId> out;
     std::vector<ScopeId> todo;
     for (const Func& x : f) {
-        if (x.kind.tag != Kind::Routine && !x.guess) todo.push_back(x.first());
+        if (x.kind.tag != Kind::Routine && !x.retired && !x.guess) todo.push_back(x.first());
     }
     while (!todo.empty()) {
         const ScopeId s = todo.back();
@@ -4379,6 +4379,7 @@ bool Analyzer::add_interrupts() {
     // What certain code enables, and what any code does.
     unsigned sure = 0, mask = 0;
     hard_enables.clear();
+    enabled_by_paths = 0;
     if (ei) {
         if (const auto* vals = run_writes.get(IE)) {
             for (const uint8_t v : *vals) mask |= v;
@@ -4399,10 +4400,16 @@ bool Analyzer::add_interrupts() {
         }
         // The others count once `Values` has said what they store. Until then, there may be a handler
         // missing, but none that is never used.
+        enabled_by_paths = static_cast<uint8_t>(sure | mask);
         sure |= enabled_by_sets.sure;
         mask |= sure | enabled_by_sets.all;
         for (Func& x : f) {
-            if (x.kind.tag == Kind::Interrupt) x.guess = (sure >> x.kind.n & 1) == 0;
+            if (x.kind.tag != Kind::Interrupt) continue;
+            x.guess = (sure >> x.kind.n & 1) == 0;
+            if (!x.retired || (mask >> x.kind.n & 1) == 0) continue;
+            x.retired = false;
+            rewalk(x.first());
+            changed = true;
         }
         for (uint8_t n = 0; n < 5; n++) {
             const Kind kind{Kind::Interrupt, n};
@@ -4420,7 +4427,7 @@ bool Analyzer::add_interrupts() {
     fresh_handlers.enabled = mask & 0x1F;
     maybe_lost = {};
     for (const Func& x : f) {
-        if (x.kind.tag != Kind::Interrupt || !x.summary) continue;
+        if (x.kind.tag != Kind::Interrupt || x.retired || !x.summary) continue;
         const uint8_t bit = static_cast<uint8_t>(1u << x.kind.n);
         const FuncId id = static_cast<FuncId>(&x - f.data());
         for (Key r = 0; r < reg::SP; r++) {
@@ -4471,7 +4478,7 @@ bool Analyzer::add_interrupts() {
     // interrupted. Then everything that it stores on any way counts.
     uint8_t open = 0;
     for (const Func& x : f) {
-        if (x.kind.tag != Kind::Interrupt || x.summary) continue;
+        if (x.kind.tag != Kind::Interrupt || x.retired || x.summary) continue;
         const bool ends = std::any_of(x.scopes.begin(), x.scopes.end(), [&](ScopeId s) {
             const End::Tag end = sc[s].end.tag;
             return sc[s].entry && !sc[s].dead && (end == End::Unbalanced || end == End::Unresolved);
@@ -4508,12 +4515,32 @@ bool Analyzer::add_interrupts() {
     return use_handlers(std::move(fresh_handlers)) || changed;
 }
 
+/// Take out the handlers of interrupts that nothing enables. In the first passes there is wrong code,
+/// or code whose callers are not found yet, and what that stores can be anything. Returns whether
+/// there was one. If one comes back again and again, it stays.
+bool Analyzer::withdraw_handlers(uint8_t enabled) {
+    constexpr uint8_t MAX_WITHDRAWN = 2;
+    bool changed = false;
+    for (FuncId id = 0; id < f.size(); id++) {
+        Func& x = f[id];
+        if (x.kind.tag != Kind::Interrupt || x.retired || (enabled >> x.kind.n & 1) != 0) continue;
+        // The program can also call it.
+        if (x.withdrawn >= MAX_WITHDRAWN || !x.callers.empty()) continue;
+        x.withdrawn++;
+        reset(id);
+        x.retired = true;
+        x.summary.reset();
+        changed = true;
+    }
+    return changed;
+}
+
 /// Work out what is stored in `IE` where that is hard: by code that has saved it and puts it back,
 /// and through pointers that can lead there. That is made of numbers and of what was there before, or
 /// in the cells where it was saved. So a bit can only be set if one of the numbers has it: start
 /// with none and go on until there is no new one. Everything else is left to `Values`. If it can be
-/// what a cell held before anything was stored there, it can be anything. Returns whether that says
-/// something else than before.
+/// what a cell held before anything was stored there, it can be anything. Not all stores through
+/// pointers count: see `Ranges::can_enable`. Returns whether anything is different from before.
 bool Analyzer::find_enabled(Values& v) {
     constexpr Key IE = mem_key(0, 0xFFFF);
     constexpr uint8_t ALL = 0xFF;
@@ -4527,7 +4554,7 @@ bool Analyzer::find_enabled(Values& v) {
     for (const ScopeId s : live) {
         for (const auto& [addr, val] : sc[s].wild_values) {
             const Pointer* p = pointers.get({s, addr});
-            if (p && !p->cells.empty()) wild.push_back({s, addr, ar.eval(val), &p->cells});
+            if (p && p->reach.can_enable() && !p->cells.empty()) wild.push_back({s, addr, ar.eval(val), &p->cells});
         }
     }
     struct Cell {
@@ -4615,7 +4642,8 @@ bool Analyzer::find_enabled(Values& v) {
         now.all |= enabled_by_sets.all;
         now.sure |= enabled_by_sets.sure;
     }
-    if (now == enabled_by_sets) return false;
+    const bool changed = withdraw_handlers(enabled_by_paths | now.all);
+    if (now == enabled_by_sets) return changed;
     enabled_changed++;
     enabled_by_sets = now;
     return true;
@@ -4906,7 +4934,7 @@ void Analyzer::find_certain() {
     FxSet<ScopeId> seen, ways;
     std::vector<ScopeId> todo;
     for (const Func& x : f) {
-        if (x.kind.tag != Kind::Routine && !x.guess) todo.push_back(x.first());
+        if (x.kind.tag != Kind::Routine && !x.retired && !x.guess) todo.push_back(x.first());
     }
     while (!todo.empty()) {
         const ScopeId s = todo.back();
@@ -5045,7 +5073,7 @@ bool Analyzer::follow_stacks_off_ram() {
 bool Analyzer::runs_into_handler() const {
     constexpr uint16_t VECTOR = 0x40;
     const Kind handler{Kind::Interrupt, 0};
-    if (std::none_of(f.begin(), f.end(), [&](const Func& x) { return x.kind == handler; })) return false;
+    if (std::none_of(f.begin(), f.end(), [&](const Func& x) { return x.kind == handler && !x.retired; })) return false;
     uint16_t at = 0x38;
     while (at < VECTOR) {
         const auto i = decode(loc(0, at), [&](uint16_t k) { return byte_near(loc(0, at), k); });
@@ -5104,7 +5132,7 @@ FxMap<ScopeId, uint32_t> Analyzer::doubts() const {
     };
     // Interrupts that depend on a guess are worth less than any other code.
     for (const Func& x : f) {
-        if (x.kind.tag != Kind::Routine) todo[x.guess ? GUESS << 12 : 0].push_back(x.first());
+        if (x.kind.tag != Kind::Routine && !x.retired) todo[x.guess ? GUESS << 12 : 0].push_back(x.first());
     }
     while (!todo.empty()) {
         const auto first = todo.begin();
@@ -5194,7 +5222,7 @@ FxSet<ScopeId> Analyzer::reached_directly() const {
     FxSet<ScopeId> out;
     std::vector<ScopeId> todo;
     for (const Func& x : f) {
-        if (x.kind.tag != Kind::Routine && !x.guess) todo.push_back(x.first());
+        if (x.kind.tag != Kind::Routine && !x.retired && !x.guess) todo.push_back(x.first());
     }
     while (!todo.empty()) {
         const ScopeId s = todo.back();
@@ -5321,7 +5349,7 @@ Analyzer::Weighed Analyzer::by_doubt(std::optional<Loc> without) const {
     };
     std::map<uint32_t, Level> todo;
     for (const Func& x : f) {
-        if (x.kind.tag != Kind::Routine) todo[x.guess ? GUESS << 12 : 0].sure.push_back({x.first()});
+        if (x.kind.tag != Kind::Routine && !x.retired) todo[x.guess ? GUESS << 12 : 0].sure.push_back({x.first()});
     }
     // The least doubt about an instruction that starts at an address, or that goes on there.
     FxMap<Loc, uint32_t> starts, inside;

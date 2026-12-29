@@ -210,6 +210,17 @@ public:
     /// Whether these addresses are few enough that a store to one of them counts as a
     /// store that can hit each of them. The listing says that others do not count.
     bool few() const { return count <= (certain() ? MAX_REACH : MAX_GUESSED); }
+    /// Whether a store there says something about which interrupts are enabled: not if it is an
+    /// estimate, and not if it could be on every register of the hardware. No program stores the
+    /// same thing in all of them, so then nothing is known about the lower half of the address.
+    bool can_enable() const {
+        constexpr uint32_t FIRST = 0xFF00, LAST = 0xFFFF;
+        if (!certain()) return false;
+        for (uint32_t x = FIRST; x <= LAST; x++) {
+            if (!contains(static_cast<uint16_t>(x))) return true;
+        }
+        return false;
+    }
     /// The areas of memory these addresses are in, one bit for each.
     uint16_t areas() const;
     /// Whether these addresses go on from work RAM into its copy, for more than a page. Where a loop

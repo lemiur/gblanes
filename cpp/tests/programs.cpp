@@ -2039,6 +2039,29 @@ void what_was_never_saved_enables_anything() {
         branches(r, {"NotYet"}, {});
     }
 }
+void estimates_enable_nothing() {
+    const Result r = analyze("aboutenable");
+    r.has("at about $FF90-$FFFF\n");
+    r.has("Interrupts that can be enabled: VBlank\n");
+    r.only_reached({"Stored"}, {"Timer"});
+}
+void an_index_without_a_limit_is_one_in_steps_too() {
+    const Result r = analyze("stepindex");
+    check(r.text.find("not certain that this is what is here") == std::string::npos, "the store counts for the code");
+    branches(r, {}, {{"Same", -2}});
+}
+void stores_on_every_register_enable_nothing() {
+    const Result r = analyze("untilequal");
+    r.has("at $FF00-$FFFF\n");
+    r.has("Interrupts that can be enabled: VBlank\n");
+    r.only_reached({"Stored"}, {"Timer"});
+}
+void handlers_that_nothing_enables_are_taken_out() {
+    // Only code that is not reached after all would enable the timer.
+    const Result r = analyze("gonehandler");
+    r.has("Interrupts that can be enabled: VBlank\n");
+    r.only_reached({"First", "Second", "Third"}, {"Never", "Timer"});
+}
 void interrupts_can_be_enabled_through_a_pointer() {
     const Result r = analyze("latemask");
     r.has("Interrupts that can be enabled: VBlank, LCD, Timer\n");
@@ -2047,7 +2070,7 @@ void interrupts_can_be_enabled_through_a_pointer() {
 }
 
 void json_is_well_formed() {
-    for (const std::string name : {"merge", "calls", "hram", "states", "tables", "banks", "ints", "openend", "lostway", "lostends", "openindex", "longhalves", "longknown", "bigrecords", "knownrecords", "ownrecords", "wrongbank", "records", "edgetable", "walkedtoooften", "fillwalk", "nothingat38", "longat38", "pushjump", "stack", "openreturn", "lastround", "counted", "everyround", "far", "ramtable", "unread", "pointers", "bounds", "byhand", "tableend", "copies", "contradict", "rounds", "halfpatch", "alias", "polls", "repeats", "wide", "handover", "shared", "turns", "twocopies", "rambanks", "rammode", "quiet", "clobber", "scratch", "copyloop", "doubts", "noreturn", "hook", "workbank", "readback", "pushedback", "overread", "otherbank", "nested", "helper", "checked", "oldbank", "chain", "onehalf", "whichtable", "jumprow", "gaps", "shifted", "filler", "manychecks", "joined", "comeback", "twotasks", "between", "notask", "apart", "cleared", "mixture", "softreset", "regptr", "halfbytes", "halfjump", "halfstack", "echo", "echobank", "echojump", "echopair", "pastram", "planted", "maybenull", "inorder", "slots", "interrupted", "halfbyte", "eitherhalf", "otherway", "latehit", "afterdi", "passedon", "taskword", "preempt", "aftercall", "taskturns", "anybyte", "newstart", "guessedway", "bankzero", "scenes", "offsets", "behind", "twopages", "secondpage", "carrytable", "carrylater", "databehind", "chosen", "inside", "operand", "after", "saved", "stub", "farcall", "recovered", "masked", "farback", "sharedret", "deepret", "smashed", "partly", "laterway", "commands", "unevenret", "nextstate", "hiddenstore", "movedback", "roundabout", "latejump", "latecond", "insidetext", "latecall", "condret", "toomany", "evenly", "nostack", "anybank", "ownbank", "fixedbank", "mainbank", "eitherbank", "idleway", "badcallee", "manycalls", "somecopies", "noreset", "fromone", "luck", "nullslot", "operands", "versions", "rehook", "overlaid", "overwritten", "builtup", "buffer", "bitops", "pastend", "reused", "handed", "unrolled", "aimed", "array", "restless", "unsure", "picture", "picturehook", "behindcall", "carries", "outdated", "lookups", "swing", "anyorder", "instep", "instep2", "instep3", "instep4", "instep5", "instep6", "twonotes", "midway", "halves", "sharedend", "bankword", "lonehalf", "runastray", "midloop", "noram", "waitbank", "callersbank", "neverway", "stepbystep", "pointedword", "lookbetween", "wholeword", "withbank", "bankpairs", "bankstays", "behindguess", "lowzero", "firsttime", "selfmade", "blamed", "guessedstack", "neverset", "nevertested", "stackloop", "oldstack", "somestack", "maybestack", "globals", "leftout", "handleruse", "readspage", "readsall", "jumpsaway", "bankuse", "lowloop", "saveints", "otherints", "startvalue", "startsaved", "latemask", "savedabove", "nohandlerlimit", "lowhanded", "anypage"}) {
+    for (const std::string name : {"merge", "calls", "hram", "states", "tables", "banks", "ints", "openend", "lostway", "lostends", "openindex", "longhalves", "longknown", "bigrecords", "knownrecords", "ownrecords", "wrongbank", "records", "edgetable", "walkedtoooften", "fillwalk", "nothingat38", "longat38", "pushjump", "stack", "openreturn", "lastround", "counted", "everyround", "far", "ramtable", "unread", "pointers", "bounds", "byhand", "tableend", "copies", "contradict", "rounds", "halfpatch", "alias", "polls", "repeats", "wide", "handover", "shared", "turns", "twocopies", "rambanks", "rammode", "quiet", "clobber", "scratch", "copyloop", "doubts", "noreturn", "hook", "workbank", "readback", "pushedback", "overread", "otherbank", "nested", "helper", "checked", "oldbank", "chain", "onehalf", "whichtable", "jumprow", "gaps", "shifted", "filler", "manychecks", "joined", "comeback", "twotasks", "between", "notask", "apart", "cleared", "mixture", "softreset", "regptr", "halfbytes", "halfjump", "halfstack", "echo", "echobank", "echojump", "echopair", "pastram", "planted", "maybenull", "inorder", "slots", "interrupted", "halfbyte", "eitherhalf", "otherway", "latehit", "afterdi", "passedon", "taskword", "preempt", "aftercall", "taskturns", "anybyte", "newstart", "guessedway", "bankzero", "scenes", "offsets", "behind", "twopages", "secondpage", "carrytable", "carrylater", "databehind", "chosen", "inside", "operand", "after", "saved", "stub", "farcall", "recovered", "masked", "farback", "sharedret", "deepret", "smashed", "partly", "laterway", "commands", "unevenret", "nextstate", "hiddenstore", "movedback", "roundabout", "latejump", "latecond", "insidetext", "latecall", "condret", "toomany", "evenly", "nostack", "anybank", "ownbank", "fixedbank", "mainbank", "eitherbank", "idleway", "badcallee", "manycalls", "somecopies", "noreset", "fromone", "luck", "nullslot", "operands", "versions", "rehook", "overlaid", "overwritten", "builtup", "buffer", "bitops", "pastend", "reused", "handed", "unrolled", "aimed", "array", "restless", "unsure", "picture", "picturehook", "behindcall", "carries", "outdated", "lookups", "swing", "anyorder", "instep", "instep2", "instep3", "instep4", "instep5", "instep6", "twonotes", "midway", "halves", "sharedend", "bankword", "lonehalf", "runastray", "midloop", "noram", "waitbank", "callersbank", "neverway", "stepbystep", "pointedword", "lookbetween", "wholeword", "withbank", "bankpairs", "bankstays", "behindguess", "lowzero", "firsttime", "selfmade", "blamed", "guessedstack", "neverset", "nevertested", "stackloop", "oldstack", "somestack", "maybestack", "globals", "leftout", "handleruse", "readspage", "readsall", "jumpsaway", "bankuse", "lowloop", "saveints", "otherints", "startvalue", "startsaved", "latemask", "savedabove", "nohandlerlimit", "lowhanded", "anypage", "gonehandler", "aboutenable", "untilequal", "stepindex"}) {
         std::string open;
         bool text = false, escaped = false;
         for (const char c : analyze(name).json) {
@@ -2112,7 +2135,7 @@ int main(int argc, char** argv) {
                       TEST(cells_with_a_fixed_address_have_a_name), TEST(hardware_registers_have_a_name), TEST(numbers_are_not_taken_for_addresses),
                       TEST(names_are_listed_for_programs),
                       TEST(results_without_an_effect_are_left_out), TEST(what_handlers_read_has_an_effect), TEST(what_can_be_read_has_an_effect), TEST(stores_in_another_bank_end_nothing), TEST(saved_registers_are_left_alone), TEST(coarse_readers_leave_cells_alone),
-                      TEST(loops_can_count_only_the_low_byte), TEST(what_is_put_back_enables_nothing_new), TEST(what_was_never_saved_enables_anything), TEST(interrupts_can_be_enabled_through_a_pointer),
+                      TEST(loops_can_count_only_the_low_byte), TEST(what_is_put_back_enables_nothing_new), TEST(what_was_never_saved_enables_anything), TEST(handlers_that_nothing_enables_are_taken_out), TEST(estimates_enable_nothing), TEST(stores_on_every_register_enable_nothing), TEST(an_index_without_a_limit_is_one_in_steps_too), TEST(interrupts_can_be_enabled_through_a_pointer),
                       TEST(json_is_well_formed)},
                      argc, argv);
 }

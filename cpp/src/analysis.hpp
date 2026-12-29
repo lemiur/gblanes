@@ -138,6 +138,8 @@ struct Func {
     bool retired = false;
     /// An interrupt that only guessed code enables.
     bool guess = false;
+    /// How often an interrupt was taken out because nothing enables it any more.
+    uint8_t withdrawn = 0;
     /// Position in callee-first order; new routines come first.
     uint32_t rank = 0;
     /// When its results or callers last changed, in walks.
@@ -1072,6 +1074,8 @@ private:
         bool operator==(const Enabled&) const = default;
     } enabled_by_sets;
     uint32_t enabled_changed = 0;
+    /// What the other stores in `IE` can enable, those that are easy.
+    uint8_t enabled_by_paths = 0;
     /// The copies of each computed jump.
     FxMap<Loc, std::vector<JumpId>> copies;
     FxMap<Place, Ctx> frame_ids;
@@ -1431,6 +1435,7 @@ private:
     bool guessed(ScopeId s, Loc from, Loc to) const { return proof_of(s, from, to) == Proof::Guess; }
     bool find_pointers(class Values& v);
     bool find_enabled(Values& v);
+    bool withdraw_handlers(uint8_t enabled);
     bool find_stacks(class Values& v);
     std::optional<E> loose_stack(E sp) const;
     std::optional<uint16_t> stack_of(ScopeId s) const;

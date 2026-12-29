@@ -153,7 +153,7 @@ private:
     FxMap<Key, uint32_t> symbols_of;
     /// Bytes that are the lower half of an address and not one number with its upper half, as in
     /// `ldh [c], a` or if a loop counts with `inc e`, and the symbols that these come from. A loop moves
-    /// such a pointer, too.
+    /// such a pointer, too. Only if the upper half is $FF or not known.
     FxSet<E> low_bytes;
     /// Symbols of which `may_be_old` has found out that they are not.
     FxSet<E> never_old;

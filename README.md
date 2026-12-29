@@ -167,7 +167,9 @@ Decisions worth knowing:
   RAM at `$E000` if the addresses go on into it from work RAM for more than a page: where a
   loop starts and how often it runs are counted apart, which adds up to too much. The listing
   says so at the top, and marks every read that depends on it. In most games one or two stores
-  are behind nearly all of these marks.
+  are behind nearly all of these marks. For the list of interrupts that can be enabled, only
+  stores whose addresses are no estimate count, and none that could be anywhere from `$FF00` to
+  `$FFFF`: no program stores the same on every register of the hardware.
 - An address in two cells can also change by half: if one byte is stored through a pointer
   that can hit either of them, or two bytes one cell before or after it. While a loop clears
   such an address, half of it is left for a moment. If nothing else speaks against the values

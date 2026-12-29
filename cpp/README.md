@@ -410,11 +410,16 @@ moment, from `IME` and `IE`. If `IE` is not known, it has at most the bits that 
 program stores there. Many programs save `IE`, change it and put it back, so that depends on
 itself: `find_enabled` starts with the numbers that are stored and adds what follows from them, also
 through the cells where `IE` was saved, until there is nothing new (`saveints`, `otherints`).
-A store through a pointer counts as well (`latemask`). If it can be what a cell held before
-anything was saved there, or it comes from RAM of the cartridge, it can be anything
-(`Values::may_be_old`, `startvalue`, `startsaved`). When fewer interrupts can come,
-`stop_expecting` marks what their handlers write as changed (`State::blurred`); after that, a
-cell keeps the value that was read first (`State::load`).
+A store through a pointer counts as well (`latemask`), but not if it is only an estimate where the
+pointer leads (`aboutenable`), or if it could be on every register from `$FF00` to `$FFFF`
+(`Ranges::can_enable`, `untilequal`). If it can be what a cell held before anything was saved there, or it
+comes from RAM of the cartridge, it can be anything (`Values::may_be_old`, `startvalue`,
+`startsaved`). When fewer interrupts can come, `stop_expecting` marks what their handlers write as
+changed (`State::blurred`); after that, a cell keeps the value that was read first (`State::load`).
+
+In the first passes there is wrong code, and code whose callers are not found yet. That can seem to
+enable any interrupt. `withdraw_handlers` takes out the handlers that nothing enables when
+everything else has settled (`gonehandler`), each of them twice at most.
 
 If one way out of a handler restores a register, only code that is certain can say that another
 one does not (`Analyzer::loses`). A wrong target in a handler would otherwise make everything
@@ -597,8 +602,10 @@ value the pointer and the counters can start with, along every way that the
 conditions allow, until nothing new turns up. A condition on something else holds if
 any known value of that allows it. A loop can also count only the low byte of an address, for
 `ldh [c], a` or because the cells are on one page. `Values::low_bytes` are the bytes that are used
-like this, also if the upper half comes from a caller (`lowhanded`). Without it, every such loop
-could reach `IE` (`lowloop`).
+like this, if the upper half is `$FF` or comes from a caller (`lowhanded`). Without it, every such
+loop could reach `IE` (`lowloop`). On a page of work RAM they are not followed: a store with an
+index that nothing limits is recognized because it can be all of the page (`only_in_general`), and
+in steps of four it would not be (`stepindex`).
 
 It gives up after 65536 steps, or if the pointer depends on something unknown. It also
 does if the pointer leaves the memory it started in and something unknown decides

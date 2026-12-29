@@ -140,7 +140,7 @@ repeat, `_long@`).
 It ends after a pass that changed nothing and left the queue empty, or as `INCOMPLETE` if a limit
 is reached or the drive is nearly full. A step makes it go on by calling `enqueue` (merge the
 parents again) or `rewalk` (walk the scope again in any case) and by returning `true`. Every step
-that can take something back has a bound, such as `Jump::revised` or `Scope::unstuck`. A new one
+that can take something back has a bound, such as `Jump::revised`, `Scope::unstuck` or `Func::withdrawn`. A new one
 needs that as well, or two rules can undo each other forever. See
 [How the analysis comes to an end](cpp/README.md#how-the-analysis-comes-to-an-end).
 
@@ -247,7 +247,7 @@ Functions that look at the structure of a tree expect an evaluated one, so call 
 | `code that is only a guess stores something else here`, or it should say so | `find_real`: how is that code reached? Then `stored_code`, `not_counted` |
 | a `ret` leads nowhere, or somewhere wrong | `judge` first; `popped_words` if paths share it |
 | pass after pass walks the same scopes, and nothing is new | a check after the pass that sees something else than the walk, as `find_shared_returns` once did |
-| an interrupt is taken for enabled that never is, or the other way round | `add_interrupts`, `find_enabled` |
+| an interrupt is taken for enabled that never is, or the other way round | `add_interrupts`, `find_enabled`, `Ranges::can_enable`, `withdraw_handlers` |
 | `never` or `never runs`, but it happens | `under`, `Arena::possible`; is it the same reading, copy or round? Is a way there missing? |
 | what a call leaves is wrong, or it is `_after` and should be known | `open_end`: which ends of a routine count as not known. Then `doubt_results` |
 | a result is not listed although something uses it, or the other way around | `Liveness`: `read` for what an instruction uses and which code is not known, `find_ways` for what comes after it |

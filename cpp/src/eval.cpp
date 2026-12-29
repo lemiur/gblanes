@@ -104,7 +104,7 @@ Stores Analyzer::stores() {
 FxMap<ScopeId, uint8_t> Analyzer::run_by_handlers(bool guess) const {
     FxMap<ScopeId, uint8_t> out;
     for (const Func& x : f) {
-        if (x.kind.tag != Kind::Interrupt) continue;
+        if (x.kind.tag != Kind::Interrupt || x.retired) continue;
         const uint8_t bit = static_cast<uint8_t>(1u << x.kind.n);
         std::vector<ScopeId> todo{x.first()};
         while (!todo.empty()) {
