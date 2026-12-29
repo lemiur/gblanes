@@ -15,7 +15,8 @@ constexpr const char* REGS[NREG] = {"A",  "B",  "C",  "D",  "E",   "H",       "L
 constexpr const char* INTERRUPTS[] = {"VBlank", "LCD", "Timer", "Serial", "Joypad"};
 constexpr const char* ELLIPSIS = "\xE2\x80\xA6";
 
-/// Hardware register names from the Pan Docs.
+}  // namespace
+
 const char* hardware(uint16_t a) {
     switch (a) {
         case 0xFF00: return "P1";
@@ -76,6 +77,8 @@ const char* hardware(uint16_t a) {
         default: return nullptr;
     }
 }
+
+namespace {
 
 template <class... Args>
 void put(std::string& out, std::format_string<Args...> text, Args&&... args) {
@@ -241,7 +244,8 @@ std::optional<int> pair_written(const Instr& i) {
     }
 }
 
-/// The register pair an instruction uses as an address: 0 BC, 1 DE, 2 HL.
+}  // namespace
+
 std::optional<int> pair_used(const Instr& i) {
     const int z = i.op & 7, y = i.op >> 3 & 7;
     if (i.cb) return z == 6 ? std::optional(2) : std::nullopt;
@@ -254,6 +258,8 @@ std::optional<int> pair_used(const Instr& i) {
     const bool uses_hl = i.op != 0x76 && i.op >= 0x40 && i.op < 0xC0 && (z == 6 || (i.op < 0x80 && y == 6));
     return uses_hl ? std::optional(2) : std::nullopt;
 }
+
+namespace {
 
 /// `ldh [c], a` and `ldh a, [c]`.
 bool uses_c(const Instr& i) { return !i.cb && (i.op == 0xE2 || i.op == 0xF2); }
@@ -569,6 +575,8 @@ Report::Report(Analyzer& analyzer) : a(analyzer), live(analyzer.live_scopes()), 
     }
     std::sort(places.begin(), places.end());
     find_assumptions();
+    find_globals();
+    find_addresses();
     find_stack_stores();
     find_waits(analyzer);
     find_guessed_stores();
@@ -777,6 +785,8 @@ void Report::disassembly(std::ostream& to) const {
         "; Jump targets: 01:4000 proven, 01:4000~ likely (every table slot is code), 01:4000? a guess, 01:4000! seen "
         "in play. A note says how many were only found by an earlier search.\n"
         "; X_after@loc: result of the call there.  X_now@loc: an interrupt or a pointer may have changed it.\n"
+        "; g_C0A0: a global, a cell that some instruction stores to at an address that is always the same.  rLCDC: a hardware\n"
+        "; register. Both are defined below. Cells that are only read, or only reached through changing addresses, keep theirs.\n"
         "; Values assume that a store \"at anywhere\", \"at about ...\" or at more than 8192 addresses does not hit a\n"
         "; cell with a known value, and that one which goes on from work RAM into its copy at $E000 does not get that far.\n"
         "; Reads that depend on that say \"if loc did not change it\". The lists of jump targets assume it, too, and do not say so.\n"
@@ -792,12 +802,25 @@ void Report::disassembly(std::ostream& to) const {
         out += "; RAM of the cartridge has 512 cells, which repeat all the way to $BFFF: [$A000] is the cell at $A200, too. They only\n"
                "; keep the lower 4 bits of what is stored. X_open@loc: what was read there in the upper 4 bits, which can be anything.\n";
     }
-    const std::string about = summary();
+    std::set<uint16_t> named;
+    const std::string about = with_names(summary(), named);
     for (size_t at = 0; at < about.size();) {
         const size_t end = about.find('\n', at);
         put(out, "; {}\n", std::string_view(about).substr(at, end - at));
         at = end + 1;
     }
+    // The names that the code needs are only known after it, but come first.
+    std::string top = std::move(out);
+    out.clear();
+    DiskArray<char> body;
+    const auto keep = [&](size_t limit) {
+        if (out.size() <= limit) return;
+        const std::string text = with_names(out, named);
+        const size_t from = body.size();
+        body.resize(from + text.size());
+        std::copy(text.begin(), text.end(), body.data() + from);
+        out.clear();
+    };
     FxSet<Loc> starts;
     for (const ScopeId s : live) starts.insert(a.sc[s].loc);
     FxMap<Loc, FuncId> routines;
@@ -821,7 +844,7 @@ void Report::disassembly(std::ostream& to) const {
     uint32_t region = UINT32_MAX;
     ScopeId prev = NOBODY;
     for (const auto& [l, where] : order) {
-        pour(out, to, POURED);
+        keep(POURED);
         const auto [s, n] = where;
         const Scope& sc = a.sc[s];
         const Instr& i = sc.instrs[n];
@@ -861,7 +884,7 @@ void Report::disassembly(std::ostream& to) const {
         };
         const bool computed =
             std::any_of(sc.computed.begin(), sc.computed.end(), [n = n](const auto& x) { return x.first == n; });
-        const std::string text = computed ? patched_text(i) : i.text(target);
+        const std::string text = computed ? patched_text(i) : with_names(i.text(target), i, named);
         put(out, "    {:<26} ; {}", text, show_loc(l));
         if (const std::string note = instr_note(s, n); !note.empty()) out += "  " + note;
         out += '\n';
@@ -885,7 +908,10 @@ void Report::disassembly(std::ostream& to) const {
         }
     }
     gap(out, at, std::nullopt);
-    pour(out, to, 0);
+    keep(0);
+    top += definitions_of_names(named);
+    to.write(top.data(), static_cast<std::streamsize>(top.size()));
+    to.write(body.data(), static_cast<std::streamsize>(body.size()));
 }
 
 /// Mention bytes between two locations that no lane reached. Without `to`, up to
@@ -1667,6 +1693,9 @@ void Report::graph(std::ostream& to) const {
 void Report::json(std::ostream& to) const {
     const auto maybe = [](const auto& x, auto f) { return x ? f(*x) : std::string("null"); };
     const auto text = [](const std::string& s) { return quote(s); };
+    const auto global = [&](uint16_t cell) {
+        return globals.contains(cell) && !hardware(cell) ? ",\"global\":" + quote(address_name(cell)) : std::string();
+    };
     std::string o = "{\n";
     put(o, "\"rom\":{{\"title\":{},\"controller\":\"{}\",\"banks\":{},\"model\":\"{}\"}},\n", quote(a.rom->title),
         name_of(a.rom->mbc), a.rom->banks, a.opt.cgb ? "cgb" : "dmg");
@@ -1848,20 +1877,23 @@ void Report::json(std::ostream& to) const {
         if (a.ar.node(e).op != Op::Phi) others.push_back(e);
     }
     section("symbols", others, [&](E e) {
-        put(o, "{{\"name\":{},\"kind\":\"{}\",\"values\":{}}}", quote(a.show(e)), name_of(a.ar.node(e).op),
-            list(definitions_of(e), [&](E v) { return quote(a.show(v)); }));
+        const Node n = a.ar.node(e);
+        const Key k = n.op == Op::Init ? n.a : n.b;
+        put(o, "{{\"name\":{},\"kind\":\"{}\",\"values\":{}{}}}", quote(a.show(e)), name_of(n.op),
+            list(definitions_of(e), [&](E v) { return quote(a.show(v)); }),
+            n.op != Op::Hw && is_mem(k) ? global(static_cast<uint16_t>(k)) : "");
     });
     o += ",\n";
 
     section("pointers", leads, [&](const auto& x) {
         const auto& [l, lead] = x;
-        put(o, "{{\"at\":{},\"access\":\"{}\",\"addresses\":{},\"leads_to\":{},\"estimated\":{},\"unknown\":{}}}", place(l),
+        put(o, "{{\"at\":{},\"access\":\"{}\",\"addresses\":{},\"leads_to\":{},\"estimated\":{},\"unknown\":{}{}}}", place(l),
             !lead.writes ? "read" : lead.reads ? "read and write" : "write", list(first_few(lead.addresses, 16), text),
             list(lead.reach.runs(), [](const auto& r) {
                 return r.first == r.last ? std::format("\"${:04X}\"", r.first)
                                          : std::format("\"${:04X}-${:04X}\"", r.first, r.last);
             }),
-            !lead.reach.certain(), lead.unknown);
+            !lead.reach.certain(), lead.unknown, lead.only() ? global(a.rom->first_address(lead.reach.min())) : "");
     });
     o += ",\n";
 
@@ -1878,6 +1910,18 @@ void Report::json(std::ostream& to) const {
     section("trusted_handlers", trusts, [&](const auto& x) {
         put(o, "{{\"at\":{},\"restore\":{}}}", place(x.first), quote(register_names(x.second, true)));
     });
+    // The names in the listing. The texts in this file have addresses and are not changed by names.
+    for (const bool registers : {false, true}) {
+        auto cells = globals;
+        std::erase_if(cells, [&](const auto& x) { return (hardware(x.first) != nullptr) != registers; });
+        o += ",\n";
+        section(registers ? "hardware" : "globals", cells, [&](const auto& x) {
+            const auto& [cell, stores] = x;
+            put(o, "{{\"name\":{},\"address\":\"${:04X}\",\"cell\":{},\"possible\":{},\"guess\":{},\"stored_at\":{}}}",
+                quote(address_name(cell)), cell, quote(a.key_name(mem_key(0, cell))), stores.begin()->first != Chance::Never,
+                stores.begin()->first != Chance::Certain, list(stores, [](const auto& s) { return place(s.second); }));
+        });
+    }
     o += "\n}\n";
     pour(o, to, 0);
 }

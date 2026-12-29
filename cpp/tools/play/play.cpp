@@ -89,6 +89,10 @@ struct Unreadable {
 /// is the first of them, not the last.
 std::set<Loc> several;
 
+/// What the listing has names for: cells and hardware registers, with their addresses. Listings
+/// of older versions have none.
+std::map<string, uint16_t> names;
+
 class Parser {
 public:
     explicit Parser(const string& t) : text(t) {}
@@ -235,6 +239,15 @@ private:
             e->wide = pos - start > 2;
             return e;
         }
+        size_t end = pos;
+        while (end < text.size() && (std::isalnum(static_cast<unsigned char>(text[end])) || text[end] == '_')) end++;
+        if (const auto known = names.find(text.substr(pos, end - pos)); known != names.end()) {
+            pos = end;
+            E e = make(Kind::Const);
+            e->value = known->second;
+            e->wide = true;
+            return e;
+        }
         if (take("word[")) {
             E e = make(Kind::WordAt, parse(0));
             need("]@");
@@ -268,7 +281,7 @@ private:
             }
             if (take("?:")) {
                 e->bank = -1;
-            } else if (pos + 2 < text.size() && text.find(":$", pos) == pos + 1) {
+            } else if (pos + 2 < text.size() && text[pos + 1] == ':') {
                 e->bank = static_cast<int>(hex());
                 need(":");
             }
@@ -502,6 +515,9 @@ struct Listing {
         std::ifstream in(path);
         if (!in) throw std::runtime_error("cannot read " + path);
         for (string row; std::getline(in, row);) {
+            // `DEF g_C0A0 EQU $C0A0`
+            if (const size_t equ = row.find(" EQU $"); row.starts_with("DEF ") && equ != string::npos)
+                names[row.substr(4, equ - 4)] = static_cast<uint16_t>(std::stoul(row.substr(equ + 6), nullptr, 16));
             // `@00:0158#2`, possibly with the number of a copy in between.
             for (size_t n = row.find('#'); n != string::npos; n = row.find('#', n + 1)) {
                 const size_t from = row.rfind('@', n);

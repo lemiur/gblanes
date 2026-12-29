@@ -8,6 +8,11 @@
 
 namespace gblanes {
 
+/// Hardware register names from the Pan Docs.
+const char* hardware(uint16_t a);
+/// The register pair an instruction uses as an address: 0 BC, 1 DE, 2 HL.
+std::optional<int> pair_used(const Instr& i);
+
 class Report {
 public:
     /// The report refers to the analyzer, which must not change afterwards.
@@ -67,7 +72,11 @@ private:
         std::set<std::string> addresses;
         Ranges reach;
         bool reads = false, writes = false, unknown = false;
+        /// Whether it is always the same address.
+        bool only() const { return !unknown && reach.certain() && reach.size() == 1; }
     };
+    /// Whether an instruction is run, as far as that is known. The first one is the best.
+    enum class Chance : uint8_t { Certain, Guess, Never };
     /// What the callers of a routine leave in a group of registers or cells.
     struct Inputs {
         std::vector<std::string> names, values;
@@ -108,6 +117,12 @@ private:
     std::map<Loc, uint32_t> trusts;
     /// Stores like that.
     std::map<Loc, uint16_t> wild_stores;
+    /// The cells that some instruction stores to through an address that is always the same, and
+    /// these instructions. Hardware registers are among them.
+    std::map<uint16_t, std::set<std::pair<Chance, Loc>>> globals;
+    /// Instructions that load the address of a cell with a name into a pair of registers, and this
+    /// address. In RAM the same instruction can have several operands.
+    std::set<std::pair<Loc, uint16_t>> addresses;
     std::vector<LoopInfo> loops;
     std::vector<JumpId> jumps;
     /// Instructions in RAM that are not always the same, or not certain (`JumpKind::Code`).
@@ -119,6 +134,9 @@ private:
     static std::vector<Effects> replay(Analyzer& a, ScopeId s);
     static std::vector<E> definitions(Analyzer& a, E sym);
     void find_assumptions();
+    void find_globals();
+    void find_addresses();
+    bool is_address(ScopeId s, size_t n) const;
     void find_stack_stores();
     void find_waits(Analyzer& analyzer);
     void find_guessed_stores();
@@ -162,6 +180,10 @@ private:
     std::vector<Loc> leaves_for(ScopeId s, size_t n) const;
     bool copies_differ(ScopeId s, size_t n) const;
     std::string instr_note(ScopeId s, size_t n) const;
+    std::string address_name(uint16_t at) const;
+    std::string with_names(std::string_view text, std::set<uint16_t>& used) const;
+    std::string with_names(std::string text, const Instr& i, std::set<uint16_t>& used) const;
+    std::string definitions_of_names(const std::set<uint16_t>& used) const;
 };
 
 }  // namespace gblanes

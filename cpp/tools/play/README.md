@@ -11,6 +11,9 @@ This checks a listing in two steps, against things that `gblanes` had no part in
    happens: new values, the addresses a pointer uses, when a branch is taken, where
    a jump leads. It also lists the code that ran but is missing.
 
+Both read the names of cells and hardware registers from the lines `DEF g_C0A0 EQU $C0A0` at the
+top of the listing. Listings without them can be read as well.
+
 ## Building
 
 `play` needs GCC, so on Windows it runs in WSL. SameBoy is not part of this

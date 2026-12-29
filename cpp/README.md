@@ -800,6 +800,24 @@ nine others next to each: 108 were done within 40 minutes, 27 of them within one
 off then. Four of these had been run without a limit the same night, and all four came to an end.
 `Swamp Thing` took longest: 214 passes in 111 minutes. For the other seven it is not known.
 
+## Names of cells
+
+`globals.cpp` decides which cells get a name. A store counts if it changes the same cell in all
+copies of its code, and if `Report::leads` has no other address for it. So a routine that is
+given the address by two callers does not count, and neither does a loop over several cells.
+
+All texts are made with addresses, and `Report::with_names` puts the names into the finished
+listing. It knows the forms in which an address stands for a cell: `[$C0A0]`, `[2:$C0A0]`,
+`[LCDC]`, and `at $C0A0` with nothing after it. That way names cannot change where a long text is cut
+off, in which order texts come, or what the JSON says, and texts that were made during the
+analysis get them as well.
+
+A number has no origin in an AST: `$C0A0` is the same tree wherever it comes from. So for `ld hl,
+$C0A0` there is a search of its own (`Report::is_address`). It follows both halves of the number
+along the paths, through other registers, `push` and `pop`, and into routines, until a pair of
+registers that holds exactly this number is used as an address. It does not go through memory, and
+not from a routine back to its callers. Then the number stays, although it may be an address.
+
 ## Where things are
 
 | File | Rust | Contents |
@@ -815,6 +833,7 @@ off then. Four of these had been run without a limit the same night, and all fou
 | `ranges` | | such a set |
 | `sat` | | a small SAT solver |
 | `output` | same | disassembly, JSON, summary, exports, what reads depend on |
+| `globals` | | names of cells in the listing |
 | `hash_map`, `flat_set`, `rc` | standard library | containers |
 
 ## Keeping the output stable

@@ -26,11 +26,11 @@ for other programs. `gblanes --help` lists all options.
 Some lines of `tables.asm`. The program has three jump tables: the index of the first is compared
 with 3, that of the second is masked, and nothing limits the third.
 
-    ldh a, [$FF04]             ; 00:0153  A = [DIV]@00:0153
+    ldh a, [rDIV]              ; 00:0153  A = [rDIV]@00:0153
     cp $03                     ; 00:0155
-    jr nc, L_00_015F           ; 00:0157  if [DIV]@00:0153 >= $03
+    jr nc, L_00_015F           ; 00:0157  if [rDIV]@00:0153 >= $03
     ...
-    jp hl                      ; 00:017B  to word[lo([DIV]@00:0153 * 2) + $017C]@00:0178'1, in all 3 copies: 00:0190~ 00:0192~ 00:0194~ 00:0196 00:0199 00:019C 00:01A2 00:01A5
+    jp hl                      ; 00:017B  to word[lo([rDIV]@00:0153 * 2) + $017C]@00:0178'1, in all 3 copies: 00:0190~ 00:0192~ 00:0194~ 00:0196 00:0199 00:019C 00:01A2 00:01A5
 
 After the `;` come bank and address, then what the instruction leaves behind, when a branch is
 taken, and where a jump leads. The routine with `jp hl` is walked once for each of its three
@@ -82,6 +82,7 @@ The files in `cpp/src`:
 | `eval.cpp` | `Analyzer` again: jumps back along the paths, telling code from data, jump tables |
 | `values` | `Values`: sets of values for the whole program, for pointers and hard jumps |
 | `output` | `Report`: listing, JSON, summary, exports, names of symbols |
+| `globals.cpp` | `Report` again: which cells have a fixed address, and their names in the listing |
 | `hash_map.hpp`, `flat_set.hpp`, `rc.hpp` | containers |
 
 `CMakeLists.txt` lists the sources one by one, so a new `.cpp` has to be added there.
@@ -426,7 +427,9 @@ These belong to one ROM:
   in `cpp/README.md`.
 
 Tests call `analyze(name, options)` and look at the result with `has` (text in the listing),
-`json_has`, `only_reached(yes, no)` (labels whose code was found or not) and `line_at`.
+`json_has`, `only_reached(yes, no)` (labels whose code was found or not) and `line_at`. They see
+the listing with addresses, as if no cell had a name: `[$C0A0]`, `[LCDC]`. `has_named` looks at what
+is really written.
 `branches(r, open, closed)` is for values: the program compares and branches with `jr`. The branch
 right before each label in `open` can go both ways; the one at each label in `closed`, plus an
 offset in bytes, is `never` taken. Test both, so that a correction does not simply make everything
@@ -448,6 +451,7 @@ unknown.
 | If this changes | look at |
 |---|---|
 | the text of a listing | the header in `Report::disassembly`, the table in `README.md`, the parser in `play.cpp`, the patterns in `rebuild.py`, the tests |
+| how a text shows a cell or a single address | `Report::with_names` in `globals.cpp`: it looks for `[$C0A0]`, `[LCDC]` and `at $C0A0` in the finished text |
 | the text of `recall` | `COUNTS` in `sweep.py`, `report` in `sweep_test.py` |
 | what `walk` does with a state | `Report::replay`, and `claims` in `recall.cpp`: both go through finished scopes again |
 | registers at the start | `State::at_reset`, and the constructor of `Cpu` in `recall.cpp` |

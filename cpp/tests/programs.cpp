@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstring>
 #include <format>
 #include <fstream>
 #include <iterator>
@@ -31,8 +32,23 @@ std::vector<std::string> lines(const std::string& text) {
     return out;
 }
 
+/// A listing with addresses where it has names for cells: `[$C0A0]` for `[g_C0A0]`, `[LCDC]` for `[rLCDC]`.
+std::string with_addresses(const std::string& text) {
+    std::string out;
+    const auto starts = [&](size_t at, const char* what) { return text.compare(at, std::strlen(what), what) == 0; };
+    for (size_t i = 0; i < text.size(); i++) {
+        const bool cell = i > 0 && !std::isalnum(static_cast<unsigned char>(text[i - 1])) && starts(i, "g_");
+        if (cell) i++;
+        const bool hardware = i > 0 && text[i - 1] == '[' && text[i] == 'r' && std::isupper(static_cast<unsigned char>(text[i + 1]));
+        if (!hardware) out += cell ? '$' : text[i];
+    }
+    return out;
+}
+
 struct Result {
-    std::string text, json;
+    /// `text` is the listing with addresses, so that a test does not depend on which cells have a
+    /// name. `named` is what is really written.
+    std::string text, json, named;
     std::map<std::string, std::string> labels;
 
     const std::string& at(const std::string& label) const { return labels.at(label); }
@@ -51,6 +67,9 @@ struct Result {
 
     void has(const std::string& wanted) const {
         check(text.find(wanted) != std::string::npos, "'" + wanted + "' not found in:\n" + text);
+    }
+    void has_named(const std::string& wanted) const {
+        check(named.find(wanted) != std::string::npos, "'" + wanted + "' not found in:\n" + named);
     }
     void json_has(const std::string& wanted) const {
         check(json.find(wanted) != std::string::npos, "'" + wanted + "' not found in:\n" + json);
@@ -74,7 +93,7 @@ Result analyze(const std::string& name, const Options& options = {}) {
     std::ostringstream text, json;
     report.disassembly(text);
     report.json(json);
-    Result r{text.str(), json.str(), {}};
+    Result r{with_addresses(text.str()), json.str(), text.str(), {}};
     std::ifstream symbols = open(name + ".sym");
     std::string at, label;
     for (std::string l; std::getline(symbols, l);) {
@@ -1820,8 +1839,96 @@ void a_time_limit_still_gives_a_labelled_result() {
     check(r.json.find("\"incomplete\":null") == std::string::npos, "not marked as incomplete");
 }
 
+/// The line for the instruction at `label`, plus `offset` bytes, with the names in it.
+std::string named_line(const Result& r, const std::string& label, int offset = 0) {
+    return line_at({r.named, r.json, r.named, r.labels}, label, offset);
+}
+
+/// A cell has a name if some instruction always stores to it, whether it has the address in it or in
+/// a register. Other cells keep their address, even if they are read by it.
+void cells_with_a_fixed_address_have_a_name() {
+    const Result r = analyze("globals");
+    const auto defined = [&](const std::string& address, const std::string& label, int offset = 0) {
+        const std::string at = r.at(label);
+        r.has_named(std::format("\nDEF g_{0} EQU ${0}     ; stored at {1}{2:04X}\n", address, at.substr(0, 3), std::stoi(at.substr(3), nullptr, 16) + offset));
+    };
+    defined("C0A0", "Direct");
+    defined("FFE0", "Direct", 3);
+    defined("C0B0", "Both");
+    defined("C0B1", "Both");
+    defined("C0A5", "Increase", 3);
+    defined("C0A6", "Increase", 7);
+    defined("FFE5", "InHighRam");
+    r.has_named("    ld [g_C0A0], a             ; " + r.at("Direct") + "  [g_C0A0] = $00\n");
+    r.has_named("    ldh [g_FFE0], a            ; ");
+    r.has_named("    ld [g_C0B0], sp            ; " + r.at("Both") + "  [g_C0B0] = $FF, [g_C0B1] = $DF\n");
+    r.has_named("  [g_C0A5] = [g_C0A5]_powerup + $01\n");
+    r.has_named("; takes   [g_C0A5] = [g_C0A5]_powerup + $01\n");
+    r.has_named("  A = [g_C0A5]_in, at g_C0A5\n");
+    // Only read, one of several, or only read by its address.
+    r.has_named("    ld a, [$C0AA]              ; " + r.at("OnlyRead") + "  A = [$C0AA]_powerup\n");
+    r.has_named(", at $C300-$C3FF\n");
+    r.has_named("    ld a, [$C310]              ; ");
+    r.has_named(", at $C0C0 $C0D0\n");
+    r.has_named("    ld a, [$C0C0]              ; ");
+    r.has_named("    ld a, [$C400]              ; ");
+    for (const char* none : {"g_C0AA", "g_C310", "g_C0C0", "g_C0D0", "g_C400"})
+        check(r.named.find(none) == std::string::npos, std::string(none) + " has no store of its own:\n" + r.named);
+    // The bank stays in front.
+    const Result banks = analyze("rambanks");
+    banks.has_named("\nDEF g_A000 EQU $A000 ");
+    banks.has_named("[2:g_A000] = $06");
+    check(banks.named.find(":$A000]") == std::string::npos, "one cell has two names:\n" + banks.named);
+}
+
+/// Hardware registers have one name everywhere, also those that are only read.
+void hardware_registers_have_a_name() {
+    const Result r = analyze("globals");
+    r.has_named(std::format("\nDEF rLCDC EQU $FF40      ; stored at {} {}{:04X}\n", r.at("Screen"), r.at("Pointer").substr(0, 3),
+                            std::stoi(r.at("Pointer").substr(3), nullptr, 16) + 3));
+    r.has_named("\nDEF rLY EQU $FF44\n");
+    r.has_named("    ldh [rLCDC], a             ; " + r.at("Screen") + "  [rLCDC] = $91\n");
+    r.has_named("    ldh a, [rLY]               ; " + r.at("Line") + "  A = [rLY]@" + r.at("Line") + "\n");
+    r.has_named("    ld hl, rLCDC               ; " + r.at("Pointer") + "  HL = $FF40\n");
+    check(r.named.find("[LCDC]") == std::string::npos && r.named.find("[$FF40]") == std::string::npos, "one register has two names:\n" + r.named);
+}
+
+/// A number that is loaded into a pair of registers is only an address if it is used as one, as it is.
+void numbers_are_not_taken_for_addresses() {
+    const Result r = analyze("globals");
+    const auto loads = [&](const std::string& label, const std::string& what) {
+        const std::string l = named_line(r, label);
+        check(l.starts_with("    ld " + what + " "), label + " should load " + what + ": " + l);
+    };
+    loads("AsAddress", "de, g_FFE0");
+    loads("AsDistance", "de, $FFE0");
+    loads("Moved", "bc, g_C0A0");
+    loads("Saved", "hl, g_C0A0");
+    loads("Given", "hl, g_C0A5");
+    loads("Kept", "hl, g_C0A5");
+    loads("Replaced", "hl, $C0A5");
+    loads("Joined", "hl, $C0A5");
+    loads("Changed", "hl, $C0A5");
+    loads("Behind", "hl, $C0A5");
+}
+
+/// The JSON keeps its texts and says which cells have a name.
+void names_are_listed_for_programs() {
+    const Result r = analyze("globals");
+    r.json_has("{\"name\":\"g_C0A0\",\"address\":\"$C0A0\",\"cell\":\"[$C0A0]\",\"possible\":true,\"guess\":false,\"stored_at\":[\"" +
+               r.at("Direct") + "\"]}");
+    r.json_has("{\"name\":\"rLCDC\",\"address\":\"$FF40\",\"cell\":\"[LCDC]\",");
+    r.json_has("{\"name\":\"[$C0A5]_powerup\",\"kind\":\"Init\",\"values\":[],\"global\":\"g_C0A5\"}");
+    r.json_has("{\"name\":\"[$C0AA]_powerup\",\"kind\":\"Init\",\"values\":[]}");
+    r.json_has("\"leads_to\":[\"$C0A5\"],\"estimated\":false,\"unknown\":false,\"global\":\"g_C0A5\"}");
+    check(r.json.find("[g_") == std::string::npos, "a text in the JSON has a name in it");
+    // What only a guess stores is no less a global, but the listing says so.
+    analyze("guessedway").has_named(", only by code that is a guess\n");
+    analyze("contradict").has_named(", only by code that cannot run\n");
+}
+
 void json_is_well_formed() {
-    for (const std::string name : {"merge", "calls", "hram", "states", "tables", "banks", "ints", "openend", "lostway", "lostends", "openindex", "longhalves", "longknown", "bigrecords", "knownrecords", "ownrecords", "wrongbank", "records", "edgetable", "walkedtoooften", "fillwalk", "nothingat38", "longat38", "pushjump", "stack", "openreturn", "lastround", "counted", "everyround", "far", "ramtable", "unread", "pointers", "bounds", "byhand", "tableend", "copies", "contradict", "rounds", "halfpatch", "alias", "polls", "repeats", "wide", "handover", "shared", "turns", "twocopies", "rambanks", "rammode", "quiet", "clobber", "scratch", "copyloop", "doubts", "noreturn", "hook", "workbank", "readback", "pushedback", "overread", "otherbank", "nested", "helper", "checked", "oldbank", "chain", "onehalf", "whichtable", "jumprow", "gaps", "shifted", "filler", "manychecks", "joined", "comeback", "twotasks", "between", "notask", "apart", "cleared", "mixture", "softreset", "regptr", "halfbytes", "halfjump", "halfstack", "echo", "echobank", "echojump", "echopair", "pastram", "planted", "maybenull", "inorder", "slots", "interrupted", "halfbyte", "eitherhalf", "otherway", "latehit", "afterdi", "passedon", "taskword", "preempt", "aftercall", "taskturns", "anybyte", "newstart", "guessedway", "bankzero", "scenes", "offsets", "behind", "twopages", "secondpage", "carrytable", "carrylater", "databehind", "chosen", "inside", "operand", "after", "saved", "stub", "farcall", "recovered", "masked", "farback", "sharedret", "deepret", "smashed", "partly", "laterway", "commands", "unevenret", "nextstate", "hiddenstore", "movedback", "roundabout", "latejump", "latecond", "insidetext", "latecall", "condret", "toomany", "evenly", "nostack", "anybank", "ownbank", "fixedbank", "mainbank", "eitherbank", "idleway", "badcallee", "manycalls", "somecopies", "noreset", "fromone", "luck", "nullslot", "operands", "versions", "rehook", "overlaid", "overwritten", "builtup", "buffer", "bitops", "pastend", "reused", "handed", "unrolled", "aimed", "array", "restless", "unsure", "picture", "picturehook", "behindcall", "carries", "outdated", "lookups", "swing", "anyorder", "instep", "instep2", "instep3", "instep4", "instep5", "instep6", "twonotes", "midway", "halves", "sharedend", "bankword", "lonehalf", "runastray", "midloop", "noram", "waitbank", "callersbank", "neverway", "stepbystep", "pointedword", "lookbetween", "wholeword", "withbank", "bankpairs", "bankstays", "behindguess", "lowzero", "firsttime", "selfmade", "blamed", "guessedstack", "neverset", "nevertested", "stackloop", "oldstack", "somestack", "maybestack"}) {
+    for (const std::string name : {"merge", "calls", "hram", "states", "tables", "banks", "ints", "openend", "lostway", "lostends", "openindex", "longhalves", "longknown", "bigrecords", "knownrecords", "ownrecords", "wrongbank", "records", "edgetable", "walkedtoooften", "fillwalk", "nothingat38", "longat38", "pushjump", "stack", "openreturn", "lastround", "counted", "everyround", "far", "ramtable", "unread", "pointers", "bounds", "byhand", "tableend", "copies", "contradict", "rounds", "halfpatch", "alias", "polls", "repeats", "wide", "handover", "shared", "turns", "twocopies", "rambanks", "rammode", "quiet", "clobber", "scratch", "copyloop", "doubts", "noreturn", "hook", "workbank", "readback", "pushedback", "overread", "otherbank", "nested", "helper", "checked", "oldbank", "chain", "onehalf", "whichtable", "jumprow", "gaps", "shifted", "filler", "manychecks", "joined", "comeback", "twotasks", "between", "notask", "apart", "cleared", "mixture", "softreset", "regptr", "halfbytes", "halfjump", "halfstack", "echo", "echobank", "echojump", "echopair", "pastram", "planted", "maybenull", "inorder", "slots", "interrupted", "halfbyte", "eitherhalf", "otherway", "latehit", "afterdi", "passedon", "taskword", "preempt", "aftercall", "taskturns", "anybyte", "newstart", "guessedway", "bankzero", "scenes", "offsets", "behind", "twopages", "secondpage", "carrytable", "carrylater", "databehind", "chosen", "inside", "operand", "after", "saved", "stub", "farcall", "recovered", "masked", "farback", "sharedret", "deepret", "smashed", "partly", "laterway", "commands", "unevenret", "nextstate", "hiddenstore", "movedback", "roundabout", "latejump", "latecond", "insidetext", "latecall", "condret", "toomany", "evenly", "nostack", "anybank", "ownbank", "fixedbank", "mainbank", "eitherbank", "idleway", "badcallee", "manycalls", "somecopies", "noreset", "fromone", "luck", "nullslot", "operands", "versions", "rehook", "overlaid", "overwritten", "builtup", "buffer", "bitops", "pastend", "reused", "handed", "unrolled", "aimed", "array", "restless", "unsure", "picture", "picturehook", "behindcall", "carries", "outdated", "lookups", "swing", "anyorder", "instep", "instep2", "instep3", "instep4", "instep5", "instep6", "twonotes", "midway", "halves", "sharedend", "bankword", "lonehalf", "runastray", "midloop", "noram", "waitbank", "callersbank", "neverway", "stepbystep", "pointedword", "lookbetween", "wholeword", "withbank", "bankpairs", "bankstays", "behindguess", "lowzero", "firsttime", "selfmade", "blamed", "guessedstack", "neverset", "nevertested", "stackloop", "oldstack", "somestack", "maybestack", "globals"}) {
         std::string open;
         bool text = false, escaped = false;
         for (const char c : analyze(name).json) {
@@ -1883,6 +1990,8 @@ int main(int argc, char** argv) {
                       TEST(tables_end_where_known_code_starts), TEST(copies_of_a_jump_keep_their_own_targets),
                       TEST(unlimited_tables_need_guessing_or_every_slot), TEST(results_do_not_change_between_runs),
                       TEST(the_listing_is_plain_text), TEST(a_time_limit_still_gives_a_labelled_result),
+                      TEST(cells_with_a_fixed_address_have_a_name), TEST(hardware_registers_have_a_name), TEST(numbers_are_not_taken_for_addresses),
+                      TEST(names_are_listed_for_programs),
                       TEST(json_is_well_formed)},
                      argc, argv);
 }

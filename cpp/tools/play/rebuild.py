@@ -18,17 +18,21 @@ import sys
 
 LINE = re.compile(r"    (\S.*?) +; ([0-9A-F]{2,3}|RAM):([0-9A-F]{4})(?:  (.*))?$")
 LABEL = re.compile(r"([A-Za-z_]\w*):$")
+DEF = re.compile(r"DEF (\w+) EQU \$([0-9A-F]{4})\b")
+NAME = re.compile(r"\b(?:g_[0-9A-F]{4}|r[A-Z][A-Z0-9]*)\b")
 AUTO = re.compile(r"\b(?:Sub|L)_([0-9A-F]{2,3}|RAM)_([0-9A-F]{4})(?:_v[0-9]+)?\b")
 
 
 def read(path):
     """The instructions of a listing: (bank or None for RAM, address, text), and
-    the address of every label."""
+    the address of every label and of every cell that the listing defines a name for."""
     code, labels, waiting = [], {}, []
     for line in open(path, encoding="utf-8"):
         line = line.rstrip("\n")
         if m := LABEL.match(line):
             waiting.append(m[1])
+        elif m := DEF.match(line):
+            labels[m[1]] = int(m[2], 16)
         elif (m := LINE.match(line)) and not line.startswith("    ;"):
             bank = None if m[2] == "RAM" else int(m[2], 16)
             code.append((bank, int(m[3], 16), m[1]))
@@ -43,7 +47,7 @@ def read(path):
 
 def length(text):
     """How many bytes an instruction takes, from its text alone."""
-    op, _, args = text.replace("<computed>", "$0000").partition(" ")
+    op, _, args = NAME.sub("$0000", text.replace("<computed>", "$0000")).partition(" ")
     if op in ("jr", "ldh"):
         return 1 if "[c]" in args else 2
     if op in ("jp", "call"):

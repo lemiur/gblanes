@@ -38,6 +38,7 @@ add_library(gblanes_core STATIC
   src/decode.cpp
   src/disk.cpp
   src/eval.cpp
+  src/globals.cpp
   src/sat.cpp
   src/expr.cpp
   src/output.cpp

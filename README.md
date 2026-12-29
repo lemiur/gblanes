@@ -55,6 +55,9 @@ characters is cut off with `…`.
 
 | Notation | Meaning |
 |---|---|
+| `[g_C0A0]`, `at g_C0A0` | the cell at `$C0A0`. It is a **global**: some instruction stores to it at an address that is always the same, whether that is in the instruction or in a register. See below |
+| `[rLCDC]` | a hardware register, with its name in `hardware.inc` |
+| `ld hl, g_C0A0` | the number is used as the address of that cell, as it is. One that is used in another way, or where that is not known, stays a number: `ld de, $FFE0` can also mean "go back by 32" |
 | `B@00:015E = $01 \| $02` | `B` is a symbol there: paths meet with these ASTs |
 | `[$C000] = $03 + $05 (= $08)` | the AST, and its value if that is known |
 | `[HL_in] = $00, at $C000-$C0FF` | the addresses a pointer can have; `about` is an estimate, or depends on where a table seems to end, `anywhere` means that they are not known; `in steps of 8`: only every eighth of them |
@@ -69,10 +72,10 @@ characters is cut off with `…`.
 | `A_in` | value when the routine was entered |
 | `A_after@00:0165` | result of the call at that address |
 | `[$FF85]_now@00:016A` | an interrupt handler or a pointer may have changed it before it was read there; for a call: a pointer may have changed it before that |
-| `[LY]@00:0150` | hardware register, read at that address; or `[$A000]@00:0150` and the like in a cartridge without RAM, where nothing answers |
+| `[rLY]@00:0150` | hardware register, read at that address; or `[$A000]@00:0150` and the like in a cartridge without RAM, where nothing answers |
 | `[$A000]_open@00:0150` | what was read there in the upper four bits, which the RAM of an MBC2 does not have |
-| `[LY]@00:0150#2` | another reading by the same instruction, in a loop or call that was executed; the number only tells them apart, and the one without a number was the first |
-| `[LY]@00:0150'2` | the same in one copy of a routine that is walked inside its callers |
+| `[rLY]@00:0150#2` | another reading by the same instruction, in a loop or call that was executed; the number only tells them apart, and the one without a number was the first |
+| `[rLY]@00:0150'2` | the same in one copy of a routine that is walked inside its callers |
 | `(other copies differ)` | the code has several such copies, and the line does not hold in all of them. One that is certain is shown before one that is only a guess |
 | `B_irq@00:0150` | an interrupt handler that does not restore `B` may have run there |
 | `B_now@00:0150` | a call returns there, but a return with another stack pointer leads there as well, like `longjmp` in C, and then `B` can hold something else; or a task switch returns there, and `B` is that of the other task |
@@ -88,6 +91,19 @@ characters is cut off with `…`.
 | `02:4100!` | not found by the analysis, but seen in play (`--witnesses`) |
 | `(assumes that new tasks start in bank $01)` | a `ret` that switches between tasks: nothing proves which bank is selected when a guessed task starts, so it is the one from where its address was stored |
 | `(assumes that bank $02 is selected)` | the address or its table is known, but the bank is not, because it changes in calls before; so it is the only one that was selected before them, and the targets are guesses |
+
+The names are defined at the top of the listing, sorted by address, in the syntax of RGBDS. Behind
+each one are the first instructions that show that the cell is a global:
+
+    DEF g_C0A0 EQU $C0A0     ; stored at 00:0154 00:01AE 00:0213 00:0240 and 3 more
+
+If all of them are only reached through a guess, that is said there, too. A name stands for the
+address, so it is the same in every bank: `[2:g_D000]`. What `push` and calls store does not
+count. Cells that are only read, or only reached through changing addresses, such as those of a table,
+keep their address, and so do ranges and sums: `[$C100-$C1FF]`, `[$C100 + B_in]`. In the JSON all
+texts have addresses. `globals` and `hardware` list the names with all of these instructions and with
+`cell`, the text that the JSON has for the cell where no bank is given. `global` marks the symbols and
+pointers that are such a cell.
 
 ## How it works
 
