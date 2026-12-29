@@ -418,8 +418,10 @@ comes from RAM of the cartridge, it can be anything (`Values::may_be_old`, `star
 changed (`State::blurred`); after that, a cell keeps the value that was read first (`State::load`).
 
 In the first passes there is wrong code, and code whose callers are not found yet. That can seem to
-enable any interrupt. `withdraw_handlers` takes out the handlers that nothing enables when
-everything else has settled (`gonehandler`), each of them twice at most.
+enable any interrupt. And until `find_enabled` has run once, a store whose value is not worked out is
+taken to enable all five: a handler that only turns up late makes much untrue that was found before.
+`withdraw_handlers` takes out the handlers that nothing enables when everything else has settled
+(`gonehandler`), each of them twice at most. If such a handler enables its own interrupt, it stays.
 
 If one way out of a handler restores a register, only code that is certain can say that another
 one does not (`Analyzer::loses`). A wrong target in a handler would otherwise make everything

@@ -4398,9 +4398,13 @@ bool Analyzer::add_interrupts() {
                 (from.second ? sure : mask) |= bits.value_or(0);
             }
         }
-        // The others count once `Values` has said what they store. Until then, there may be a handler
-        // missing, but none that is never used.
+        // What the others store is only known when `Values` has said it. Until then it can be anything:
+        // if a handler turned up late, much that was found before would not be true any more. Those that
+        // nothing enables are taken out again (`withdraw_handlers`).
         enabled_by_paths = static_cast<uint8_t>(sure | mask);
+        if (!enables_followed) {
+            for (const auto& [s, e, known] : hard_enables) (known ? sure : mask) |= 0x1F;
+        }
         sure |= enabled_by_sets.sure;
         mask |= sure | enabled_by_sets.all;
         for (Func& x : f) {
@@ -4642,8 +4646,11 @@ bool Analyzer::find_enabled(Values& v) {
         now.all |= enabled_by_sets.all;
         now.sure |= enabled_by_sets.sure;
     }
-    const bool changed = withdraw_handlers(enabled_by_paths | now.all);
-    if (now == enabled_by_sets) return changed;
+    const bool withdrawn = withdraw_handlers(enabled_by_paths | now.all);
+    // From now on, fewer interrupts can come than was assumed.
+    const bool first = !enables_followed && !hard_enables.empty();
+    enables_followed = true;
+    if (now == enabled_by_sets) return withdrawn || first;
     enabled_changed++;
     enabled_by_sets = now;
     return true;

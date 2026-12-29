@@ -1074,6 +1074,8 @@ private:
         bool operator==(const Enabled&) const = default;
     } enabled_by_sets;
     uint32_t enabled_changed = 0;
+    /// Whether `find_enabled` has run. Until then, stores that are not worked out can enable everything.
+    bool enables_followed = false;
     /// What the other stores in `IE` can enable, those that are easy.
     uint8_t enabled_by_paths = 0;
     /// The copies of each computed jump.
