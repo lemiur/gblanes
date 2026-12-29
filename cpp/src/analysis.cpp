@@ -5340,12 +5340,16 @@ const Jump* Analyzer::jump_at(ScopeId s, Loc at) const {
 
 /// How certain it is that the instruction at `from` leads to `to`.
 Proof Analyzer::proof_of(ScopeId s, Loc from, Loc to) const {
+    // A scope that was walked too often still leads where its jump went the last time. If that is not
+    // known any more, nothing says that it is right.
+    bool outdated = false;
     for (const JumpId id : sc[s].jumps) {
         if (jumps[id].loc != from) continue;
         const auto t = jumps[id].targets.find(to);
         if (t != jumps[id].targets.end()) return t->second;
+        outdated = sc[s].end.tag == End::GaveUp && jumps[id].kind != JumpKind::Code;
     }
-    return Proof::Proven;
+    return outdated ? Proof::Guess : Proof::Proven;
 }
 
 /// The doubt about code that starts somewhere from `from` to `to`, if it can be
