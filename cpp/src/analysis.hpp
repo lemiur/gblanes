@@ -382,6 +382,13 @@ struct Solved {
     /// Values of the requested trees, and whether they come from trying every
     /// value of an unknown that nothing limits.
     std::map<Row, bool> rows;
+    /// Those that were only found by going around a loop which the jump comes after, if the search
+    /// did not get to its end. What a loop leaves behind is the value of its last round, and nothing
+    /// says which one that is.
+    std::set<Row> rounds;
+    /// Something else than what such a loop moves decides when it ends, like a counter. Then the sets
+    /// of `Values` have every round of it, too, because they do not know which values belong together.
+    bool any_round = false;
     /// Symbols that could not be resolved.
     std::set<E> stuck;
     bool truncated = false;
@@ -392,6 +399,8 @@ struct Solved {
     struct Rest {
         std::array<E, 3> slots;
         Conds conds;
+        /// What it leads to belongs to `rounds`.
+        bool some_round = false;
     };
     std::vector<Rest> rest;
     bool rest_lost = false;
@@ -1109,6 +1118,8 @@ private:
     /// Whether reads through pointers are looked up in the scope that does them,
     /// rather than among everything that is ever stored.
     bool in_scope = true;
+    /// For `Solved::any_round`.
+    bool saw_counter = false;
     /// Whether the solver takes a byte that was checked for anything that passes the check,
     /// and whether it has seen such a check.
     bool by_checks = false, saw_checks = false;
@@ -1434,12 +1445,14 @@ private:
     FxMap<FuncId, Shape> shapes;
     const Shape& shape_of(FuncId id);
     bool comes_first(ScopeId first, ScopeId s);
+    std::vector<E> counted_by(const Alternative& alt, ScopeId loop, uint32_t frame);
+    bool tests_itself(ScopeId loop, const std::vector<E>& counted) const;
     std::optional<std::vector<Alternative>> expand(const Alternative& from, E sym, const Stores& stores);
     std::array<uint64_t, 4> rank(const Alternative& alt, E sym) const;
-    Solved solve(const std::vector<E>& roots, const Conds& conds, const Stores& stores, bool table, FuncId func);
+    Solved solve(const std::vector<E>& roots, const Conds& conds, const Stores& stores, bool table, ScopeId seen_from);
     std::optional<size_t> rows_of_a_byte(std::span<const E> trees) const;
     std::vector<uint16_t> telling_values(E sym, const std::vector<E>& trees) const;
-    bool try_all(const Alternative& alt, const std::vector<E>& syms, Solved& out);
+    bool try_all(const Alternative& alt, const std::vector<E>& syms, Solved& out, std::vector<Row>& rows);
     void add_witnessed(Jump& j) const;
     std::optional<Solved> finish(class Values& v, JumpId id);
     uint16_t possible_bits(E e, const Stores& all);
@@ -1453,8 +1466,8 @@ private:
     Loc wide_table_end(Loc start, uint32_t stride, bool high_first, const Table& table, JumpId id);
     void copy_targets(JumpId id);
     bool checks_a_byte(const Conds& conds) const;
-    Solved solve_target(E dest, E bank, const Conds& conds, const Stores& stores, bool hard, FuncId func);
-    Solved search_target(E dest, E bank, const Conds& conds, const Stores& stores, bool hard, FuncId func);
+    Solved solve_target(E dest, E bank, const Conds& conds, const Stores& stores, bool hard, ScopeId seen_from);
+    Solved search_target(E dest, E bank, const Conds& conds, const Stores& stores, bool hard, ScopeId seen_from);
     bool overlap(const Targets& targets) const;
     std::vector<E> first_uses(std::span<const E> trees, E sym) const;
     std::optional<std::vector<Row>> rows_of_checks(std::span<const E> trees, const Conds& conds, bool checked,

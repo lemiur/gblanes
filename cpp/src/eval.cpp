@@ -52,6 +52,8 @@ struct Analyzer::Alternative {
         SiteId site = NOBODY;
         /// The frame of the caller, while that is still seen from the time of the call.
         uint32_t outer = NOBODY;
+        /// The scope that it is seen from, if that is known.
+        ScopeId at = NOBODY;
     };
     using Entered = std::vector<std::pair<SiteId, uint32_t>>;
     Entered entered() const {
@@ -68,6 +70,8 @@ struct Analyzer::Alternative {
     std::vector<Frame> frames{Frame{}};
     /// The table that the slot is in, or 0: see `Solved::starts`.
     uint16_t start = 0;
+    /// It depends on how often a loop went around that was left before: see `Solved::rounds`.
+    bool some_round = false;
 
     /// The trees in question.
     std::span<E> asked() { return std::span(slots).first(count); }
@@ -923,6 +927,59 @@ void Analyzer::fill_inputs(Alternative& alt) {
     alt = rebuild(alt, [&](E, const Node& x) { return input(input, x); }, same);
 }
 
+/// What the first tree is made of that the loop at `loop` makes from itself in every round: a pointer
+/// that it moves. An index that something is read with does not count, because what is read says
+/// nothing about the rounds.
+std::vector<E> Analyzer::counted_by(const Alternative& alt, ScopeId loop, uint32_t frame) {
+    const Scope& s = sc[loop];
+    std::vector<E> out;
+    for (const E e : ar.outer_symbols(alt.slots[0])) {
+        const Node x = ar.node(e);
+        if (x.op != Op::Phi || x.a != loop || ar.frame_of(x) != frame) continue;
+        const E own = ar.in_frame_only(e, 0);
+        for (const Edge* from : arrivals(loop)) {
+            const E v = ar.eval(from->state.get(ar, origin(s.func), opt.cgb, leads, x.b));
+            if (v == own || !contains(ar.symbols(v), own)) continue;
+            out.push_back(own);
+            break;
+        }
+    }
+    return out;
+}
+
+/// Whether a loop only ends by a test of what it has `counted`, or of a byte there. Then each value that
+/// passes the test is one that the loop can end with.
+bool Analyzer::tests_itself(ScopeId loop, const std::vector<E>& counted) const {
+    const auto& body = sc[loop].loop->body;
+    const auto known = [&](E s) { return contains(counted, s); };
+    const auto about_it = [&](E c) {
+        const auto needs = ar.outer_symbols(c);
+        return std::all_of(needs.begin(), needs.end(), [&](E s) {
+            if (known(s)) return true;
+            if (ar.node(s).op != Op::Load) return false;
+            const auto from = ar.symbols(ar.node(s).a);
+            return !from.empty() && std::all_of(from.begin(), from.end(), known);
+        });
+    };
+    std::set<std::pair<E, bool>> stays;
+    for (const ScopeId s : body) {
+        for (const Edge& e : sc[s].succ) {
+            if (!e.dead && body.contains(e.to)) stays.insert(e.conds.begin(), e.conds.end());
+        }
+    }
+    for (const ScopeId s : body) {
+        for (const Edge& e : sc[s].succ) {
+            if (e.dead || body.contains(e.to)) continue;
+            // What decides is the test that goes the other way where the loop goes on.
+            const bool decides = std::any_of(e.conds.begin(), e.conds.end(), [&](const auto& c) {
+                return stays.contains({c.first, !c.second}) && about_it(c.first);
+            });
+            if (!decides) return false;
+        }
+    }
+    return true;
+}
+
 std::optional<std::vector<Analyzer::Alternative>> Analyzer::expand(const Alternative& from, E sym, const Stores& all) {
     const Node n = ar.node(sym);
     const uint32_t mine = ar.frame_of(n), fresh = static_cast<uint32_t>(from.frames.size());
@@ -935,7 +992,7 @@ std::optional<std::vector<Analyzer::Alternative>> Analyzer::expand(const Alterna
     // Everything that was `op` of `n.a` becomes what the state at the end of an edge or call
     // makes of it. That is one step back in time: only what is older, going by `older`, was
     // the same then. `extra` holds there, too.
-    const auto arrive_from = [&](Op op, FuncId func, const State& st, const Conds& extra, const auto& older, FuncId callee) {
+    const auto arrive_from = [&](Op op, FuncId func, const State& st, const Conds& extra, const auto& older, FuncId callee, ScopeId at) {
         const uint32_t later = fresh, inside = fresh + 1;
         const Origin place = origin(func);
         FxMap<E, E> memo;
@@ -958,8 +1015,10 @@ std::optional<std::vector<Analyzer::Alternative>> Analyzer::expand(const Alterna
         }
         alt.moves(mine);
         alt.frames[mine].func = func;
+        alt.frames[mine].at = at;
         alt.frames.push_back(home);
-        alt.frames.push_back({callee, home.depth + 1, callee == NOBODY ? NOBODY : n.a, mine});
+        if (callee == NOBODY) alt.frames.push_back({callee, home.depth + 1, NOBODY, mine});
+        else alt.frames.push_back({callee, home.depth + 1, n.a, mine, f[callee].exit});
         out.push_back(std::move(alt));
     };
     const auto none = [](const Node&) { return false; };
@@ -1027,8 +1086,16 @@ std::optional<std::vector<Analyzer::Alternative>> Analyzer::expand(const Alterna
             deps.scopes.insert(n.a);
             deps.scopes.insert_all(s.parents);
             const auto older = [&](const Node& x) { return is_older(x, n.a); };
-            for (const Edge* e : arrivals(n.a)) arrive_from(Op::Phi, s.func, e->state, e->conds, older, NOBODY);
-            if (at_entry(s)) arrive_from(Op::Phi, s.func, f[s.func].init, {}, older, NOBODY);
+            const bool left = home.at != NOBODY && s.loop && !s.loop->body.contains(home.at);
+            const std::vector<E> counted = left ? counted_by(from, n.a, mine) : std::vector<E>{};
+            saw_counter = saw_counter || (!counted.empty() && !tests_itself(n.a, counted));
+            for (const ScopeId p : s.parents) {
+                for (const Edge& e : sc[p].succ) {
+                    if (e.to == n.a && (s.dead || !e.dead)) arrive_from(Op::Phi, s.func, e.state, e.conds, older, NOBODY, p);
+                }
+            }
+            if (at_entry(s)) arrive_from(Op::Phi, s.func, f[s.func].init, {}, older, NOBODY, NOBODY);
+            for (Alternative& alt : out) alt.some_round = alt.some_round || !counted.empty();
             break;
         }
         case Op::Out: {
@@ -1041,7 +1108,7 @@ std::optional<std::vector<Analyzer::Alternative>> Analyzer::expand(const Alterna
             const auto same = [](const Node&) { return true; };
             for (const FuncId g : site.callees) {
                 if (const auto st = outcome(n.a, g, Results::Apart))
-                    arrive_from(Op::Out, site.func, *st, site.conds, same, g);
+                    arrive_from(Op::Out, site.func, *st, site.conds, same, g, site.scope);
             }
             break;
         }
@@ -1063,7 +1130,7 @@ std::optional<std::vector<Analyzer::Alternative>> Analyzer::expand(const Alterna
                         return ar.in_frame_only(ar.eval(handed_over(site, y.b)), fresh);
                     },
                     [&](const Node& y) { return ar.frame_of(y); });
-                alt.frames.push_back({site.func, home.depth - 1});
+                alt.frames.push_back({site.func, home.depth - 1, NOBODY, NOBODY, site.scope});
                 out.push_back(std::move(alt));
             } else if (func.kind.tag == Kind::Routine) {
                 for (const SiteId x : func.callers) {
@@ -1086,7 +1153,7 @@ std::optional<std::vector<Analyzer::Alternative>> Analyzer::expand(const Alterna
                     for (const auto& [c, want] : site.conds) alt.conds.emplace_back(ar.in_frame_only(c, mine), want);
                     alt.moves(mine);
                     alt.frames.push_back(home);
-                    alt.frames[mine] = {site.func, home.depth == 0 ? 0 : home.depth - 1};
+                    alt.frames[mine] = {site.func, home.depth == 0 ? 0 : home.depth - 1, NOBODY, NOBODY, site.scope};
                     out.push_back(std::move(alt));
                 }
             } else if (is_mem(n.b)) {
@@ -1096,7 +1163,7 @@ std::optional<std::vector<Analyzer::Alternative>> Analyzer::expand(const Alterna
                 if (!any_of(stored(n.b))) return std::nullopt;
             } else {
                 if (func.kind.tag != Kind::Interrupt) return std::nullopt;
-                for (const auto& [id, r] : waiting()) arrive_from(Op::In, id, State{r, {}}, {}, none, NOBODY);
+                for (const auto& [id, r] : waiting()) arrive_from(Op::In, id, State{r, {}}, {}, none, NOBODY, NOBODY);
                 assumed = true;
                 if (out.empty()) return std::nullopt;
             }
@@ -1244,7 +1311,7 @@ uint16_t Analyzer::table_in_page(E addr) const {
 
 /// Find every value of `roots` together. If `table` is set, the last root is
 /// replaced by the address the first one is read from, once known.
-Solved Analyzer::solve(const std::vector<E>& roots, const Conds& conds, const Stores& all, bool table, FuncId func) {
+Solved Analyzer::solve(const std::vector<E>& roots, const Conds& conds, const Stores& all, bool table, ScopeId seen_from) {
     Solved out;
     Alternative first;
     std::copy(roots.begin(), roots.end(), first.slots.begin());
@@ -1252,7 +1319,7 @@ Solved Analyzer::solve(const std::vector<E>& roots, const Conds& conds, const St
     first.checked = assumption.has_value();
     if (assumption) first.slots[first.count] = *assumption;
     first.conds = conds;
-    first.frames[0].func = func;
+    if (seen_from != NOBODY) first.frames[0] = {sc[seen_from].func, 0, NOBODY, NOBODY, seen_from};
     // The table an address was read from, seen with as few symbols filled in as
     // possible. It must be the same one whichever way it is reached.
     bool one_base = true, read = false;
@@ -1281,18 +1348,26 @@ Solved Analyzer::solve(const std::vector<E>& roots, const Conds& conds, const St
     todo.push_back(std::move(first));
     // Conditions each tuple was already tried under. Fewer conditions allow
     // more, so a superset adds nothing.
-    FxMap<std::array<E, 4>, std::vector<std::pair<Alternative::Entered, Conds>>> seen;
+    struct Tried {
+        Alternative::Entered calls;
+        Conds conds;
+        bool some_round;
+    };
+    FxMap<std::array<E, 4>, std::vector<Tried>> seen;
+    // Rows that do not depend on how often a loop went around.
+    std::set<Row> steady;
+    const auto note_rounds = [&](const Alternative& alt, const Row& row) { (alt.some_round ? out.rounds : steady).insert(row); };
     size_t steps = 0, made = 0;
     const auto leave = [&](const Alternative& alt) {
         constexpr size_t MAX_REST = 200;
         if (out.rest.size() < MAX_REST) {
-            Solved::Rest& rest = out.rest.emplace_back(Solved::Rest{{}, alt.conds});
+            Solved::Rest& rest = out.rest.emplace_back(Solved::Rest{{}, alt.conds, alt.some_round});
             std::copy(alt.asked().begin(), alt.asked().end(), rest.slots.begin());
         } else {
             out.rest_lost = true;
         }
     };
-    assumed = saw_pointer = saw_restless = false;
+    assumed = saw_pointer = saw_restless = saw_counter = false;
     half_changed = 0;
     // If all depends on one byte, this is how many different rows there can be.
     std::optional<size_t> most;
@@ -1346,6 +1421,7 @@ Solved Analyzer::solve(const std::vector<E>& roots, const Conds& conds, const St
             for (size_t i = 0; i < asked.size(); i++) row[i] = *ar.as_const(asked[i]);
             out.rows.emplace(row, false);
             out.read_from(alt.start, row);
+            note_rounds(alt, row);
             continue;
         }
         saw_checks = saw_checks || checks_a_byte(kept);
@@ -1356,6 +1432,7 @@ Solved Analyzer::solve(const std::vector<E>& roots, const Conds& conds, const St
                 for (const Row& r : *rows) {
                     out.rows.emplace(r, false);
                     out.read_from(alt.start, r);
+                    note_rounds(alt, r);
                 }
                 continue;
             }
@@ -1363,17 +1440,18 @@ Solved Analyzer::solve(const std::vector<E>& roots, const Conds& conds, const St
         auto& tried = seen[alt.slots];
         const auto entered = alt.entered();
         const bool covered = std::any_of(tried.begin(), tried.end(), [&](const auto& before) {
-            const auto& [calls, c] = before;
-            return calls == entered && std::all_of(c.begin(), c.end(), [&](const auto& x) { return contains(kept, x); });
+            return before.calls == entered && before.some_round <= alt.some_round &&
+                   std::all_of(before.conds.begin(), before.conds.end(), [&](const auto& x) { return contains(kept, x); });
         });
         if (covered) continue;
-        tried.emplace_back(entered, kept);
+        tried.push_back({entered, kept, alt.some_round});
         if (by_masks) {
             if (const auto rows = rows_of_checks(trees, kept, false, true)) {
                 if (table && !rows->empty()) note_table(trees.back());
                 for (const Row& r : *rows) {
                     out.rows.emplace(r, false);
                     out.read_from(alt.start, r);
+                    note_rounds(alt, r);
                 }
                 continue;
             }
@@ -1413,7 +1491,11 @@ Solved Analyzer::solve(const std::vector<E>& roots, const Conds& conds, const St
                 break;
             }
         }
-        if (!expanded && !try_all(alt, syms, out)) leave(alt);
+        if (!expanded) {
+            std::vector<Row> rows;
+            if (!try_all(alt, syms, out, rows)) leave(alt);
+            for (const Row& r : rows) note_rounds(alt, r);
+        }
         // What is known to be stored there will do then.
         if (saw_pointer && numbers_will_do) break;
         if (most && out.rows.size() >= *most) {
@@ -1426,6 +1508,10 @@ Solved Analyzer::solve(const std::vector<E>& roots, const Conds& conds, const St
             break;
         }
     }
+    // If the search got to its end, so did the loop.
+    if (!out.truncated && out.stuck.empty()) out.rounds.clear();
+    out.any_round = saw_counter;
+    std::erase_if(out.rounds, [&](const Row& r) { return steady.contains(r); });
     if (!one_base) out.base.reset();
     out.assumed = assumed;
     out.half_changed = half_changed;
@@ -1492,8 +1578,8 @@ std::vector<uint16_t> Analyzer::telling_values(E sym, const std::vector<E>& tree
 }
 
 /// Only unknowns are left. If they are a few bytes, try all values that matter.
-/// Returns whether that covers everything.
-bool Analyzer::try_all(const Alternative& alt, const std::vector<E>& syms, Solved& out) {
+/// Returns whether that covers everything. `rows` are those that it finds.
+bool Analyzer::try_all(const Alternative& alt, const std::vector<E>& syms, Solved& out, std::vector<Row>& rows) {
     /// The most combinations to try.
     constexpr size_t MAX_TRIES = 4096;
     const auto stuck = [&](E e) { out.stuck.insert(ar.in_frame_only(e, 0)); };
@@ -1528,7 +1614,6 @@ bool Analyzer::try_all(const Alternative& alt, const std::vector<E>& syms, Solve
             }
         }
     }
-    std::vector<Row> rows;
     bool all_known = true;
     std::vector<Pin> env(atoms.size());
     for (size_t k = 0; k < product; k++) {
@@ -1850,21 +1935,21 @@ bool Analyzer::checks_a_byte(const Conds& conds) const {
 
 /// Values of (destination, bank registers, table address) for a jump. `hard` ones
 /// have run out of steps before.
-Solved Analyzer::solve_target(E dest, E bank, const Conds& conds, const Stores& all, bool hard, FuncId func) {
+Solved Analyzer::solve_target(E dest, E bank, const Conds& conds, const Stores& all, bool hard, ScopeId seen_from) {
     // What a handler can store on several ways through it can be so much that the search finds
     // less than without it. So this comes second, and counts only if it gets to the end.
     follow_ways = saw_ways = false;
-    Solved s = search_target(dest, bank, conds, all, hard, func);
+    Solved s = search_target(dest, bank, conds, all, hard, seen_from);
     if (!saw_ways || s.truncated || !s.stuck.empty()) return s;
     follow_ways = true;
-    Solved more = search_target(dest, bank, conds, all, hard, func);
+    Solved more = search_target(dest, bank, conds, all, hard, seen_from);
     follow_ways = false;
     if (!more.truncated && more.stuck.empty()) return more;
     s.half_changed |= BY_MANY_WAYS;
     return s;
 }
 
-Solved Analyzer::search_target(E dest, E bank, const Conds& conds, const Stores& all, bool hard, FuncId func) {
+Solved Analyzer::search_target(E dest, E bank, const Conds& conds, const Stores& all, bool hard, ScopeId seen_from) {
     const E zero = ar.k(0);
     // The bank only matters for destinations in switchable ROM, and for reads
     // from it, which already refer to the bank themselves.
@@ -1881,7 +1966,7 @@ Solved Analyzer::search_target(E dest, E bank, const Conds& conds, const Stores&
     saw_checks = false;
     if (!fixed && !ar.as_const(bank)) {
         // The bank can take many paths to find out. Often it does not matter.
-        Solved s = solve({dest, zero, zero}, conds, all, true, func);
+        Solved s = solve({dest, zero, zero}, conds, all, true, seen_from);
         const bool matters = std::any_of(s.rows.begin(), s.rows.end(), [](const auto& r) {
             return in_switchable(r.first[0]) || in_switchable(r.first[2]);
         });
@@ -1890,17 +1975,19 @@ Solved Analyzer::search_target(E dest, E bank, const Conds& conds, const Stores&
             return s;
         }
     }
-    Solved s = solve({dest, bank, zero}, conds, all, true, func);
+    Solved s = solve({dest, bank, zero}, conds, all, true, seen_from);
     if (in_scope && (s.truncated || !s.stuck.empty())) {
         // Following every read to the scope it happens in can take too long.
         in_scope = false;
-        s = solve({dest, bank, zero}, conds, all, true, func);
+        s = solve({dest, bank, zero}, conds, all, true, seen_from);
     }
     if (s.rows.empty() && !fixed && !ar.as_const(bank)) {
         // Perhaps only the bank is unknown; that is fine below $4000.
-        Solved t = solve({dest, zero, zero}, conds, all, true, func);
+        Solved t = solve({dest, zero, zero}, conds, all, true, seen_from);
         std::erase_if(t.rows, [](const auto& r) { return in_switchable(r.first[0]); });
         s.rows = std::move(t.rows);
+        s.rounds = std::move(t.rounds);
+        s.any_round = s.any_round || t.any_round;
         s.half_changed |= t.half_changed;
     }
     in_scope = true;
@@ -1908,6 +1995,7 @@ Solved Analyzer::search_target(E dest, E bank, const Conds& conds, const Stores&
         if (auto rows = limited_values(dest, bank, conds, false)) {
             s.rows.clear();
             for (const Row& r : *rows) s.rows.emplace(r, false);
+            s.rounds.clear();
             s.stuck.clear();
             s.rest.clear();
             s.truncated = s.assumed = s.rest_lost = false;
@@ -1916,7 +2004,7 @@ Solved Analyzer::search_target(E dest, E bank, const Conds& conds, const Stores&
             // The check may only be of use after a step back, where paths have met since.
             in_scope = false;
             by_checks = true;
-            Solved t = solve({dest, bank, zero}, conds, all, true, func);
+            Solved t = solve({dest, bank, zero}, conds, all, true, seen_from);
             by_checks = false;
             in_scope = true;
             if (!t.truncated && t.stuck.empty() && !t.rows.empty()) s = std::move(t);
@@ -1931,11 +2019,11 @@ Solved Analyzer::search_target(E dest, E bank, const Conds& conds, const Stores&
         by_masks = true;
         // Again, often the bank does not matter.
         const bool any_bank = !ar.as_const(bank);
-        Solved t = solve({dest, any_bank ? zero : bank, zero}, conds, all, true, func);
+        Solved t = solve({dest, any_bank ? zero : bank, zero}, conds, all, true, seen_from);
         const bool matters = any_bank && std::any_of(t.rows.begin(), t.rows.end(), [](const auto& r) {
             return in_switchable(r.first[0]) || in_switchable(r.first[2]);
         });
-        if (all_found(t) && matters) t = solve({dest, bank, zero}, conds, all, true, func);
+        if (all_found(t) && matters) t = solve({dest, bank, zero}, conds, all, true, seen_from);
         by_masks = false;
         in_scope = true;
         if (all_found(t)) {
@@ -2491,6 +2579,8 @@ Found Analyzer::find_targets(JumpId id, const Solved& s, std::optional<uint16_t>
         return at->second;
     };
     bool behind = false;
+    // Whether each target was only found by going around a loop: see `Solved::rounds`.
+    std::map<Loc, bool> by_rounds;
     // The two bytes of an address in RAM and the instruction have to go together.
     const Jump& patched = jumps[id];
     const auto cell_of = [&](E e) { return is_symbol(ar.node(e).op) ? ar.node(e).b : Key{NREG}; };
@@ -2522,6 +2612,8 @@ Found Analyzer::find_targets(JumpId id, const Solved& s, std::optional<uint16_t>
             table[slot(r)].emplace_back(to, unlimited);
         } else if (plausible(to) || (in_ram && plausible(to, false) && leads_there_first(patched, r[0]))) {
             out.insert_or_assign(to, Proof::Proven);
+            const auto [known, fresh] = by_rounds.emplace(to, true);
+            known->second = known->second && s.rounds.contains(r);
         } else {
             nonsense.insert(to);
         }
@@ -2814,7 +2906,10 @@ Found Analyzer::find_targets(JumpId id, const Solved& s, std::optional<uint16_t>
         // An address the program itself stored as a word is not a mix-up of
         // unrelated bytes.
         const bool stored = is_ret && direct_targets.contains(t) && stored_words.contains(addr_of(t));
-        if (one_bank || several_tables || count[addr_of(t)] > 1 || (guess && direct > 0 && !stored && jump_row.empty())) {
+        // What a loop leaves behind is right for one number of rounds, and nothing says for which.
+        const auto rounds = by_rounds.find(t);
+        const bool some_round = rounds != by_rounds.end() && rounds->second;
+        if (one_bank || several_tables || count[addr_of(t)] > 1 || (((guess && direct > 0 && !stored) || some_round) && jump_row.empty())) {
             proof = Proof::Guess;
         } else if (guess || !jump_row.empty()) {
             proof = Proof::Likely;
@@ -2874,6 +2969,9 @@ Found Analyzer::find_targets(JumpId id, const Solved& s, std::optional<uint16_t>
         note("depends on " + names);
     }
     if (s.truncated) note("too many combinations to try them all");
+    if (jump_row.empty() && std::any_of(by_rounds.begin(), by_rounds.end(), [&](const auto& x) { return x.second && out.contains(x.first); })) {
+        note("a loop counts it up, and how often that goes around is not known");
+    }
     if (anywhere) note(std::format("{} addresses it could be read from do not look like a table", table.size()));
     else if (unlimited) note("nothing limits the table index");
     if (dropped) note("guessing is turned off");

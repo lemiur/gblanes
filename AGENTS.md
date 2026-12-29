@@ -40,7 +40,7 @@ calls. The mark behind a target says how far it can be relied on:
 |---|---|---|
 | `00:0196` | `Proven` | follows from the values alone |
 | `00:0190~` | `Likely` | from a table whose slots all hold code, but nothing limits the index; one of several `jp` in a row; stored whole by certain code, though other values are nonsense; or only an earlier search found it |
-| `00:017E?` | `Guess` | some of the computed values were nonsense, or the bank is not certain |
+| `00:017E?` | `Guess` | some of the computed values were nonsense, the bank is not certain, or a loop counts the address up and nothing says how far |
 | `00:0300!` | `Witnessed` | not found by the analysis, only seen in play (`--witnesses`) |
 
 The guess is from `halfpatch`: `= 00:017E? 00:0181?, (1 computed targets do not look like code)`.
@@ -208,8 +208,10 @@ Functions that look at the structure of a tree expect an evaluated one, so call 
   not limited, targets from a table are `Likely`, and others a `Guess`. So is the same address in
   several banks. What `given_targets` finds is `Proven` all the same, and what `stored_whole`
   finds is `Likely` at least. If values are only missing, the marks stay, but the list is not
-  `complete`. `Jump::problem` has the text in parentheses, and `Joined` in `output.cpp` adds how
-  many targets the last searches did not find.
+  `complete`. Only what a loop counts up before the jump is a `Guess` then, because the jump
+  sees its last round and no other (`Solved::rounds`). `Jump::problem` has the text in
+  parentheses, and `Joined` in `output.cpp` adds how many targets the last searches did not
+  find.
 - **Code.** `find_certain` follows the program without guesses; `~` targets are taken. `doubts`
   counts the guesses, then the likely targets, on the best way to each scope. If two pieces of
   code contradict each other, the one with more doubt goes. `Scope::dead` says that all ways to
@@ -229,6 +231,7 @@ Functions that look at the structure of a tree expect an evaluated one, so call 
 | `nothing limits the table index` | the condition got lost: `merge`, `under`, or `rows_of_checks` does not see it |
 | `N computed targets do not look like code` | `plausible` and what it calls; is the bank right? For a cleared address `drop_half_cleared` |
 | a table is too long or too short | `table_end`, `wide_table_end`, `code_starts` |
+| `a loop counts it up` | `counted_by`, `Solved::rounds`. Where a simple text ends is found by `scan` and `run_past` |
 | `depends on …` | the symbol that is named: where does it get its value? |
 | `only a guess in the last search` | what an earlier search knew that the last one does not; `Jump::latest`, `review_targets` |
 | `only found by an earlier search` | why the last one gave up: the reason in front of it, `solve`, `Jump::latest` |

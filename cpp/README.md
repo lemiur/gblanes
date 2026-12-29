@@ -175,11 +175,18 @@ of its values (`rows_of_a_byte`). If there are too many ways to follow, `Solved:
 in `values` know nothing about the jump as a whole, `finish` asks them about each of
 these instead.
 
-A search that did not get to its end can have found values that the address never has. When it
-goes back around a loop that looks for the end of a text, it drops the test, because the byte
-that is tested is not part of the address, and then the text could end anywhere. If the sets
-know all values and each of them is code (`Found::fits`), they replace what was found on the
-paths (`Jump::by_sets`, `scenes`).
+A search that did not get to its end can have found values that the address never has. When
+it goes back around a loop that looks for the end of a text, it drops the test, because the
+byte that is tested is not part of the address, and then the text could end anywhere. If the
+sets know all values and each of them is code (`Found::fits`), they replace what was found on
+the paths (`Jump::by_sets`, `scenes`). If they do not, all that was found that way are
+guesses: the jump comes after the loop, so it only sees what the last round leaves, and
+nothing says which one that is (`Solved::rounds`, `lastround`). Otherwise the bytes of a text
+would be certain code. That does not hold for a jump inside the loop, which goes to what
+every round gives (`everyround`), or for an index that the loop counts up, because the table
+says where that can lead. If a counter ends the loop, the sets have every round as well,
+because they do not know which values belong together (`Solved::any_round`, `counted`). If
+the loop tests what it moves, or the byte there, they do (`tests_itself`).
 
 If there are too many ways to an index, but the program masks it, every value that the mask
 lets through is tried, wherever it comes from (`by_masks`, `masked`). The mask has to leave few

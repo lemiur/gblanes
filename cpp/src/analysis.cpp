@@ -5604,13 +5604,19 @@ std::optional<Solved> Analyzer::finish(Values& v, JumpId id) {
     out.rest.clear();
     out.stuck.clear();
     out.truncated = false;
-    std::map<std::array<E, 3>, Conds> todo;
-    for (const auto& [slots, conds] : r.rest) {
-        const auto [at, fresh] = todo.emplace(slots, conds);
+    // The same trees again are another way there, unless only one of them depends on a loop.
+    std::map<std::pair<std::array<E, 3>, bool>, Conds> todo;
+    for (const auto& [slots, conds, some_round] : r.rest) {
+        const auto [at, fresh] = todo.emplace(std::pair(slots, some_round), conds);
         // Only what both ways agree on.
         if (!fresh) std::erase_if(at->second, [&](const auto& c) { return !contains(conds, c); });
     }
-    for (const auto& [slots, conds] : todo) {
+    std::set<Row> steady;
+    for (const auto& [row, _] : r.rows) {
+        if (!r.rounds.contains(row)) steady.insert(row);
+    }
+    for (const auto& [way, conds] : todo) {
+        const auto& [slots, some_round] = way;
         if (out_of_time()) return std::nullopt;
         const Solved s = v.solve(id, slots[0], slots[1], conds, ar.is(slots[2], 0) ? std::nullopt : std::optional(slots[2]));
         out.truncated = out.truncated || s.truncated || s.rows.empty();
@@ -5619,8 +5625,10 @@ std::optional<Solved> Analyzer::finish(Values& v, JumpId id) {
         for (const auto& [row, unlimited] : s.rows) {
             const auto [at, fresh] = out.rows.emplace(row, unlimited);
             if (!fresh) at->second = at->second && unlimited;
+            (some_round ? out.rounds : steady).insert(row);
         }
     }
+    std::erase_if(out.rounds, [&](const Row& row) { return steady.contains(row); });
     return out;
 }
 
@@ -5649,7 +5657,16 @@ bool Analyzer::follow_pointers() {
             const Solved& r = j.solved->result;
             if (!r.truncated && r.stuck.empty() && !j.targets.empty()) continue;
         }
-        Solved solved = v.solve(id, jumps[id].dest, jumps[id].bank, jumps[id].conds);
+        // If a counter ends a loop, they have every round of it: see `Solved::any_round`.
+        const auto from_sets = [&](E bank) {
+            Solved out = v.solve(id, jumps[id].dest, bank, jumps[id].conds);
+            const Solved& paths = jumps[id].solved->result;
+            for (const auto& [row, _] : out.rows) {
+                if (paths.any_round && (paths.rounds.contains(row) || !paths.rows.contains(row))) out.rounds.insert(row);
+            }
+            return out;
+        };
+        Solved solved = from_sets(jumps[id].bank);
         if (solved.rows.empty()) {
             if (auto finished = finish(v, id)) solved = std::move(*finished);
         }
@@ -5660,7 +5677,7 @@ bool Analyzer::follow_pointers() {
             const auto slot = table_read(jumps[id].dest);
             const auto banks = slot && table_base(*slot) ? selected_banks(jumps[id].bank, true, true) : std::vector<uint16_t>();
             if (banks.size() == 1) {
-                solved = v.solve(id, jumps[id].dest, ar.k(banks[0]), jumps[id].conds);
+                solved = from_sets(ar.k(banks[0]));
                 if (!solved.rows.empty()) one_bank = rom->effective_bank(banks[0]);
                 // This does not make the search complete.
                 solved.truncated = jumps[id].solved->result.truncated;
@@ -6184,7 +6201,7 @@ bool Analyzer::resolve_jumps() {
                     numbers_will_do = kind == JumpKind::Code && known && !known->numbers.empty();
                 }
                 assumption = in_ram ? given_version(jumps[id].conds) : std::nullopt;
-                result = solve_target(dest, bank, jumps[id].conds, all, jumps[id].hard, func);
+                result = solve_target(dest, bank, jumps[id].conds, all, jumps[id].hard, scope);
                 assumption.reset();
                 about_code.reset();
                 numbers_will_do = false;

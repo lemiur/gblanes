@@ -365,6 +365,8 @@ public:
     /// Distinct symbols in some trees, in depth-first order.
     std::vector<E> symbols(std::span<const E> roots) const;
     std::vector<E> symbols(E root) const { return symbols(std::span(&root, 1)); }
+    /// The same without those that are only in the address or bank of a read.
+    std::vector<E> outer_symbols(E root) const { return find_symbols(std::span(&root, 1), false); }
 
     /// Rebuild a tree with symbols replaced by `f(symbol, node)`, which returns
     /// nothing for those that stay. Loads are rebuilt too, so one whose address
@@ -410,6 +412,7 @@ private:
             if (m.frame != 0) fx.add(m.frame);
         }
     };
+    std::vector<E> find_symbols(std::span<const E> roots, bool inside_reads) const;
     uint32_t moment(const Moment& m);
     /// A location needs 25 bits.
     static constexpr uint32_t RUNNING = 0x8000'0000, REPEATED = 0x4000'0000;

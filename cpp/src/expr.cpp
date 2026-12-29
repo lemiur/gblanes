@@ -1004,7 +1004,9 @@ uint32_t Arena::bits(E e) const {
     }
 }
 
-std::vector<E> Arena::symbols(std::span<const E> roots) const {
+std::vector<E> Arena::symbols(std::span<const E> roots) const { return find_symbols(roots, true); }
+
+std::vector<E> Arena::find_symbols(std::span<const E> roots, bool inside_reads) const {
     FxSet<E> seen;
     std::vector<E> out, stack(roots.rbegin(), roots.rend());
     while (!stack.empty()) {
@@ -1013,6 +1015,7 @@ std::vector<E> Arena::symbols(std::span<const E> roots) const {
         if (!seen.insert(e)) continue;
         const Node n = node(e);
         if (is_symbol(n.op)) out.push_back(e);
+        if (n.op == Op::Load && !inside_reads) continue;
         const int count = arity(n.op);
         if (count >= 3) stack.push_back(n.c);
         if (count >= 2) stack.push_back(n.b);
